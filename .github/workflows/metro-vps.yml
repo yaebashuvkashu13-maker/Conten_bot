@@ -57,6 +57,38 @@ jobs:
           printf '%s\n%s\n' "$OWNER" "$TOKEN" | remote "cd $dir && bash deploy/metro.sh 3<&0 </dev/null"
           remote 'sleep 10; systemctl is-active --quiet metro && systemctl is-enabled --quiet metro'
           fi
+          [[ "$OWNER" =~ ^[1-9][0-9]{0,15}$ ]] || exit 1
+          remote "bash -s -- $OWNER" <<'SYNC'
+          set -eu
+          systemctl stop metro
+          /opt/metro-bot/venv/bin/python - "$1" <<'PY'
+          import sys, tempfile, os, re, requests
+          from pathlib import Path
+          path=Path('/etc/metro-bot.env')
+          data=path.read_text()
+          owner=sys.argv[1]
+          updated,count=re.subn(r'^OWNER_ID=.*$', 'OWNER_ID='+owner,data,flags=re.M)
+          if count!=1: raise SystemExit('Invalid owner configuration')
+          if updated!=data:
+              with tempfile.NamedTemporaryFile(mode='w',dir='/etc',delete=False) as f:
+                  f.write(updated)
+              os.replace(f.name,path)
+          token=next(line.split('=',1)[1] for line in data.splitlines() if line.startswith('BOT_TOKEN='))
+          try:
+              res=requests.post('https://api.telegram.org/bot'+token+'/getChat',json={'chat_id':int(owner)},timeout=20)
+              print('Probe private chat',res.status_code)
+              chat=res.json().get('result',{})
+              if chat.get('id')!=int(owner) or chat.get('type')!='private':
+                  raise SystemExit('Start the bot from the selected private chat')
+          except requests.RequestException:
+              raise SystemExit('Telegram unreachable')
+          PY
+          systemctl reset-failed metro || true
+          systemctl start metro
+          sleep 12
+          systemctl is-active --quiet metro
+          systemctl show metro -p ActiveState -p SubState -p NRestarts
+          SYNC
           remote 'bash -s' <<'CHECK'
           set -eu
           status_report() {
@@ -74,3 +106,4 @@ jobs:
               print("Probe", t, db.execute("select count(*) from "+t).fetchone()[0])
           PY
           CHECK
+
