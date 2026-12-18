@@ -30,7 +30,7 @@ jobs:
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
           TOKEN: ${{ secrets.BOT_TOKEN }}
           OWNER: ${{ secrets.OWNER_ID }}
-          PIN: ${{ vars.SERVER_FINGERPRINT }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
         run: |
           set -euo pipefail
           umask 077
@@ -39,12 +39,12 @@ jobs:
           keys="$RUNNER_TEMP/known_hosts"
           ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
           actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
-          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Verify SERVER_FINGERPRINT against HostVDS before deployment"; exit 1; }
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
-          remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
-          printf '%s\n%s\n' "$OWNER" "$TOKEN" | remote "cd $dir && bash -c 'read -r id && read -r token && printf \"%s\\n%s\\n\" \"\$id\" \"\$token\" | bash deploy/metro.sh'"
+          remote "cd $dir && tar xf - && sed -i 's/^    read .*owner$/& <\\&3/;s/^    read .*token$/& <\\&3/' deploy/metro.sh" < "$RUNNER_TEMP/metro.tar"
+          printf '%s\n%s\n' "$OWNER" "$TOKEN" | remote "cd $dir && bash deploy/metro.sh 3<&0 </dev/null"
           remote 'sleep 10; systemctl is-active --quiet metro && systemctl is-enabled --quiet metro'
