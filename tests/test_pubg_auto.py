@@ -19,6 +19,47 @@ class AutoTest(unittest.TestCase):
             self.db = bot.connect()
         self.addCleanup(self.db.close)
 
+    def test_owner_control(self):
+        message = dict(
+            chat=dict(id=42, type="private"),
+            text=bot.guard.BUTTON,
+            date=bot.time.time(),
+        )
+        message["from"] = {"id": 42}
+        self.assertTrue(bot.guard.request({"message": message}, 42))
+        self.assertFalse(bot.guard.request({"message": message}, 43))
+        message["chat"]["type"] = "group"
+        self.assertFalse(bot.guard.request({"message": message}, 42))
+        message["chat"]["type"] = "private"
+        message["date"] -= 600
+        self.assertFalse(bot.guard.request({"message": message}, 42))
+
+    def test_recover_stuck_worker(self):
+        g = bot.guard
+        g.pulse()
+        self.addCleanup(g.REQUEST.clear)
+        self.db.execute("INSERT INTO pending VALUES('a','queued',0,15,'[]')")
+        self.db.commit()
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "worker.py"
+            script.write_text(
+                "import time,os,json,pathlib\npathlib.Path(os.environ['METRO_PROGRESS']).write_text(json.dumps([time.monotonic()-9999,'analysis','stuck']))\ntime.sleep(60)"
+            )
+            self.assertEqual(g.run_once(str(script), self.db), "timeout")
+            self.assertTrue(
+                self.db.execute(
+                    "SELECT 1 FROM cooldown WHERE source='stuck'"
+                ).fetchone()
+            )
+            g.REQUEST.set()
+            self.assertEqual(g.run_once(str(script), self.db), "manual")
+            g.REQUEST.clear()
+            script.write_text("pass")
+            self.assertEqual(g.run_once(str(script), self.db), "done")
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 1
+            )
+
     def test_rejections(self):
         self.db.execute("INSERT INTO clips(sent) VALUES(1)")
         for i, action in enumerate([*bot.REASONS, "npc", "yes"]):
@@ -147,7 +188,7 @@ class AutoTest(unittest.TestCase):
             scenes = metro_mix.collect(Path("src"), Path("."), bot.profile(self.db))
             self.assertEqual([s[0] for s in scenes], [0, 16, 32])
 
-    @unittest.skipUnless(os.getenv("METRO_RENDER_TEST")=="1","opt-in FFmpeg test")
+    @unittest.skipUnless(os.getenv("METRO_RENDER_TEST") == "1", "opt-in FFmpeg test")
     def test_real_render(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "source.mp4"

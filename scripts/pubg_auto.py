@@ -8,7 +8,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
-import threading
+import metro_guard as guard
 import time
 from pathlib import Path
 
@@ -50,6 +50,7 @@ def connect():
         clip INTEGER, reason TEXT, PRIMARY KEY(clip,reason));
     CREATE TABLE IF NOT EXISTS pending(source TEXT,file TEXT PRIMARY KEY,start REAL,end REAL,features TEXT);
     CREATE TABLE IF NOT EXISTS deliveries(stamp REAL);
+    CREATE TABLE IF NOT EXISTS cooldown(source TEXT PRIMARY KEY, expires REAL);
     CREATE TABLE IF NOT EXISTS empty(source TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER);
     INSERT OR IGNORE INTO cursor_state VALUES(1,0);
@@ -131,18 +132,24 @@ def feedback(db, update, owner):
 
 def poll(owner):
     db = connect()
+    next_allowed = 0
     while True:
         try:
+            guard.pulse()
             offset = db.execute("SELECT offset FROM cursor_state").fetchone()[0]
             for update in api(
                 "getUpdates",
                 json={
                     "offset": offset,
                     "timeout": 25,
-                    "allowed_updates": ["callback_query"],
+                    "allowed_updates": ["callback_query", "message"],
                 },
             ):
+                guard.pulse()
                 ok = feedback(db, update, owner)
+                if guard.request(update, owner) and time.monotonic() >= next_allowed:
+                    next_allowed = time.monotonic() + 30
+                    guard.REQUEST.set()
                 if "callback_query" in update:
                     if update["callback_query"].get("data", "").startswith("why:"):
                         details(db, update, owner)
@@ -160,6 +167,7 @@ def poll(owner):
 
 
 def process(db, source, owner, folder):
+    guard.progress("download", source)
     url = "https://www.youtube.com/watch?v=" + source
     with YoutubeDL(
         {
@@ -177,6 +185,7 @@ def process(db, source, owner, folder):
     inputs = list(folder.glob("src.*"))
     if len(inputs) != 1 or inputs[0].suffix in (".part", ".ytdl"):
         raise RuntimeError("Download incomplete")
+    guard.progress("analysis", source)
     stage(db, source, inputs[0], folder)
     return deliver(db, owner)
 
@@ -251,6 +260,8 @@ def deliver(db, owner):
             return False
     if len(rows) < 3:
         return False
+    guard.protect_delivery()
+    guard.progress("delivery")
     paths = [Path(row[1]) for row in rows]
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "metro.mp4"
@@ -352,6 +363,7 @@ def search():
 def cycle(db, owner, check=False):
     if not check and (not quota(db) or deliver(db, owner)):
         return
+    guard.progress("search")
     entries = search()
     attempts = 0
     successes = 0
@@ -367,6 +379,14 @@ def cycle(db, owner, check=False):
         if not title_metro_hint(title) or CLASSIC_MAP_RE.search(title):
             continue
         source = entry["id"]
+        if (
+            not check
+            and db.execute(
+                "SELECT 1 FROM cooldown WHERE source=? AND expires>?",
+                (source, time.time()),
+            ).fetchone()
+        ):
+            continue
         if (
             not check
             and db.execute("SELECT 1 FROM empty WHERE source=?", (source,)).fetchone()
@@ -411,6 +431,7 @@ def cycle(db, owner, check=False):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--worker", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--local", type=Path, nargs="+")
     logging.basicConfig(level=logging.INFO)
@@ -443,30 +464,16 @@ def main():
                     return
             parser.error(f"Найдено эпизодов {len(paths)} из 3")
     owner = int(os.environ["OWNER_ID"])
-    if api("getWebhookInfo").get("url"):
-        raise RuntimeError("Telegram webhook active")
-    api("sendMessage", json={"chat_id": owner, "text": "Metro Royale запущен"})
-    threading.Thread(target=poll, args=(owner,), daemon=True).start()
-    failures = 0
-    while True:
+    if args.worker:
         try:
             cycle(db, owner)
-            failures = 0
         except Exception as exc:
             logging.warning("Search: %s", type(exc).__name__)
-            failures += 1
-            if failures in (1, 6, 24):
-                try:
-                    api(
-                        "sendMessage",
-                        json={
-                            "chat_id": owner,
-                            "text": "Ошибка обработки Metro. Проверь журнал службы metro.",
-                        },
-                    )
-                except Exception:
-                    logging.warning("Cannot send status")
-        time.sleep(max(300, int(os.getenv("INTERVAL", "3600"))))
+            raise SystemExit(1)
+        return
+    if api("getWebhookInfo").get("url"):
+        raise RuntimeError("Telegram webhook active")
+    guard.supervise(str(Path(__file__).resolve()), db, api, owner, poll)
 
 
 if __name__ == "__main__":

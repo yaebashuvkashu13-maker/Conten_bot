@@ -2,7 +2,7 @@
 Description=Metro Royale highlights
 Wants=network-online.target
 After=network-online.target
-StartLimitIntervalSec=600
+StartLimitIntervalSec=0
 StartLimitBurst=5
 
 [Service]
@@ -16,8 +16,10 @@ Environment=OMP_NUM_THREADS=1
 Environment=PUBG_KILL_NOTIFICATION_CLASSIFIER=/var/lib/metro-bot/notification.joblib
 Environment=PUBG_KILL_NOTIFICATION_SAVE_CROPS=0
 ExecStart=/opt/metro-bot/venv/bin/python -u /opt/metro-bot/app/scripts/pubg_auto.py
-Restart=on-failure
-RestartSec=60
+WatchdogSec=180
+TimeoutStopSec=15
+Restart=always
+RestartSec=30
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectSystem=strict
