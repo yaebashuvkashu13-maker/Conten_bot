@@ -9,3 +9,5 @@ data/highlight_exemplars/**/*.mp4
 /root/data/vod_analysis_cache/
 .ci_test_data/
 
+pubg-auto.sqlite3*
+metro-visual.sqlite3*
