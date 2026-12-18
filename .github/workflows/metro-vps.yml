@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 1a463f720fc9ccdd9e1cc0887741ea2d32f33c55
+          ref: 09b1e7bf2efd4a9d1673700ba13a6393a8512de9
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,14 +49,42 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
-          remote "cd $dir && tar xf - && sed -i 's/^    read .*owner$/& <\\&3/;s/^    read .*token$/& <\\&3/' deploy/metro.sh" < "$RUNNER_TEMP/metro.tar"
-          remote 'systemctl reset-failed metro 2>/dev/null || true'
-          printf '%s\n%s\n' "$OWNER" "$TOKEN" | remote "cd $dir && bash deploy/metro.sh 3<&0 </dev/null"
-          remote 'sleep 10; systemctl is-active --quiet metro && systemctl is-enabled --quiet metro'
+          remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
+          remote "cd $dir && bash -s" <<'UPGRADE'
+          set -eu
+          base=/opt/metro-bot
+          app=$base/app/scripts
+          unit=/etc/systemd/system/metro.service
+          "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
+          systemd-analyze verify deploy/metro.service
+          cp "$app/pubg_auto.py" previous.py
+          cp "$unit" previous.service
+          rollback() {
+            install -m644 previous.py "$app/pubg_auto.py"
+            install -m644 previous.service "$unit"
+            systemctl daemon-reload
+            systemctl restart metro
+          }
+          trap rollback ERR
+          systemctl stop metro
+          install -m644 scripts/metro_guard.py scripts/pubg_auto.py "$app/"
+          install -m644 deploy/metro.service "$unit"
+          systemctl daemon-reload
+          systemctl restart metro
+          sleep 18
+          systemctl is-active --quiet metro
+          systemctl show metro -p WatchdogUSec -p NRestarts
+          invocation=$(systemctl show metro -p InvocationID --value)
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -F 'Metro worker started'
+          trap - ERR
+          if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
+            echo "Probe button failed"
+            exit 1
           fi
+          echo "Probe button accepted"
+          UPGRADE
           remote 'bash -s' <<'CHECK'
           set -eu
           systemctl show metro -p ActiveState -p SubState
