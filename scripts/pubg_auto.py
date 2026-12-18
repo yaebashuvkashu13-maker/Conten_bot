@@ -8,10 +8,10 @@ import re
 import shutil
 import sqlite3
 import tempfile
-import metro_guard as guard
 import time
 from pathlib import Path
 
+import metro_guard as guard
 import numpy as np
 import requests
 from metro_mix import collect, join
@@ -167,13 +167,14 @@ def poll(owner):
 
 
 def process(db, source, owner, folder):
+    start_clock = time.monotonic()
     guard.progress("download", source)
     url = "https://www.youtube.com/watch?v=" + source
     with YoutubeDL(
         {
             "outtmpl": str(folder / "src.%(ext)s"),
             "noplaylist": True,
-            "format": "bv[height<=720]+ba/b[height<=720]",
+            "format": "bv[height=720][vcodec^=avc1]+ba/bv[height<=720]+ba/b[height<=720]",
             "quiet": True,
             "socket_timeout": 30,
             "retries": 3,
@@ -185,8 +186,14 @@ def process(db, source, owner, folder):
     inputs = list(folder.glob("src.*"))
     if len(inputs) != 1 or inputs[0].suffix in (".part", ".ytdl"):
         raise RuntimeError("Download incomplete")
+    downloaded = time.monotonic()
     guard.progress("analysis", source)
     stage(db, source, inputs[0], folder)
+    logging.info(
+        "Timing download=%.1fs processing=%.1fs",
+        downloaded - start_clock,
+        time.monotonic() - downloaded,
+    )
     return deliver(db, owner)
 
 
@@ -422,6 +429,14 @@ def cycle(db, owner, check=False):
                 successes += 1
         except Exception as exc:
             logging.warning("%s: %s", source, type(exc).__name__)
+            if not check:
+                with db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO cooldown VALUES(?,?)",
+                        (source, time.time() + 1800),
+                    )
+                if db.execute("SELECT COUNT(*) FROM pending").fetchone()[0] >= 3:
+                    raise
         attempts += 1
         if attempts >= 4:
             break

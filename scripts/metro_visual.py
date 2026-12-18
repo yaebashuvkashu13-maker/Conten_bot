@@ -1,24 +1,38 @@
 """Rank short Metro Royale scenes. A HUD signal is only a proxy for a kill."""
 
 import subprocess
+import tempfile
+from pathlib import Path
 
+import cv2
 import numpy as np
-from pubg_kill_notification import score_kill_notification_segment
+from pubg_kill_notification import load_config, score_kill_notification_segment
 
 
 def visual_candidates(path, pcm, settings):
+    duration = len(pcm) / 11025
+    config = load_config()
+    cache = (
+        duration <= 180
+        and float(config.get("sample_fps", 1.5)) == 1.5
+        and int(config.get("max_frames", 18)) >= 12
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        yield from scan(path, pcm, settings, Path(tmp) if cache else None)
+
+
+def scan(path, pcm, settings, cache):
     weights, pre, post = settings
     duration = len(pcm) / 11025
-    raw = subprocess.check_output(
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "3", "-filter_threads", "1"]
+    if cache is None:
+        cmd.extend(["-skip_frame", "noref"])
+    cmd.extend(
         [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-threads",
-            "2",
             "-i",
             str(path),
+            "-map",
+            "0:v:0",
             "-vf",
             "fps=3,scale=96:54",
             "-pix_fmt",
@@ -26,9 +40,36 @@ def visual_candidates(path, pcm, settings):
             "-f",
             "rawvideo",
             "-",
-        ],
-        timeout=1200,
+        ]
     )
+    if cache is not None:
+        cmd.extend(
+            [
+                "-map",
+                "0:v:0",
+                "-vf",
+                "fps=1.5",
+                "-q:v",
+                "5",
+                "-threads",
+                "1",
+                "-frames:v",
+                "270",
+                "-start_number",
+                "0",
+                str(cache / "%04d.jpg"),
+            ]
+        )
+    try:
+        raw = subprocess.check_output(cmd, timeout=1200)
+    except subprocess.CalledProcessError:
+        # Keep standard decoding available on codecs without skip-frame support.
+        if cache is not None:
+            raise
+        n = cmd.index("-skip_frame")
+        raw = subprocess.check_output(cmd[:n] + cmd[n + 2 :], timeout=1200)
+    if not raw:
+        raise RuntimeError("No motion frames")
     frames = np.frombuffer(raw, np.uint8).reshape(-1, 54, 96)
     ranked = []
     for start in range(0, int(duration), 8):
@@ -42,8 +83,26 @@ def visual_candidates(path, pcm, settings):
         rms = float(np.sqrt(np.mean(sound**2)))
         ranked.append((motion + min(rms * 100, 10), start, motion, rms))
     for _, start, motion, rms in sorted(ranked, reverse=True)[:12]:
+        samples = None
+        if cache is not None:
+            images = []
+            first = start * 3 // 2
+            for index in range(first, first + 12):
+                file = cache / f"{index:04d}.jpg"
+                if not file.exists():
+                    break
+                frame = cv2.imread(str(file))
+                if frame is None:
+                    break
+                images.append(frame)
+            if len(images) == 12:
+                samples = images
         score, meta = score_kill_notification_segment(
-            path, start, min(8, duration - start), full_frame=True
+            path,
+            start,
+            min(8, duration - start),
+            full_frame=True,
+            sample_frames=samples,
         )
         if not meta.get("notification_frames"):
             raise RuntimeError("Cannot decode notification frames")

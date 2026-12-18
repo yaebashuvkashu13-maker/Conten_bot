@@ -19,6 +19,18 @@ class AutoTest(unittest.TestCase):
             self.db = bot.connect()
         self.addCleanup(self.db.close)
 
+    @patch.dict(os.environ, INTERVAL="3600", DAILY_LIMIT="2")
+    def test_adaptive_pause(self):
+        delay = bot.guard.next_delay
+        self.assertEqual(delay(self.db, 10000), 1800)
+        self.db.execute("INSERT INTO pending VALUES('s','p',0,15,'[]')")
+        self.assertEqual(delay(self.db, 10000), 900)
+        self.db.execute("INSERT INTO deliveries VALUES(9999)")
+        self.assertEqual(delay(self.db, 10000), 3600)
+        self.assertEqual(delay(self.db, 15000), 900)
+        self.db.execute("INSERT INTO deliveries VALUES(10000)")
+        self.assertEqual(delay(self.db, 15000), 3600)
+
     def test_owner_control(self):
         message = dict(
             chat=dict(id=42, type="private"),
@@ -85,6 +97,29 @@ class AutoTest(unittest.TestCase):
                 self.db.execute("SELECT count(*) FROM rejection_reasons").fetchone()[0],
                 0 if action == "yes" else min(i + 1, 5),
             )
+
+    def test_cached_samples(self):
+        frames = bot.np.zeros((24, 54, 96), dtype="uint8")
+        frames[::2] = 100
+        pcm = bot.np.zeros(8 * 11025)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch(
+                "metro_visual.subprocess.check_output", return_value=frames.tobytes()
+            ),
+            patch(
+                "metro_visual.score_kill_notification_segment",
+                return_value=(0, dict(notification_frames=12)),
+            ) as detect,
+        ):
+            folder = Path(tmp)
+            for i in range(12):
+                metro_visual.cv2.imwrite(str(folder / f"{i:04d}.jpg"), frames[i])
+            list(metro_visual.scan(Path("example"), pcm, bot.profile(self.db), folder))
+            self.assertEqual(len(detect.call_args.kwargs["sample_frames"]), 12)
+            (folder / "0005.jpg").unlink()
+            list(metro_visual.scan(Path("example"), pcm, bot.profile(self.db), folder))
+            self.assertIsNone(detect.call_args.kwargs["sample_frames"])
 
     def test_visual_filter(self):
         frames = bot.np.zeros((24, 54, 96), dtype="uint8")

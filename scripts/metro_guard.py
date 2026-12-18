@@ -142,6 +142,19 @@ def tick():
     notify()
 
 
+def next_delay(db, now):
+    interval = max(300, int(os.getenv("INTERVAL", "3600")))
+    delivered, last = db.execute(
+        "SELECT COUNT(*),MAX(stamp) FROM deliveries WHERE stamp>?", (now - 86400,)
+    ).fetchone()
+    if delivered >= max(1, int(os.getenv("DAILY_LIMIT", "2"))) or (
+        last and now - last < interval
+    ):
+        return interval
+    pending = db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+    return min(interval, 900 if pending else 1800)
+
+
 def supervise(script, db, api, owner, poll):
     pulse()
     threading.Thread(target=poll, args=(owner,), daemon=True).start()
@@ -161,7 +174,8 @@ def supervise(script, db, api, owner, poll):
             continue
         if result == "done":
             failures = 0
-            delay = max(300, int(os.getenv("INTERVAL", "3600")))
+            delay = next_delay(db, time.time())
+            logging.info("Next cycle in %d seconds", delay)
         else:
             failures += 1
             delay = min(1800, 30 * 2 ** min(6, failures - 1))

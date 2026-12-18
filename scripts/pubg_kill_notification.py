@@ -315,7 +315,7 @@ def score_kill_notification_segment(
     video_path: Path,
     start_sec: float,
     duration_sec: float,
-    *, full_frame: bool = False,
+    *, full_frame: bool = False, sample_frames: list[np.ndarray] | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Score a transient colored nickname notification regardless of HUD position."""
     config = load_config()
@@ -323,7 +323,7 @@ def score_kill_notification_segment(
         "PUBG_KILL_NOTIFICATION_ENABLED", "1"
     ) != "1":
         return 0.0, {"notification_disabled": True}
-    frames = _decode_sample_frames(
+    frames = sample_frames if sample_frames is not None else _decode_sample_frames(
         video_path,
         start_sec,
         duration_sec,
