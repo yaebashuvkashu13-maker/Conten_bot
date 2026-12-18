@@ -49,6 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -85,13 +86,16 @@ jobs:
           fi
           echo "Probe button accepted"
           UPGRADE
+          fi
           remote 'bash -s' <<'CHECK'
           set -eu
-          systemctl show metro -p ActiveState -p SubState
+          systemctl is-active --quiet metro
+          systemctl show metro -p ActiveState -p SubState -p WatchdogUSec -p NRestarts
           pid=$(systemctl show metro -p MainPID --value)
           if [ "$pid" -gt 0 ]; then
             echo "Probe uptime $(ps -p "$pid" -o etimes=)"
-            echo "Probe worker $(ps --ppid "$pid" -o comm= | grep -E '^ff(mpeg|probe)$' || true)"
+            echo "Probe worker $(ps --ppid "$pid" -o comm= | grep '^python' || true)"
+            echo "Probe watchdog $(systemctl show metro -p WatchdogTimestamp --value)"
             echo "Probe wait $(cat /proc/$pid/wchan)"
           fi
           invocation=$(systemctl show metro -p InvocationID --value)
@@ -103,4 +107,5 @@ jobs:
               print("Probe", t, db.execute("select count(*) from "+t).fetchone()[0])
           PY
           CHECK
+
 
