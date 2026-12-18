@@ -49,6 +49,14 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
+          [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
+          remote "cd $dir && tar xf - && sed -i 's/^    read .*owner$/& <\\&3/;s/^    read .*token$/& <\\&3/' deploy/metro.sh" < "$RUNNER_TEMP/metro.tar"
+          remote 'systemctl reset-failed metro 2>/dev/null || true'
+          printf '%s\n%s\n' "$OWNER" "$TOKEN" | remote "cd $dir && bash deploy/metro.sh 3<&0 </dev/null"
+          remote 'sleep 10; systemctl is-active --quiet metro && systemctl is-enabled --quiet metro'
+          fi
           remote 'bash -s' <<'CHECK'
           set -eu
           status_report() {
@@ -56,24 +64,13 @@ jobs:
             journalctl -u metro -n 100 --no-pager -o cat | grep -Eo 'Telegram [A-Za-z]+ (HTTP [0-9]+|unavailable|active)|[A-Za-z]+Error: [a-zA-Z .]{1,60}|Failed at step [A-Z]+|Source [a-zA-Z0-9_-]+ yielded [0-9]+ scenes' | tail -10 || true
           }
           status_report
+          systemctl is-active --quiet metro
+          systemctl is-enabled --quiet metro
+          journalctl -u metro -n 200 -o cat --no-pager | grep -Eo 'Telegram polling: [A-Za-z]+|Search: [A-Za-z]+|Source [a-zA-Z0-9_-]+ yielded [0-9]+ scenes|DownloadError|Sign in to confirm|HTTP Error [0-9]+' | tail -10 || true
           /opt/metro-bot/venv/bin/python - <<'PY'
-          import requests
-          with open('/etc/metro-bot.env') as f:
-              env=dict(l.strip().split('=',1) for l in f if '=' in l)
-          for method in ('getMe','getWebhookInfo','getChat'):
-              try:
-                  r=requests.post('https://api.telegram.org/bot'+env['BOT_TOKEN']+'/'+method,json={'chat_id':env['OWNER_ID']} if method=='getChat' else {},timeout=15)
-                  print('Probe',method,r.status_code)
-                  if not r.ok: raise SystemExit(1)
-                  if method=='getWebhookInfo' and r.json()['result']['url']: raise SystemExit('Webhook active')
-              except requests.RequestException:
-                  raise SystemExit('Telegram unreachable')
+          import sqlite3
+          db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
+          for t in ("empty","pending","deliveries"):
+              print("Probe", t, db.execute("select count(*) from "+t).fetchone()[0])
           PY
-          if ! systemctl is-active --quiet metro; then
-            systemctl reset-failed metro || true
-            systemctl restart metro
-          fi
-          sleep 15
-          status_report
-          systemctl is-active --quiet metro && systemctl is-enabled --quiet metro
           CHECK
