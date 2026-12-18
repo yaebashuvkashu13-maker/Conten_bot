@@ -1,11 +1,12 @@
 """One private Telegram chat, one worker. Run from the repository root."""
+
 import argparse
 import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
-import subprocess
 import tempfile
 import threading
 import time
@@ -13,19 +14,30 @@ from pathlib import Path
 
 import numpy as np
 import requests
+from metro_mix import collect, join
+from pubg_metro_royale_gate import CLASSIC_MAP_RE, title_metro_hint
 from yt_dlp import YoutubeDL
-from pubg_fight_segment import _score_pcm, _gunfire_active_flags
-
-from metro_visual import visual_candidates
 
 DB = "metro-visual.sqlite3"
-ACTIONS = {"yes": "👍", "no": "👎", "late": "Начать раньше",
-           "early": "Сократить начало", "tail": "Продлить конец", "short": "Сократить конец"}
+ACTIONS = {
+    "yes": "👍",
+    "no": "👎",
+    "late": "Начать раньше",
+    "early": "Сократить начало",
+    "tail": "Продлить конец",
+    "short": "Сократить конец",
+}
 
 
-REASONS = {"run": "Беготня", "loot": "Лут без боя", "nokill": "Без убийства",
-           "npc": "Бот или босс", "menu": "Меню"}
+REASONS = {
+    "run": "Беготня",
+    "loot": "Лут без боя",
+    "nokill": "Без убийства",
+    "npc": "Бот или босс",
+    "menu": "Меню",
+}
 ACTIONS.update(REASONS)
+ACTIONS["why"] = "Правки"
 
 
 def connect():
@@ -36,6 +48,8 @@ def connect():
         pre INTEGER DEFAULT 0, post INTEGER DEFAULT 0, sent INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS rejection_reasons(
         clip INTEGER, reason TEXT, PRIMARY KEY(clip,reason));
+    CREATE TABLE IF NOT EXISTS pending(source TEXT,file TEXT PRIMARY KEY,start REAL,end REAL,features TEXT);
+    CREATE TABLE IF NOT EXISTS deliveries(stamp REAL);
     CREATE TABLE IF NOT EXISTS empty(source TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER);
     INSERT OR IGNORE INTO cursor_state VALUES(1,0);
@@ -45,64 +59,27 @@ def connect():
 
 def profile(db):
     weights = np.zeros(4)
-    for data, vote in db.execute("SELECT features,vote FROM clips WHERE sent AND vote!=0 ORDER BY id"):
+    for data, vote in db.execute(
+        "SELECT features,vote FROM clips WHERE sent AND vote!=0 ORDER BY id"
+    ):
         x = np.array(json.loads(data))
-        weights += .45 * vote * x / (1 + np.exp(np.clip(vote * (weights @ x), -30, 30)))
+        weights += (
+            0.45 * vote * x / (1 + np.exp(np.clip(vote * (weights @ x), -30, 30)))
+        )
     a, b = db.execute("SELECT total(pre),total(post) FROM clips WHERE sent").fetchone()
-    return weights, float(np.clip(.8 + .4*a, .2, 3)), float(np.clip(3 + .5*b, 1, 6))
-
-
-def choose(pcm, settings):
-    weights, pre, post = settings
-    rate = 11025
-    duration = len(pcm)/rate
-    rows = []
-    for i in range(0, len(pcm)-rate+1, rate):
-        gun, burst, rms = _score_pcm(pcm[i:i+rate])
-        rows.append(dict(gun=gun, burst=burst, rms=rms))
-    hot = [i for i, flag in enumerate(_gunfire_active_flags(rows, 0))
-           if flag and rows[i]["burst"] >= 3]
-    groups = []
-    for i in hot:
-        if not groups or i-groups[-1][-1] > 2 or i-groups[-1][0] >= 12:
-            groups.append([])
-        groups[-1].append(i)
-    candidates = []
-    for group in groups:
-        span = group[-1]-group[0]+1
-        if len(group) < 3 or span < 5:
-            continue
-        gun, burst, rms = np.mean([[rows[i][k] for k in ("gun","burst","rms")]
-                                   for i in group], axis=0)
-        if gun < .055 or burst < 4.8:
-            continue
-        x = np.minimum([gun/.15, burst/12, rms/.12, span/12], 1.) - .5
-        score = (weights + [.8,.5,.1,.3]) @ x + .4*len(group)/span
-        candidates.append((score, max(0., group[0]-pre),
-                           min(duration, group[-1]+1+post), x.tolist()))
-    return max(candidates, default=None)
-
-
-def extract(path, output, settings):
-    base = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
-    raw = subprocess.check_output(base + ["-i", str(path), "-vn", "-ac", "1",
-        "-ar", "11025", "-f", "s16le", "-"], timeout=300)
-    best = max(visual_candidates(path, np.frombuffer(raw, dtype="<i2"), settings), default=None)
-    if best and best[2]-best[1] < 12:
-        return None
-    if best:
-        _, start, end, _ = best
-        subprocess.run(base + ["-ss", str(start), "-i", str(path), "-t", str(end-start),
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264",
-            "-pix_fmt", "yuv420p", "-preset", "veryfast", "-maxrate", "8M",
-            "-bufsize", "12M", "-c:a", "aac", "-movflags", "+faststart", str(output)],
-            check=True, timeout=180)
-    return best
+    return (
+        weights,
+        float(np.clip(0.8 + 0.4 * a, 0.2, 3)),
+        float(np.clip(3 + 0.5 * b, 1, 6)),
+    )
 
 
 def api(method, **kwargs):
     url = f"https://api.telegram.org/bot{os.environ['BOT_TOKEN']}/{method}"
-    response = requests.post(url, timeout=90, **kwargs)
+    try:
+        response = requests.post(url, timeout=90, **kwargs)
+    except requests.RequestException:
+        raise RuntimeError(f"Telegram {method} unavailable") from None
     if not response.ok:
         raise RuntimeError(f"Telegram {method} HTTP {response.status_code}")
     return response.json()["result"]
@@ -111,26 +88,44 @@ def api(method, **kwargs):
 def feedback(db, update, owner):
     q = update.get("callback_query", {})
     msg = q.get("message", {})
-    match = re.fullmatch(r"([a-z]+):(\d{1,15})", q.get("data",""))
+    match = re.fullmatch(r"([a-z]+):(\d{1,15})", q.get("data", ""))
     accepted = False
     with db:
-        if (match and q["from"]["id"] == owner and msg["chat"]["id"] == owner
-                and match[1] in ACTIONS):
+        if (
+            match
+            and q["from"]["id"] == owner
+            and msg["chat"]["id"] == owner
+            and match[1] in ACTIONS
+            and match[1] != "why"
+        ):
             action = match[1]
             reason = action if action in REASONS else None
             if reason:
                 action = "no"
-            field, value = {"yes": ("vote",1), "no": ("vote",-1),
-                "late": ("pre",1), "early": ("pre",-1),
-                "tail": ("post",1), "short": ("post",-1)}[action]
-            accepted = db.execute(f"UPDATE clips SET {field}=? WHERE id=?",
-                                  (value, int(match[2]))).rowcount == 1
+            field, value = {
+                "yes": ("vote", 1),
+                "no": ("vote", -1),
+                "late": ("pre", 1),
+                "early": ("pre", -1),
+                "tail": ("post", 1),
+                "short": ("post", -1),
+            }[action]
+            accepted = (
+                db.execute(
+                    f"UPDATE clips SET {field}=? WHERE id=?", (value, int(match[2]))
+                ).rowcount
+                == 1
+            )
             if accepted and reason:
-                db.execute("INSERT OR IGNORE INTO rejection_reasons VALUES(?,?)",
-                           (int(match[2]), reason))
+                db.execute(
+                    "INSERT OR IGNORE INTO rejection_reasons VALUES(?,?)",
+                    (int(match[2]), reason),
+                )
             elif accepted and action == "yes":
-                db.execute("DELETE FROM rejection_reasons WHERE clip=?", (int(match[2]),))
-        db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
+                db.execute(
+                    "DELETE FROM rejection_reasons WHERE clip=?", (int(match[2]),)
+                )
+        db.execute("UPDATE cursor_state SET offset=?", (update["update_id"] + 1,))
     return accepted
 
 
@@ -139,12 +134,26 @@ def poll(owner):
     while True:
         try:
             offset = db.execute("SELECT offset FROM cursor_state").fetchone()[0]
-            for update in api("getUpdates", json={"offset":offset,"timeout":25,
-                                                  "allowed_updates":["callback_query"]}):
+            for update in api(
+                "getUpdates",
+                json={
+                    "offset": offset,
+                    "timeout": 25,
+                    "allowed_updates": ["callback_query"],
+                },
+            ):
                 ok = feedback(db, update, owner)
                 if "callback_query" in update:
-                    api("answerCallbackQuery", json={"callback_query_id":update["callback_query"]["id"],
-                        "text":"Учту в следующих клипах" if ok else "Недоступно"})
+                    if update["callback_query"].get("data", "").startswith("why:"):
+                        details(db, update, owner)
+                        ok = True
+                    api(
+                        "answerCallbackQuery",
+                        json={
+                            "callback_query_id": update["callback_query"]["id"],
+                            "text": "Учту в следующих клипах" if ok else "Недоступно",
+                        },
+                    )
         except Exception as exc:
             logging.warning("Telegram polling: %s", type(exc).__name__)
             time.sleep(10)
@@ -152,88 +161,312 @@ def poll(owner):
 
 def process(db, source, owner, folder):
     url = "https://www.youtube.com/watch?v=" + source
-    with YoutubeDL({"outtmpl":str(folder/"src.%(ext)s"), "noplaylist":True,
-                    "format":"bv[height<=720]+ba/b[height<=720]", "quiet":True,
-                    "match_filter":limit}) as ydl:
+    with YoutubeDL(
+        {
+            "outtmpl": str(folder / "src.%(ext)s"),
+            "noplaylist": True,
+            "format": "bv[height<=720]+ba/b[height<=720]",
+            "quiet": True,
+            "socket_timeout": 30,
+            "retries": 3,
+            "max_filesize": 1_500_000_000,
+            "match_filter": limit,
+        }
+    ) as ydl:
         ydl.extract_info(url, download=True)
     inputs = list(folder.glob("src.*"))
-    if len(inputs) != 1:
+    if len(inputs) != 1 or inputs[0].suffix in (".part", ".ytdl"):
+        raise RuntimeError("Download incomplete")
+    stage(db, source, inputs[0], folder)
+    return deliver(db, owner)
+
+
+def preference_filter(db):
+    # Compare against nearby rated examples, ignoring source length.
+    history = db.execute("""
+        SELECT c.features,c.vote,group_concat(r.reason)
+        FROM clips c LEFT JOIN rejection_reasons r ON c.id=r.clip
+        WHERE c.sent AND c.vote!=0 GROUP BY c.id ORDER BY c.id DESC LIMIT 300
+    """).fetchall()
+    examples = [
+        (np.array(json.loads(data)[:3]), vote, (reasons or "").split(","))
+        for data, vote, reasons in history
+    ]
+
+    def accept(features):
+        point = np.array(features[:3])
+        votes = []
+        for example, vote, reasons in examples:
+            scale = np.array([3.0, 1.0, 1.0])
+            if "nokill" in reasons:
+                scale[0] = 5.0
+            if any(reason in reasons for reason in ("run", "loot", "menu")):
+                scale[1] = 2.0
+            distance = np.linalg.norm((point - example) * scale)
+            if distance < 0.22:
+                votes.append((distance, vote))
+        nearest = sorted(votes)[:5]
+        return len(nearest) < 3 or sum(v for _, v in nearest) > -3
+
+    return accept
+
+
+def stage(db, source, path, folder):
+    queue = Path("metro-queue")
+    queue.mkdir(exist_ok=True)
+    scenes = collect(path, folder, profile(db), accept=preference_filter(db))
+    with db:
+        for start, end, x, video in scenes:
+            name = f"{source}-{int(start * 1000)}"
+            target = queue / (name + ".mp4")
+            shutil.copyfile(video, target.with_suffix(".tmp"))
+            target.with_suffix(".tmp").replace(target)
+            db.execute(
+                "INSERT INTO pending VALUES(?,?,?,?,?)",
+                (source, str(target), start, end, json.dumps(x)),
+            )
+        db.execute("INSERT OR IGNORE INTO empty VALUES(?)", (source,))
+    logging.info("Source %s yielded %d scenes", source, len(scenes))
+
+
+def quota(db):
+    cap = max(1, int(os.getenv("DAILY_LIMIT", "2")))
+    return (
+        db.execute(
+            "SELECT count(*) FROM deliveries WHERE stamp>=?", (time.time() - 86400,)
+        ).fetchone()[0]
+        < cap
+    )
+
+
+def deliver(db, owner):
+    if not quota(db):
         return False
-    output = folder/"clip.mp4"
-    best = extract(inputs[0], output, profile(db))
-    if not best:
+    rows = db.execute("SELECT * FROM pending ORDER BY rowid LIMIT 3").fetchall()
+    for source, file, *_ in rows:
+        if not Path(file).is_file():
+            with db:
+                db.execute("DELETE FROM pending WHERE file=?", (file,))
+                db.execute("DELETE FROM empty WHERE source=?", (source,))
+            return False
+    if len(rows) < 3:
+        return False
+    paths = [Path(row[1]) for row in rows]
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / "metro.mp4"
+        duration = join(paths, output)
+        keys, keyboard, links = [], [], []
         with db:
-            db.execute("INSERT OR IGNORE INTO empty VALUES(?)", (source,))
-        return False
-    _, start, end, x = best
-    with db:
-        key = db.execute("INSERT OR REPLACE INTO clips(source,features,start,end) VALUES(?,?,?,?)",
-                         (source,json.dumps(x),start,end)).lastrowid
-    buttons = [{"text":label,"callback_data":f"{action}:{key}"} for action,label in ACTIONS.items()]
-    keyboard = {"inline_keyboard":[buttons[i:i+2] for i in range(0,len(buttons),2)]}
-    with output.open("rb") as stream:
-        api("sendVideo", files={"video":stream}, data={"chat_id":owner,
-            "caption":f"PUBG • {end-start:.1f} с\n{url}&t={int(start)}s",
-            "reply_markup":json.dumps(keyboard)})
-    with db:
-        db.execute("UPDATE clips SET sent=1 WHERE id=?", (key,))
+            for i, (source, file, start, end, features) in enumerate(rows, 1):
+                db.execute(
+                    "INSERT OR IGNORE INTO clips(source,features,start,end) VALUES(?,?,?,?)",
+                    (file, features, start, end),
+                )
+                key = db.execute(
+                    "SELECT id FROM clips WHERE source=?", (file,)
+                ).fetchone()[0]
+                keys.append(key)
+                links.append(f"{i}. https://youtu.be/{source}?t={int(start)}")
+                keyboard.append(
+                    [
+                        {
+                            "text": f"{i} {ACTIONS[action]}",
+                            "callback_data": f"{action}:{key}",
+                        }
+                        for action in ("yes", "no", "why")
+                    ]
+                )
+        with output.open("rb") as stream:
+            api(
+                "sendVideo",
+                files={"video": stream},
+                data={
+                    "chat_id": owner,
+                    "supports_streaming": "true",
+                    "caption": f"Metro Royale • {duration:.1f} с\n" + "\n".join(links),
+                    "reply_markup": json.dumps({"inline_keyboard": keyboard}),
+                },
+            )
+        with db:
+            db.executemany("UPDATE clips SET sent=1 WHERE id=?", [(k,) for k in keys])
+            db.executemany(
+                "DELETE FROM pending WHERE file=?", [(str(p),) for p in paths]
+            )
+            db.execute("INSERT INTO deliveries VALUES(?)", (time.time(),))
+        for path in paths:
+            path.unlink(missing_ok=True)
     return True
 
 
+def details(db, update, owner):
+    q = update.get("callback_query", {})
+    match = re.fullmatch(r"why:(\d{1,15})", q.get("data", ""))
+    if not match or q.get("from", {}).get("id") != owner:
+        return
+    msg = q.get("message", {})
+    if msg.get("chat", {}).get("id") != owner:
+        return
+    key = int(match[1])
+    row = db.execute("SELECT source,start FROM clips WHERE id=?", (key,)).fetchone()
+    if not row:
+        return
+    buttons = [
+        {"text": v, "callback_data": f"{k}:{key}"}
+        for k, v in ACTIONS.items()
+        if k not in ("yes", "no", "why")
+    ]
+    api(
+        "sendMessage",
+        json={
+            "chat_id": owner,
+            "text": f"Эпизод {key} • {int(row[1])} с. Причина отказа или правка границ",
+            "reply_parameters": {"message_id": msg["message_id"]},
+            "reply_markup": {
+                "inline_keyboard": [
+                    buttons[i : i + 2] for i in range(0, len(buttons), 2)
+                ]
+            },
+        },
+    )
+
+
 def limit(info, *, incomplete=False):
-    if incomplete is not True and (info.get("is_live") or not 30 <= (info.get("duration") or 0) <= 1800):
+    if incomplete is not True and (
+        info.get("is_live") or not 30 <= (info.get("duration") or 0) <= 1800
+    ):
         return "Только записи от 30 секунд до 30 минут"
 
 
-def cycle(db, owner):
-    query = os.getenv("PUBG_QUERY","PUBG Mobile Metro Royale gameplay no commentary")
-    with YoutubeDL({"extract_flat":True,"quiet":True}) as ydl:
-        entries = ydl.extract_info("ytsearch30:"+query, download=False)["entries"]
+def search():
+    queries = [
+        "PUBG Mobile Metro Royale gameplay no commentary",
+        "ПУБГ Мобайл Метро Рояль соло против сквадов",
+        "PUBG Mobile Metro Royale solo vs squad",
+    ]
+    query = os.getenv("PUBG_QUERY") or queries[int(time.time() // 3600) % len(queries)]
+    with YoutubeDL({"extract_flat": True, "quiet": True, "socket_timeout": 30}) as ydl:
+        entries = ydl.extract_info("ytsearch30:" + query, download=False)["entries"]
+    return list(entries)
+
+
+def cycle(db, owner, check=False):
+    if not check and (not quota(db) or deliver(db, owner)):
+        return
+    entries = search()
     attempts = 0
+    successes = 0
     entries = [e for e in entries if e]
-    if entries:
-        shift = (int(time.time() // 3600) * 4) % len(entries)
-        entries = entries[shift:] + entries[:shift]
+    if not entries:
+        raise RuntimeError("Empty search")
+    shift = (int(time.time() // 3600) * 4) % len(entries)
+    entries = entries[shift:] + entries[:shift]
     for entry in entries:
-        if not entry or not re.fullmatch(r"[\w-]{11}",entry.get("id","")):
+        if not entry or not re.fullmatch(r"[\w-]{11}", entry.get("id", "")):
+            continue
+        title = entry.get("title") or ""
+        if not title_metro_hint(title) or CLASSIC_MAP_RE.search(title):
             continue
         source = entry["id"]
-        if db.execute("SELECT source FROM clips WHERE sent AND source=? UNION SELECT source FROM empty WHERE source=?",
-                      (source,source)).fetchone():
+        if (
+            not check
+            and db.execute("SELECT 1 FROM empty WHERE source=?", (source,)).fetchone()
+        ):
             continue
         if not 30 <= (entry.get("duration") or 60) <= 1800:
             continue
         try:
             with tempfile.TemporaryDirectory() as tmp:
+                if check:
+                    with YoutubeDL(
+                        {
+                            "outtmpl": tmp + "/sample.%(ext)s",
+                            "test": True,
+                            "noplaylist": True,
+                            "socket_timeout": 20,
+                            "format": "b[height<=720]/bv[height<=720]",
+                            "match_filter": limit,
+                        }
+                    ) as ydl:
+                        ydl.extract_info(
+                            "https://www.youtube.com/watch?v=" + source, download=True
+                        )
+                    if any(
+                        f.suffix not in (".part", ".ytdl") and f.stat().st_size > 0
+                        for f in Path(tmp).glob("sample.*")
+                    ):
+                        print("YouTube sample OK", source)
+                        return
+                    raise RuntimeError("Empty sample")
                 if process(db, source, owner, Path(tmp)):
                     return
+                successes += 1
         except Exception as exc:
             logging.warning("%s: %s", source, type(exc).__name__)
         attempts += 1
         if attempts >= 4:
             break
+    if check or (attempts and not successes):
+        raise RuntimeError("No accessible Metro Royale source")
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--local", type=Path)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--local", type=Path, nargs="+")
+    logging.basicConfig(level=logging.INFO)
     args = parser.parse_args()
     db = connect()
+    if args.check:
+        cycle(db, None, check=True)
+        return
     if args.local:
-        target = args.local.with_suffix(".highlight.mp4")
+        target = Path("metro.highlight.mp4")
         if target.exists():
             parser.error(f"Уже существует {target}")
-        print(target if extract(args.local,target,profile(db)) else "Нет подходящей перестрелки")
-        return
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i, path in enumerate(dict.fromkeys(p.resolve() for p in args.local)):
+                folder = Path(tmp) / str(i)
+                folder.mkdir()
+                paths.extend(
+                    r[3]
+                    for r in collect(
+                        path,
+                        folder,
+                        profile(db),
+                        3 - len(paths),
+                        accept=preference_filter(db),
+                    )
+                )
+                if len(paths) == 3:
+                    print(target, join(paths, target))
+                    return
+            parser.error(f"Найдено эпизодов {len(paths)} из 3")
     owner = int(os.environ["OWNER_ID"])
-    api("getMe")
-    threading.Thread(target=poll,args=(owner,),daemon=True).start()
+    if api("getWebhookInfo").get("url"):
+        raise RuntimeError("Telegram webhook active")
+    api("sendMessage", json={"chat_id": owner, "text": "Metro Royale запущен"})
+    threading.Thread(target=poll, args=(owner,), daemon=True).start()
+    failures = 0
     while True:
         try:
             cycle(db, owner)
+            failures = 0
         except Exception as exc:
             logging.warning("Search: %s", type(exc).__name__)
-        time.sleep(3600)
+            failures += 1
+            if failures in (1, 6, 24):
+                try:
+                    api(
+                        "sendMessage",
+                        json={
+                            "chat_id": owner,
+                            "text": "Ошибка обработки Metro. Проверь журнал службы metro.",
+                        },
+                    )
+                except Exception:
+                    logging.warning("Cannot send status")
+        time.sleep(max(300, int(os.getenv("INTERVAL", "3600"))))
 
 
 if __name__ == "__main__":

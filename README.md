@@ -1,5 +1,8 @@
 # Conten_bot
 
+**PUBG Mobile Metro Royale** — [установка и запуск на Ubuntu](PUBG_AUTO.md). Для этой ветки используйте `sudo bash deploy/metro.sh`. Ниже описана прежняя сборка для нескольких игр.
+
+
 > **Для AI-агентов и новых разработчиков:** вся архитектура, VPS, Telegram, Smart Edit, данные и типичные ошибки — в **[docs/AGENT_HANDBOOK.md](docs/AGENT_HANDBOOK.md)**.  
 > VOD pipeline (MLBB / PUBG / multi-game): **[docs/MLBB_VOD_PIPELINE.md](docs/MLBB_VOD_PIPELINE.md)**  
 > Env-шаблон: **[config/video_bot.env.example](config/video_bot.env.example)**

@@ -315,6 +315,7 @@ def score_kill_notification_segment(
     video_path: Path,
     start_sec: float,
     duration_sec: float,
+    *, full_frame: bool = False,
 ) -> tuple[float, dict[str, Any]]:
     """Score a transient colored nickname notification regardless of HUD position."""
     config = load_config()
@@ -332,7 +333,9 @@ def score_kill_notification_segment(
     if not frames:
         return 0.0, {"notification_frames": 0, "notification_hits": 0}
     try:
-        if os.environ.get("VOD_VIEWPORT_CACHE", "1") == "1":
+        if full_frame:
+            viewport = None
+        elif os.environ.get("VOD_VIEWPORT_CACHE", "1") == "1":
             from vod_viewport_cache import detect_viewport_cached
 
             viewport = detect_viewport_cached(video_path, start_sec, duration_sec)

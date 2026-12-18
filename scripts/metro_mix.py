@@ -1,0 +1,155 @@
+"""Normalize each scene before joining, so sources can differ in FPS and size."""
+
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+from metro_visual import visual_candidates
+
+
+def probe(path):
+    return json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration:stream=codec_type,width,height,duration",
+                "-of",
+                "json",
+                str(path),
+            ],
+            timeout=30,
+        )
+    )
+
+
+def render(path, target, start, duration):
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-ss",
+            str(start),
+            "-i",
+            str(path),
+            "-t",
+            str(duration),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-vf",
+            "fps=30,scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-maxrate",
+            "5M",
+            "-bufsize",
+            "6M",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-shortest",
+            str(target),
+        ],
+        check=True,
+        timeout=300,
+    )
+    streams = probe(target)["streams"]
+    return len(streams) == 2 and all(
+        12 <= float(s.get("duration", 0)) <= 16.6 for s in streams
+    )
+
+
+def collect(path, folder, settings, count=3, accept=None):
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "11025",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        timeout=300,
+    )
+    candidates = visual_candidates(path, np.frombuffer(raw, dtype="<i2"), settings)
+    selected = []
+    for score, start, end, x in sorted(candidates, reverse=True):
+        if accept is not None and not accept(x):
+            continue
+        if end - start < 12 or any(
+            start < b + 1 and end > a - 1 for a, b, *_ in selected
+        ):
+            continue
+        target = folder / f"scene{len(selected)}.mp4"
+        if render(path, target, start, end - start):
+            selected.append((start, end, x, target))
+        if len(selected) == count:
+            break
+    return selected
+
+
+def join(paths, target):
+    if len(paths) != 3:
+        raise ValueError("Need three scenes")
+    # Only use internal numeric names in the concat manifest.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        for i, path in enumerate(paths):
+            (folder / f"{i}.mp4").symlink_to(path.resolve())
+        manifest = folder / "list.txt"
+        manifest.write_text("file 0.mp4\nfile 1.mp4\nfile 2.mp4\n")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "concat",
+                "-i",
+                str(manifest),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(target),
+            ],
+            check=True,
+            timeout=120,
+        )
+    duration = float(probe(target)["format"]["duration"])
+    if not 35 <= duration <= 50 or target.stat().st_size > 49_000_000:
+        raise ValueError("Invalid montage")
+    return duration

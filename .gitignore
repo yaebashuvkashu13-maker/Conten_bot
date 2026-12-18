@@ -11,3 +11,6 @@ data/highlight_exemplars/**/*.mp4
 
 pubg-auto.sqlite3*
 metro-visual.sqlite3*
+
+metro-queue/
+metro.highlight.mp4

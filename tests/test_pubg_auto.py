@@ -1,78 +1,221 @@
+import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-import subprocess
-import json
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import metro_mix
+import metro_visual
 import pubg_auto as bot
 
 
 class AutoTest(unittest.TestCase):
     def setUp(self):
-        with patch.object(bot,"DB",":memory:"):
+        with patch.object(bot, "DB", ":memory:"):
             self.db = bot.connect()
         self.addCleanup(self.db.close)
 
     def test_rejections(self):
         self.db.execute("INSERT INTO clips(sent) VALUES(1)")
         for i, action in enumerate([*bot.REASONS, "npc", "yes"]):
-            self.assertTrue(bot.feedback(self.db, {"update_id":i, "callback_query":{
-                "from":{"id":42},"message":{"chat":{"id":42}}, "data":action+":1"}},42))
-            self.assertEqual(self.db.execute("SELECT vote FROM clips").fetchone()[0],
-                             1 if action=="yes" else -1)
-            self.assertEqual(self.db.execute("SELECT count(*) FROM rejection_reasons").fetchone()[0],
-                             0 if action=="yes" else min(i+1,5))
-
-    def test_silence(self):
-        self.assertIsNone(bot.choose(bot.np.zeros(110250),bot.profile(self.db)))
+            self.assertTrue(
+                bot.feedback(
+                    self.db,
+                    {
+                        "update_id": i,
+                        "callback_query": {
+                            "from": {"id": 42},
+                            "message": {"chat": {"id": 42}},
+                            "data": action + ":1",
+                        },
+                    },
+                    42,
+                )
+            )
+            self.assertEqual(
+                self.db.execute("SELECT vote FROM clips").fetchone()[0],
+                1 if action == "yes" else -1,
+            )
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM rejection_reasons").fetchone()[0],
+                0 if action == "yes" else min(i + 1, 5),
+            )
 
     def test_visual_filter(self):
-        frames = bot.np.zeros((24,54,96),dtype="uint8")
-        pcm = bot.np.zeros(8*11025)
+        frames = bot.np.zeros((24, 54, 96), dtype="uint8")
+        pcm = bot.np.zeros(8 * 11025)
+
         def run():
-            with patch("metro_visual.subprocess.check_output",return_value=frames.tobytes()):
-                return list(bot.visual_candidates(Path("example.mp4"),pcm,bot.profile(self.db)))
+            with patch(
+                "metro_visual.subprocess.check_output", return_value=frames.tobytes()
+            ):
+                return list(
+                    metro_visual.visual_candidates(
+                        Path("example.mp4"), pcm, bot.profile(self.db)
+                    )
+                )
+
         with patch("metro_visual.score_kill_notification_segment") as detect:
             self.assertFalse(run())
             detect.assert_not_called()
             frames[::2] = 100
-            detect.return_value = (.1,dict(notification_frames=12,notification_hit=False))
+            detect.return_value = (
+                0.1,
+                dict(notification_frames=12, notification_hit=False),
+            )
             self.assertFalse(run())
-            detect.return_value = (.6,dict(notification_frames=12,notification_hit=True))
-            self.assertEqual(len(run()),1)
+            detect.return_value = (
+                0.6,
+                dict(notification_frames=12, notification_hit=True),
+            )
+            self.assertEqual(len(run()), 1)
 
-    @patch("pubg_auto.visual_candidates",return_value=[(.6,0,14,[0,0,0,0])])
-    def test_delivery(self, candidates):
+    def test_repeated_dislikes(self):
+        for i in range(3):
+            self.db.execute(
+                "INSERT INTO clips(features,vote,sent) VALUES('[0,0,0,0]',-1,1)"
+            )
+        accept = bot.preference_filter(self.db)
+        self.assertFalse(accept([0, 0, 0, 0]))
+        self.assertTrue(accept([0.4, 0.4, 0.4, 0]))
+        self.db.execute("UPDATE clips SET vote=1 WHERE id=2")
+        self.assertTrue(bot.preference_filter(self.db)([0, 0, 0, 0]))
+
+    def test_queue(self):
+        old = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=s=320x180:d=14",
-                "-f","lavfi","-i",r"aevalsrc=if(between(t\,3\,10)*lt(mod(t\,0.3)\,0.016)\,0.8*sin(6000*t)\,0):d=14",
-                "-c:a","pcm_s16le",str(folder/"src.mkv")],check=True)
-            with patch.object(bot,"YoutubeDL"), patch.object(bot,"api") as api:
-                self.assertTrue(bot.process(self.db,"abcdefghijk",42,folder))
-                data = api.call_args.kwargs["data"]
-                self.assertEqual(data["chat_id"],42)
-                self.assertEqual(len(json.loads(data["reply_markup"])["inline_keyboard"]),6)
-            length = subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration",
-                "-of","csv=p=0",str(folder/"clip.mp4")])
-            self.assertTrue(13.9 <= float(length) <= 14.1)
-            self.assertEqual(self.db.execute("SELECT sent FROM clips").fetchone()[0],1)
+            os.chdir(tmp)
+            try:
+
+                def fake(path, folder, settings, accept):
+                    path.write_bytes(b"scene")
+                    return [(0, 15, [0.1] * 4, path)]
+
+                def combine(paths, target):
+                    self.assertEqual(len(set(paths)), 3)
+                    target.write_bytes(b"video")
+                    return 45
+
+                with (
+                    patch.object(bot, "collect", fake),
+                    patch.object(bot, "join", combine),
+                    patch.object(bot, "api") as api,
+                ):
+                    for i in range(2):
+                        bot.stage(self.db, str(i), Path("video"), Path("."))
+                    self.assertFalse(bot.deliver(self.db, 42))
+                    bot.stage(self.db, "2", Path("video"), Path("."))
+                    api.side_effect = RuntimeError
+                    with self.assertRaises(RuntimeError):
+                        bot.deliver(self.db, 42)
+                    self.assertEqual(
+                        self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 3
+                    )
+                    api.side_effect = None
+                    self.assertTrue(bot.deliver(self.db, 42))
+                    data = api.call_args.kwargs["data"]
+                    keys = json.loads(data["reply_markup"])["inline_keyboard"]
+                    self.assertEqual(
+                        [r[0]["callback_data"] for r in keys],
+                        ["yes:1", "yes:2", "yes:3"],
+                    )
+                    self.assertFalse(bot.deliver(self.db, 42))
+                    with patch.dict(os.environ, DAILY_LIMIT="1"):
+                        self.assertFalse(bot.quota(self.db))
+                    self.assertEqual(
+                        self.db.execute("SELECT sum(sent) FROM clips").fetchone()[0], 3
+                    )
+            finally:
+                os.chdir(old)
+
+    def test_nonoverlap(self):
+        candidates = [
+            (0.9, 0, 15, []),
+            (0.8, 8, 23, []),
+            (0.7, 16, 31, []),
+            (0.6, 32, 47, []),
+        ]
+        with (
+            patch("metro_mix.subprocess.check_output", return_value=b"00"),
+            patch("metro_mix.visual_candidates", return_value=candidates),
+            patch("metro_mix.render", return_value=True),
+        ):
+            scenes = metro_mix.collect(Path("src"), Path("."), bot.profile(self.db))
+            self.assertEqual([s[0] for s in scenes], [0, 16, 32])
+
+    @unittest.skipUnless(os.getenv("METRO_RENDER_TEST")=="1","opt-in FFmpeg test")
+    def test_real_render(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "source.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=blue:s=320x180:d=13",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=600:duration=13",
+                    str(src),
+                ],
+                check=True,
+            )
+            scene = src.with_name("scene.mp4")
+            self.assertTrue(metro_mix.render(src, scene, 0, 12.5))
+            target = src.with_name("out.mp4")
+            self.assertAlmostEqual(metro_mix.join([scene] * 3, target), 37.5, delta=0.2)
+            v, a = metro_mix.probe(target)["streams"]
+            self.assertEqual(
+                (v["width"], v["height"], a["codec_type"]), (1080, 1920, "audio")
+            )
+
+    def test_search(self):
+        with (
+            patch.object(bot, "YoutubeDL") as yt,
+            patch.object(bot, "process", return_value=True) as process,
+        ):
+            yt.return_value.__enter__.return_value.extract_info.return_value = {
+                "entries": [
+                    {"title": "Erangel Metro Royale", "id": "11111111111"},
+                    {"title": "PUBG", "id": "22222222222"},
+                    {"title": "Метро Рояль", "id": "33333333333"},
+                ]
+            }
+            bot.cycle(self.db, 42)
+            self.assertEqual(process.call_args.args[1], "33333333333")
 
     def test_learning(self):
         self.db.execute("INSERT INTO clips(features,sent) VALUES('[0.3,0.2,0,0]',1)")
-        def click(action,owner=42):
-            return bot.feedback(self.db,{"update_id":4,"callback_query":{"from":{"id":owner},
-                "message":{"chat":{"id":42}},"data":action+":1"}},42)
-        self.assertFalse(click("yes",43))
+
+        def click(action, owner=42):
+            return bot.feedback(
+                self.db,
+                {
+                    "update_id": 4,
+                    "callback_query": {
+                        "from": {"id": owner},
+                        "message": {"chat": {"id": 42}},
+                        "data": action + ":1",
+                    },
+                },
+                42,
+            )
+
+        self.assertFalse(click("yes", 43))
         self.assertTrue(click("yes"))
-        self.assertGreater(bot.profile(self.db)[0][0],0)
+        self.assertGreater(bot.profile(self.db)[0][0], 0)
         click("no")
         click("tail")
         click("tail")
         click("early")
-        weights,pre,post = bot.profile(self.db)
-        self.assertLess(weights[0],0)
-        self.assertEqual((pre,post),(.4,3.5))
+        weights, pre, post = bot.profile(self.db)
+        self.assertLess(weights[0], 0)
+        self.assertEqual((pre, post), (0.4, 3.5))
