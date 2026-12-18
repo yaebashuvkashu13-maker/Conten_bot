@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 09b1e7bf2efd4a9d1673700ba13a6393a8512de9
+          ref: ff8460d3f351eb49b329c75a0597975f9e2d12ae
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx ff8460d3f351eb49b329c75a0597975f9e2d12ae /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -60,17 +60,19 @@ jobs:
           unit=/etc/systemd/system/metro.service
           "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
           systemd-analyze verify deploy/metro.service
-          cp "$app/pubg_auto.py" previous.py
+          files="pubg_auto.py metro_guard.py metro_visual.py pubg_kill_notification.py"
+          mkdir previous
+          for f in $files; do cp "$app/$f" previous/; done
           cp "$unit" previous.service
           rollback() {
-            install -m644 previous.py "$app/pubg_auto.py"
+            install -m644 previous/*.py "$app/"
             install -m644 previous.service "$unit"
             systemctl daemon-reload
             systemctl restart metro
           }
           trap rollback ERR
           systemctl stop metro
-          install -m644 scripts/metro_guard.py scripts/pubg_auto.py "$app/"
+          for f in $files; do install -m644 "scripts/$f" "$app/"; done
           install -m644 deploy/metro.service "$unit"
           systemctl daemon-reload
           systemctl restart metro
@@ -79,6 +81,7 @@ jobs:
           systemctl show metro -p WatchdogUSec -p NRestarts
           invocation=$(systemctl show metro -p InvocationID --value)
           journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -F 'Metro worker started'
+          echo ff8460d3f351eb49b329c75a0597975f9e2d12ae > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -99,7 +102,7 @@ jobs:
             echo "Probe wait $(cat /proc/$pid/wchan)"
           fi
           invocation=$(systemctl show metro -p InvocationID --value)
-          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -n 100 --no-pager -o cat | grep -Eo 'Source [a-zA-Z0-9_-]+ yielded [0-9]+ scenes|Search: [a-zA-Z]+|[a-zA-Z]+Error|HTTP Error [0-9]+|Sign in to confirm' | tail -10 | sed 's/^/Probe log /' || true
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -n 100 --no-pager -o cat | grep -Eo 'Timing download=[0-9.]+s processing=[0-9.]+s|Next cycle in [0-9]+ seconds|Source [a-zA-Z0-9_-]+ yielded [0-9]+ scenes|Search: [a-zA-Z]+|[a-zA-Z]+Error|HTTP Error [0-9]+|Sign in to confirm' | tail -10 | sed 's/^/Probe log /' || true
           /opt/metro-bot/venv/bin/python - <<'PY'
           import sqlite3
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
