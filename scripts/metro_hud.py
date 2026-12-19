@@ -1,6 +1,6 @@
 """Conservative Metro HUD candidates. Input BGR, center 300x360 at width 960.
 
-For offline validation only. A reward and elimination banner alone cannot
+A reward and elimination banner alone cannot
 identify a human victim or prove that the preceding action was interesting.
 """
 
@@ -9,33 +9,36 @@ import numpy as np
 
 
 def banner(frame):
-    """Return center row of a cyan personal feed with reward and red count."""
-    b, g, r = cv2.split(frame.astype(np.int16))
-    cyan = (np.minimum(g, b) - r > 35) & (g > 115)
-    red = (r - g > 40) & (r - b > 55) & (r > 130)
-    gold = (r > 150) & (g > 95) & (r - b > 60) & (g - b > 25)
-    white = np.minimum(np.minimum(b, g), r) > 160
-    stats = cv2.connectedComponentsWithStats(cyan.astype(np.uint8))[2]
-    for x, y, w, h, area in stats[1:]:
-        # Upright gravestone. Crawling knock icons are wide and sparse.
-        if not (
-            145 <= x <= 208
-            and 6 <= h <= 23
-            and 0.62 * h <= w <= 1.35 * h
-            and area >= 0.54 * w * h
-        ):
-            continue
-        mid = int(y + h // 2)
-        if mid < 2 * h or mid + 2 * h >= len(frame):
-            continue
-        line = cyan[y : y + h]
-        if min(line[:, 35:130].sum(), line[:, x + w + 2 : 280].sum()) < 2 * h:
-            continue
-        above = slice(mid - 2 * h, mid - h // 2)
-        if gold[above, 50:125].sum() < h or white[above, 110:192].sum() < h:
-            continue
-        if red[mid + h // 2 : mid + 2 * h, 95:205].sum() >= 3 * h:
-            return mid
+    """Match three aligned rows: honor reward, personal feed and red counter."""
+    # At width 960 the banner is normally 60-140px below the viewport center.
+    patch = frame[118:310, 20:280]
+    cyan = cv2.inRange(
+        cv2.cvtColor(patch, cv2.COLOR_BGR2HSV), (77, 48, 105), (103, 255, 255)
+    )
+    if cv2.countNonZero(cyan) < 70:
+        return None
+    b, g, r = cv2.split(patch.astype(np.int16))
+    red = (r - g > 36) & (r - b > 48) & (r > 120)
+    gold = (r > 140) & (g > 90) & (r - b > 55) & (g - b > 20)
+    white = np.minimum(np.minimum(b, g), r) > 145
+
+    def totals(mask, left, right, width=9):
+        return np.convolve(
+            np.count_nonzero(mask[:, left:right], axis=1), np.ones(width), "same"
+        )
+
+    # Require both names and the weapon in the same row.
+    feed = np.minimum.reduce(
+        [totals(cyan, 32, 93), totals(cyan, 98, 133), totals(cyan, 165, 228)]
+    )
+    reward = np.minimum(totals(gold, 48, 100), totals(white, 101, 161))
+    count = totals(red, 90, 170)
+    for gap in (12, 16, 20, 24, 28):
+        scores = np.minimum.reduce(
+            [feed[gap:-gap] / 14, reward[: -2 * gap] / 15, count[2 * gap :] / 32]
+        )
+        if scores.max() >= 1:
+            return int(scores.argmax()) + gap
     return None
 
 
@@ -52,7 +55,7 @@ def events(frames, fps=3):
         previous = row
 
 
-def scan_video(path):
+def scan_video(path, offset=0, duration=None):
     """Stream fixed-size patches for standard landscape or centered letterbox."""
     import subprocess
     from contextlib import closing
@@ -63,6 +66,13 @@ def scan_video(path):
         "-nostdin",
         "-v",
         "error",
+        "-threads",
+        "3",
+        "-filter_threads",
+        "1",
+        "-ss",
+        str(offset),
+        *([] if duration is None else ["-t", str(duration)]),
         "-i",
         str(path),
         "-an",
