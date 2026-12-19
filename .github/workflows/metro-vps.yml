@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: ff8460d3f351eb49b329c75a0597975f9e2d12ae
+          ref: a88549fe7655013144da8814f16dde258f562211
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx ff8460d3f351eb49b329c75a0597975f9e2d12ae /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx a88549fe7655013144da8814f16dde258f562211 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -80,8 +80,8 @@ jobs:
           systemctl is-active --quiet metro
           systemctl show metro -p WatchdogUSec -p NRestarts
           invocation=$(systemctl show metro -p InvocationID --value)
-          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -F 'Metro worker started'
-          echo ff8460d3f351eb49b329c75a0597975f9e2d12ae > "$base/release"
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'Metro worker started|Metro quota pause'
+          echo a88549fe7655013144da8814f16dde258f562211 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -106,9 +106,10 @@ jobs:
           /opt/metro-bot/venv/bin/python - <<'PY'
           import sqlite3
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
+          for stamp, in db.execute("select datetime(stamp,'unixepoch','+3 hours') from deliveries order by stamp desc limit 2"):
+              print("Probe sent MSK", stamp)
           for t in ("empty","pending","deliveries"):
               print("Probe", t, db.execute("select count(*) from "+t).fetchone()[0])
           PY
+          journalctl -u metro --since '16 hours ago' -o cat --no-pager | grep -Eo 'Worker timeout during [a-z]+|Watchdog timeout|Scheduled restart job|Telegram polling stalled|Metro quota pause|Telegram polling: [a-zA-Z]+|Failed with result .[a-z-]+.|Metro worker started|Next cycle in [0-9]+ seconds' | sort | uniq -c | sed 's/^/Probe history /' || true
           CHECK
-
-
