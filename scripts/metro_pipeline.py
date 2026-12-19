@@ -77,6 +77,38 @@ def parse(url, patterns):
     return None, None
 
 
+def twitch_channel(value):
+    match = re.fullmatch(
+        r"(?:(?:https://)?(?:m\.|www\.)?twitch\.tv/|@?)([a-z0-9_]{3,25})(?:/(?:home|videos))?/?(?:[?#][^\s]*)?",
+        value.strip(),
+        re.ASCII | re.I,
+    )
+    if not match or match[1].lower() in {
+        "videos",
+        "directory",
+        "settings",
+        "downloads",
+        "search",
+        "home",
+    }:
+        return None
+    return "https://www.twitch.tv/" + match[1].lower() + "/videos"
+
+
+def import_channels(db, text):
+    items = [s.strip() for s in text.splitlines() if s.strip()]
+    urls = [twitch_channel(s) for s in items]
+    added = 0
+    with db:
+        for url in dict.fromkeys(urls):
+            if url:
+                added += db.execute(
+                    "INSERT OR IGNORE INTO feeds(url,platform) VALUES(?,'Twitch')",
+                    (url,),
+                ).rowcount
+    return f"Twitch · добавлено {added}, повторы {len(items)-added-urls.count(None)}, не распознано {urls.count(None)}"
+
+
 def add(db, url, manual=False):
     if len(url) > 512:
         return "Слишком длинная ссылка"
@@ -228,7 +260,7 @@ def discover(db, bot):
         error = type(exc).__name__
     with db:
         db.execute("UPDATE feeds SET error=? WHERE url=?", (error, url))
-    return 5, platform + " " + (error or "проверен")
+    return (2 if platform == "Twitch" else 5), platform + " " + (error or "проверен")
 
 
 def used(folder):
@@ -253,6 +285,17 @@ def stats(db):
         f"Отправлено всего {one('SELECT count(*) FROM deliveries')} • оценок {one('SELECT count(*) FROM clips WHERE sent AND vote!=0')}",
         f"Кэш {used(CACHE)/GB:.1f}/40 ГБ • ошибок {counts.get('failed',0)}",
     ]
+    channels = one(
+        "SELECT count(*) FROM feeds WHERE platform='Twitch' AND url!='helix'"
+    )
+    if channels:
+        matched = one("SELECT count(*) FROM jobs WHERE platform='Twitch'")
+        scanned = one(
+            "SELECT count(*) FROM feeds WHERE platform='Twitch' AND url!='helix' AND due>0"
+        )
+        lines.append(
+            f"Twitch · опрошено {scanned}/{channels} • записей в базе {matched}"
+        )
     lines.extend(
         f"{ROLES[role]} · {note}"
         for role, note in db.execute("SELECT role,note FROM activity")
@@ -296,6 +339,12 @@ def control(db, bot, update, owner):
     text = msg.get("text", "").strip()
     if text in (guard.STATS, "/stats"):
         reply = stats(db)
+    elif text.startswith("/twitch ") or text.startswith("/twitch\n"):
+        reply = import_channels(db, text[8:])
+    elif ("\n" in text and any(twitch_channel(s) for s in text.splitlines())) or (
+        text.startswith(("https://", "@")) and twitch_channel(text)
+    ):
+        reply = import_channels(db, text)
     elif text.startswith("https://"):
         reply = add(db, text, True)
     elif text in ("/start", "/help"):

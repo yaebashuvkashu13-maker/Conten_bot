@@ -476,3 +476,34 @@ class PipelineTest(unittest.TestCase):
             ),
             [],
         )
+
+    def test_mobile_twitch(self):
+        message = {
+            "from": {"id": 42},
+            "chat": {"id": 42, "type": "private"},
+            "text": "https://m.twitch.tv/Player1/home\nPLAYER1\nPlayer2\nhttps://wrong.example/foo",
+        }
+        with patch.object(bot.guard, "send") as send:
+            self.p.control(self.db, bot, {"message": message}, 41)
+            send.assert_not_called()
+            self.p.control(self.db, bot, {"message": message}, 42)
+            self.assertIn(
+                "добавлено 2, повторы 1, не распознано 1", send.call_args.args[2]
+            )
+        self.assertIn("добавлено 0", self.p.import_channels(self.db, message["text"]))
+        self.db.execute("UPDATE feeds SET due=9999999999 WHERE platform!='Twitch'")
+        with patch("metro_pipeline.YoutubeDL") as yt:
+            yt.return_value.__enter__.return_value.extract_info.return_value = {
+                "entries": [
+                    {
+                        "id": "v123",
+                        "title": "Metro Royale",
+                        "duration": 3600,
+                        "url": "https://www.twitch.tv/videos/123",
+                    }
+                ]
+            }
+            self.p.discover(self.db, bot)
+            self.assertEqual(
+                self.db.execute("SELECT id FROM jobs").fetchall(), [("Twitch-123",)]
+            )
