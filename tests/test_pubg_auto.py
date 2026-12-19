@@ -329,6 +329,25 @@ class PipelineTest(unittest.TestCase):
             self.assertIn("нужно подтверждение", self.p.stats(self.db))
             self.assertEqual(self.p.download(self.db, bot)[0], 15)
 
+    def test_rotation(self):
+        db, pipe = self.db, self.p
+        db.executemany(
+            "INSERT INTO jobs(id,state,duration,pos,platform) VALUES(?,'ready',?,?,'Twitch')",
+            [("stream", 10260, 8160), ("short", 600, 0)],
+        )
+        self.assertEqual(pipe.next_recording(db, 100)[0], "short")
+        db.execute("INSERT INTO pending VALUES('stream','a',0,13,'[]')")
+        self.assertIn("1/3", pipe.stats(db))
+        for i in range(3):
+            self.assertEqual(pipe.next_recording(db, 100)[0], "stream")
+            pipe.rotate(db, "stream", 0, 100)
+        self.assertEqual(pipe.next_recording(db, 101)[0], "short")
+        self.assertEqual(pipe.next_recording(db, 1901)[3], 8160)
+        db.execute("UPDATE jobs SET due=500 WHERE id='short'")
+        self.assertEqual(pipe.next_recording(db, 101)[0], "stream")
+        pipe.rotate(db, "stream", 1, 120)
+        self.assertEqual(pipe.next_recording(db, 501)[0], "stream")
+
     def test_cache_limit(self):
         self.p.add(self.db, "https://youtu.be/12345678901")
         with (
