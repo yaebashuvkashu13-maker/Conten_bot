@@ -34,7 +34,49 @@ def visual_candidates(path, pcm, settings):
         yield from scan(path, pcm, settings, Path(tmp) if cache else None)
 
 
+def hud_candidates(path, pcm, settings, offset, observe):
+    """Use notification time, independent of the old eight-second motion bins."""
+    from metro_hud import scan_video
+
+    weights, pre, post = settings
+    duration = len(pcm) / 11025
+    length = float(np.clip(9.2 + pre + post, 12.1, 16.4))
+    if duration < length:
+        return
+    for t in scan_video(path, offset, duration):
+        if t < 3 or t + 1 > duration:
+            continue
+        sound = pcm[max(0, int((t - 6) * 11025)) : int(t * 11025)].astype(float) / 32768
+        rms = np.sqrt(
+            np.mean(sound[: len(sound) // 220 * 220].reshape(-1, 220) ** 2, axis=1)
+        )
+        peaks = np.flatnonzero(
+            (rms[1:] > 1.6 * rms[:-1]) & (rms[1:] > max(0.008, np.median(rms) * 1.25))
+        )
+        # Require action before the notification, not just its reward chime.
+        if len(peaks) < 2 or peaks[-1] < len(rms) - 201:
+            continue
+        left = float(np.clip(t - (length - post), 0, duration - length))
+        x = (
+            np.array(
+                [
+                    0.95,
+                    min(len(peaks) / 12, 1),
+                    min(float(rms.mean()) / 0.12, 1),
+                    min(duration / 240, 1),
+                ]
+            )
+            - 0.5
+        )
+        if observe:
+            observe(offset + left, x.tolist())
+        yield float(1 + weights @ x), left, left + length, x.tolist()
+
+
 def scan(path, pcm, settings, cache, offset=0, exhaustive=False, observe=None):
+    if exhaustive:
+        yield from hud_candidates(path, pcm, settings, offset, observe)
+        return
     weights, pre, post = settings
     duration = len(pcm) / 11025
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "3", "-filter_threads", "1"]
