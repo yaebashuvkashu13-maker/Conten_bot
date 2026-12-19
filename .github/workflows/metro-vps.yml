@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: df2315199d50db660ab56c502fab28390e8430cd
+          ref: 60d6adaea29bee49f00561b9360e686468226bfd
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx df2315199d50db660ab56c502fab28390e8430cd /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 60d6adaea29bee49f00561b9360e686468226bfd /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -79,6 +79,17 @@ jobs:
           PY
           for f in $files; do install -m644 "scripts/$f" "$app/"; done
           install -m644 deploy/metro.service "$unit"
+          (cd /var/lib/metro-bot && runuser -u metro-bot -- "$base/venv/bin/python" -B - <<'PY'
+          import sys
+          sys.path.insert(0,"/opt/metro-bot/app/scripts")
+          import pubg_auto as bot
+          db=bot.connect()
+          channels="tt__panda benny_play_661 monster27rus34 black1crystal qamaradnan04 hayakawa_akii baby67n1 yadolovsolo haslega neegoistka nntonex tw_marsy ggusenn shamrai336 c4_kasper xxxneopoznano bomi_stream kevol_s vilon303 p1cklee444 shulya90 neon_pm7 fantomyt_vk madamkapubg aress44444 redprizrak77 keksikvv promaxxxpubg ytwinnerleila satya_islive 812killa derling_0".split()
+          print("Probe import",bot.pipeline.import_channels(db,chr(10).join(channels)))
+          assert len(set(channels))==32
+          assert all(db.execute("SELECT 1 FROM feeds WHERE url=? AND platform='Twitch'",(bot.pipeline.twitch_channel(c),)).fetchone() for c in channels)
+          PY
+          )
           systemctl daemon-reload
           systemctl restart metro
           sleep 18
@@ -93,7 +104,7 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           PY
-          echo df2315199d50db660ab56c502fab28390e8430cd > "$base/release"
+          echo 60d6adaea29bee49f00561b9360e686468226bfd > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -124,6 +135,8 @@ jobs:
                   print("Probe missing",pkg)
           import sqlite3
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
+          print("Probe Twitch total attempted errors",db.execute("select count(*),sum(due>0),sum(error!='') from feeds where platform='Twitch' and url!='helix'").fetchone())
+          print("Probe Twitch jobs",db.execute("select state,count(*) from jobs where platform='Twitch' group by state").fetchall())
           print("Probe active stages", db.execute("select count(*) from activity").fetchone()[0])
           print("Probe queue", db.execute("select state,count(*) from jobs group by state").fetchall())
           print("Probe source pauses", db.execute("select platform,reason from pauses where until>strftime('%s','now')").fetchall())
