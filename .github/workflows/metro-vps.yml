@@ -104,6 +104,12 @@ jobs:
           invocation=$(systemctl show metro -p InvocationID --value)
           journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -n 100 --no-pager -o cat | grep -Eo 'Timing download=[0-9.]+s processing=[0-9.]+s|Next cycle in [0-9]+ seconds|Source [a-zA-Z0-9_-]+ yielded [0-9]+ scenes|Search: [a-zA-Z]+|[a-zA-Z]+Error|HTTP Error [0-9]+|Sign in to confirm' | tail -10 | sed 's/^/Probe log /' || true
           /opt/metro-bot/venv/bin/python - <<'PY'
+          import importlib.metadata as md
+          for pkg in ("yt-dlp","yt-dlp-ejs"):
+              try:
+                  print("Probe installed",pkg,md.version(pkg))
+              except md.PackageNotFoundError:
+                  print("Probe missing",pkg)
           import sqlite3
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
           print("Probe feedback total positive negative adjusted reasons", *db.execute("""
@@ -117,4 +123,13 @@ jobs:
               print("Probe", t, db.execute("select count(*) from "+t).fetchone()[0])
           PY
           journalctl -u metro --since '16 hours ago' -o cat --no-pager | grep -Eo 'Worker timeout during [a-z]+|Watchdog timeout|Scheduled restart job|Telegram polling stalled|Metro quota pause|Telegram polling: [a-zA-Z]+|Failed with result .[a-z-]+.|Metro worker started|Next cycle in [0-9]+ seconds' | sort | uniq -c | sed 's/^/Probe history /' || true
+          journalctl -u metro --since '60 minutes ago' -o cat --no-pager | grep -Eio "Sign in to confirm you.{1,3}re not a bot|Sign in to confirm your age|HTTP Error (403|429)|No supported JavaScript runtime|challenge solving failed|Requested format is not available|Timing download=" | sort | uniq -c | sed 's/^/Probe recent /' || true
           CHECK
+          python3 - <<'PY'
+          import json, urllib.request
+          try:
+              with urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json",timeout=8) as response:
+                  print("Probe PyPI",json.load(response)["info"]["version"])
+          except Exception:
+              print("Probe PyPI unavailable")
+          PY
