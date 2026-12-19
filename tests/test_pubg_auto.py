@@ -99,6 +99,41 @@ class AutoTest(unittest.TestCase):
                 0 if action == "yes" else min(i + 1, 5),
             )
 
+    def test_personal_notification(self):
+        import metro_hud
+
+        f = bot.np.zeros((360, 300, 3), dtype="uint8")
+        for a, b in [(60, 95), (120, 150), (190, 230)]:
+            f[195:204, a:b] = (240, 240, 40)
+        self.assertIsNone(metro_hud.banner(f))
+        f[178:186, 85:110] = (0, 185, 235)
+        f[178:186, 125:166] = 220
+        self.assertIsNone(metro_hud.banner(f))
+        f[212:220, 116:182] = (0, 45, 230)
+        self.assertEqual(list(metro_hud.events([f])), [])
+        self.assertEqual(list(metro_hud.events([f] * 12)), [0.0])
+
+    def test_timing_and_audio(self):
+        pcm = bot.np.zeros(30 * 11025, dtype="int16")
+        with patch("metro_hud.scan_video", return_value=[15.0]):
+
+            def detect():
+                return list(
+                    metro_visual.scan(
+                        Path("input"),
+                        pcm,
+                        bot.profile(self.db),
+                        None,
+                        offset=240,
+                        exhaustive=True,
+                    )
+                )
+
+            self.assertFalse(detect())
+            for t in (12, 13, 14):
+                pcm[t * 11025 : t * 11025 + 440] = 15000
+            self.assertEqual(detect()[0][1:3], (5.0, 18.0))
+
     def test_cached_samples(self):
         frames = bot.np.zeros((24, 54, 96), dtype="uint8")
         frames[::2] = 100
