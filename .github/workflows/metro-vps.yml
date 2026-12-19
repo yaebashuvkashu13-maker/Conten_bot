@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 8140d2d4f281bc050d5a9f35fcbf81698bc30a82
+          ref: 6fb290556a48bc09c6b2a62243974ee2e1d06a5d
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 8140d2d4f281bc050d5a9f35fcbf81698bc30a82 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 6fb290556a48bc09c6b2a62243974ee2e1d06a5d /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -60,7 +60,7 @@ jobs:
           unit=/etc/systemd/system/metro.service
           "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
           systemd-analyze verify deploy/metro.service
-          files="metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
+          files="metro_hud.py metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
           mkdir previous
           for f in $files; do if test -f "$app/$f"; then cp "$app/$f" previous/; fi; done
           cp "$unit" previous.service
@@ -107,7 +107,7 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           PY
-          echo 8140d2d4f281bc050d5a9f35fcbf81698bc30a82 > "$base/release"
+          echo 6fb290556a48bc09c6b2a62243974ee2e1d06a5d > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
