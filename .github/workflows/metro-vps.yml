@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 16622c62837e625a5ce34fa58277a92049a7e6a1
+          ref: 13ea46b14f965823d01884868b8ee2c2113b65f5
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 16622c62837e625a5ce34fa58277a92049a7e6a1 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 13ea46b14f965823d01884868b8ee2c2113b65f5 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -107,7 +107,7 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           PY
-          echo 16622c62837e625a5ce34fa58277a92049a7e6a1 > "$base/release"
+          echo 13ea46b14f965823d01884868b8ee2c2113b65f5 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -146,8 +146,18 @@ jobs:
           print("Probe queue", db.execute("select state,count(*) from jobs group by state").fetchall())
           print("Probe source pauses", db.execute("select platform,reason from pauses where until>strftime('%s','now')").fetchall())
           print("Probe quality reasons last18",db.execute("""select reason,count(*) from rejection_reasons where clip in (select id from clips where sent order by id desc limit 18) group by reason""").fetchall())
-          print("Probe quality latest triples approved rejected sources",db.execute("""with r as (select vote,substr(source,1,length(source)-instr(substr(source,-12),'.mp4')) as name,row_number() over(order by id desc) as n,source from clips where sent order by id desc limit 18) select (n-1)/3,sum(vote=1),sum(vote=-1),count(distinct substr(source,1,23)) from r group by 1""").fetchall())
-          print("Probe quality distinct recent sources",db.execute("select count(distinct substr(source,1,23)) from (select source from clips where sent order by id desc limit 9)").fetchone())
+          print("Probe quality blocked sources", db.execute("select count(*) from rejected_recordings").fetchone()[0])
+          print("Probe quality pending rejected", db.execute("select count(*) from pending where source in (select source from rejected_recordings)").fetchone()[0])
+          print("Probe quality retrospective later votes positive negative", db.execute("""
+            WITH rejected AS (
+              SELECT b.source,min(b.first_id) AS cutoff FROM batches b
+              JOIN clips x ON x.id=b.first_id JOIN clips y ON y.id=b.second_id JOIN clips z ON z.id=b.third_id
+              WHERE x.vote=-1 AND y.vote=-1 AND z.vote=-1 GROUP BY b.source
+            )
+            SELECT total(c.vote=1),total(c.vote=-1) FROM batches b JOIN rejected r ON b.source=r.source
+            JOIN clips c ON c.id IN (b.first_id,b.second_id,b.third_id) WHERE b.first_id>r.cutoff
+          """).fetchone())
+          print("Probe quality latest six distinct",db.execute("select count(distinct source) from (select source from batches order by first_id desc limit 6)").fetchone()[0])
           print("Probe feedback total positive negative adjusted reasons", *db.execute("""
               SELECT count(*),sum(vote=1),sum(vote=-1),sum(pre!=0 OR post!=0),
               (SELECT count(*) FROM rejection_reasons r JOIN clips c ON c.id=r.clip WHERE c.sent AND c.vote=-1)
