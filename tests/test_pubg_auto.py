@@ -24,12 +24,15 @@ class AutoTest(unittest.TestCase):
         delay = bot.guard.next_delay
         self.assertEqual(delay(self.db, 10000), 1800)
         self.db.execute("INSERT INTO pending VALUES('s','p',0,15,'[]')")
-        self.assertEqual(delay(self.db, 10000), 900)
+        self.assertEqual(delay(self.db, 10000), 1800)
         self.db.execute("INSERT INTO deliveries VALUES(9999)")
         self.assertEqual(delay(self.db, 10000), 3600)
-        self.assertEqual(delay(self.db, 15000), 900)
+        self.assertEqual(delay(self.db, 15000), 1800)
         self.db.execute("INSERT INTO deliveries VALUES(10000)")
-        self.assertEqual(delay(self.db, 15000), 3600)
+        self.assertEqual(delay(self.db, 15000), 81400)
+
+        self.assertEqual(bot.guard.quota_resume(self.db, 15000), 96399)
+        self.assertIsNone(bot.guard.quota_resume(self.db, 96399))
 
     def test_owner_control(self):
         message = dict(
@@ -169,7 +172,7 @@ class AutoTest(unittest.TestCase):
 
                 def fake(path, folder, settings, accept):
                     path.write_bytes(b"scene")
-                    return [(0, 15, [0.1] * 4, path)]
+                    return [(t, t + 15, [0.1] * 4, path) for t in (40, 0, 20)]
 
                 def combine(paths, target):
                     self.assertEqual(len(set(paths)), 3)
@@ -181,19 +184,36 @@ class AutoTest(unittest.TestCase):
                     patch.object(bot, "join", combine),
                     patch.object(bot, "api") as api,
                 ):
-                    for i in range(2):
-                        bot.stage(self.db, str(i), Path("video"), Path("."))
+                    for i in range(3):
+                        self.db.execute(
+                            "INSERT INTO pending VALUES(?,?,0,15,'[]')",
+                            (str(i + 5), str(i)),
+                        )
+                    with patch.object(
+                        bot, "collect", return_value=[(0, 15, [], Path("missing"))]
+                    ):
+                        bot.stage(self.db, "1", Path("video"), Path("."))
                     self.assertFalse(bot.deliver(self.db, 42))
                     bot.stage(self.db, "2", Path("video"), Path("."))
                     api.side_effect = RuntimeError
                     with self.assertRaises(RuntimeError):
                         bot.deliver(self.db, 42)
                     self.assertEqual(
-                        self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 3
+                        self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 6
                     )
                     api.side_effect = None
                     self.assertTrue(bot.deliver(self.db, 42))
                     data = api.call_args.kwargs["data"]
+                    self.assertEqual(data["caption"].count("youtu.be/2?"), 3)
+                    self.assertEqual(
+                        [
+                            r[0]
+                            for r in self.db.execute(
+                                "SELECT start FROM clips ORDER BY id"
+                            )
+                        ],
+                        [0, 20, 40],
+                    )
                     keys = json.loads(data["reply_markup"])["inline_keyboard"]
                     self.assertEqual(
                         [r[0]["callback_data"] for r in keys],

@@ -142,16 +142,28 @@ def tick():
     notify()
 
 
+def quota_resume(db, now):
+    cap = max(1, int(os.getenv("DAILY_LIMIT", "2")))
+    row = db.execute(
+        "SELECT stamp FROM deliveries WHERE stamp>? ORDER BY stamp DESC LIMIT 1 OFFSET ?",
+        (now - 86400, cap - 1),
+    ).fetchone()
+    return row[0] + 86400 if row else None
+
+
 def next_delay(db, now):
     interval = max(300, int(os.getenv("INTERVAL", "3600")))
-    delivered, last = db.execute(
+    resume = quota_resume(db, now)
+    if resume:
+        return max(1, int(resume - now) + 1)
+    _, last = db.execute(
         "SELECT COUNT(*),MAX(stamp) FROM deliveries WHERE stamp>?", (now - 86400,)
     ).fetchone()
-    if delivered >= max(1, int(os.getenv("DAILY_LIMIT", "2"))) or (
-        last and now - last < interval
-    ):
+    if last and now - last < interval:
         return interval
-    pending = db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+    pending = db.execute(
+        "SELECT 1 FROM pending GROUP BY source HAVING count(*)=3"
+    ).fetchone()
     return min(interval, 900 if pending else 1800)
 
 
@@ -164,9 +176,25 @@ def supervise(script, db, api, owner, poll):
         "Metro Royale запущен. Кнопка возобновляет поиск и сохраняет очередь.",
     )
     failures = 0
+    announced = None
     while True:
         manual = REQUEST.is_set()
         REQUEST.clear()
+        resume = quota_resume(db, time.time())
+        if resume:
+            logging.info("Metro quota pause")
+            if manual or announced != resume:
+                when = time.strftime("%d.%m %H:%M", time.gmtime(resume + 10800))
+                send(
+                    api,
+                    owner,
+                    f"Достигнут лимит за 24 ч. Поиск продолжится {when} МСК автоматически.",
+                )
+                announced = resume
+            while time.time() <= resume and not REQUEST.is_set():
+                tick()
+                REQUEST.wait(3)
+            continue
         if manual:
             send(api, owner, "Перезапускаю поиск. Очередь и оценки сохранены.")
         result = run_once(script, db)
@@ -174,6 +202,8 @@ def supervise(script, db, api, owner, poll):
             continue
         if result == "done":
             failures = 0
+            if quota_resume(db, time.time()):
+                continue
             delay = next_delay(db, time.time())
             logging.info("Next cycle in %d seconds", delay)
         else:

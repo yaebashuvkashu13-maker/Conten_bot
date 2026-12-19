@@ -232,7 +232,10 @@ def stage(db, source, path, folder):
     queue.mkdir(exist_ok=True)
     scenes = collect(path, folder, profile(db), accept=preference_filter(db))
     with db:
-        for start, end, x, video in scenes:
+        # Only persist a complete montage. Incomplete renders expire with folder.
+        for start, end, x, video in (
+            sorted(scenes, key=lambda x: x[0]) if len(scenes) == 3 else []
+        ):
             name = f"{source}-{int(start * 1000)}"
             target = queue / (name + ".mp4")
             shutil.copyfile(video, target.with_suffix(".tmp"))
@@ -258,11 +261,17 @@ def quota(db):
 def deliver(db, owner):
     if not quota(db):
         return False
-    rows = db.execute("SELECT * FROM pending ORDER BY rowid LIMIT 3").fetchall()
+    # Older queues may contain fragments from several different videos.
+    rows = db.execute("""
+        SELECT * FROM pending WHERE source=(
+            SELECT source FROM pending GROUP BY source HAVING count(*)=3
+            ORDER BY min(rowid) LIMIT 1
+        ) ORDER BY start
+    """).fetchall()
     for source, file, *_ in rows:
         if not Path(file).is_file():
             with db:
-                db.execute("DELETE FROM pending WHERE file=?", (file,))
+                db.execute("DELETE FROM pending WHERE source=?", (source,))
                 db.execute("DELETE FROM empty WHERE source=?", (source,))
             return False
     if len(rows) < 3:
@@ -435,7 +444,9 @@ def cycle(db, owner, check=False):
                         "INSERT OR REPLACE INTO cooldown VALUES(?,?)",
                         (source, time.time() + 1800),
                     )
-                if db.execute("SELECT COUNT(*) FROM pending").fetchone()[0] >= 3:
+                if db.execute(
+                    "SELECT 1 FROM pending GROUP BY source HAVING count(*)=3"
+                ).fetchone():
                     raise
         attempts += 1
         if attempts >= 4:
@@ -460,24 +471,23 @@ def main():
         if target.exists():
             parser.error(f"Уже существует {target}")
         with tempfile.TemporaryDirectory() as tmp:
-            paths = []
+            best = 0
             for i, path in enumerate(dict.fromkeys(p.resolve() for p in args.local)):
                 folder = Path(tmp) / str(i)
                 folder.mkdir()
-                paths.extend(
-                    r[3]
-                    for r in collect(
-                        path,
-                        folder,
-                        profile(db),
-                        3 - len(paths),
-                        accept=preference_filter(db),
-                    )
+                scenes = collect(
+                    path,
+                    folder,
+                    profile(db),
+                    3,
+                    accept=preference_filter(db),
                 )
+                paths = [r[3] for r in sorted(scenes, key=lambda r: r[0])]
+                best = max(best, len(paths))
                 if len(paths) == 3:
                     print(target, join(paths, target))
                     return
-            parser.error(f"Найдено эпизодов {len(paths)} из 3")
+            parser.error(f"В лучшем исходнике {best} эпизодов из 3")
     owner = int(os.environ["OWNER_ID"])
     if args.worker:
         try:
