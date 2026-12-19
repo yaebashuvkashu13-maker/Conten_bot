@@ -21,7 +21,7 @@ def visual_candidates(path, pcm, settings):
         yield from scan(path, pcm, settings, Path(tmp) if cache else None)
 
 
-def scan(path, pcm, settings, cache, offset=0, exhaustive=False):
+def scan(path, pcm, settings, cache, offset=0, exhaustive=False, observe=None):
     weights, pre, post = settings
     duration = len(pcm) / 11025
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "3", "-filter_threads", "1"]
@@ -115,6 +115,8 @@ def scan(path, pcm, settings, cache, offset=0, exhaustive=False):
         if not meta.get("notification_hit"):
             continue
         x = np.minimum([score, motion / 45, rms / 0.12, len(ranked) / 12], 1.0) - 0.5
+        if observe and duration - start >= 8:
+            observe(offset + start, x.tolist())
         length = np.clip(11 + pre + post, 12.1, 16.4)
         left = max(0.0, min(start - 2 - pre, duration - length))
         yield (

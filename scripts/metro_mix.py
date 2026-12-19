@@ -155,7 +155,20 @@ def join(paths, target):
     return duration
 
 
-def window(path, folder, settings, accept, offset, span, start, stop, last, pulse):
+def window(
+    path,
+    folder,
+    settings,
+    accept,
+    offset,
+    span,
+    start,
+    stop,
+    last,
+    pulse,
+    observe=None,
+    training=False,
+):
     """Bound memory and decode only this part of the recording."""
     from metro_visual import scan
 
@@ -191,8 +204,13 @@ def window(path, folder, settings, accept, offset, span, start, stop, last, puls
         None,
         offset=offset,
         exhaustive=True,
+        observe=observe,
     )
     selected = []
+    if training:
+        for _ in candidates:
+            pass
+        return []
     # Maximize the count first, then use learned scores to break ties.
     plans = [(0, 0.0, [])]
     for score, a, b, x in sorted(candidates, key=lambda row: row[2]):

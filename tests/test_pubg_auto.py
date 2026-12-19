@@ -507,3 +507,76 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(
                 self.db.execute("SELECT id FROM jobs").fetchall(), [("Twitch-123",)]
             )
+
+    def test_archive_safety(self):
+        h = self.p.history
+        self.assertEqual(sum(map(len, h.INDEX.values())), 557)
+        self.assertFalse(any(k.startswith("seg_") for k in h.INDEX))
+        with patch.dict(os.environ, METRO_REPLAY="1"):
+            h.schedule(self.db, 10000, 11 * 10**9)
+            h.schedule(self.db, 20000, 11 * 10**9)
+        rows = self.db.execute("SELECT id FROM replay").fetchall()
+        self.assertEqual(len(rows), 1)
+        key = rows[0][0]
+        meta = dict(id=key, title="PUBG Mobile Metro Royale", duration=12000)
+        self.assertTrue(h.valid(key, meta))
+        for kw in [
+            dict(title="Erangel Metro Royale"),
+            dict(title="PUBG"),
+            dict(id="other"),
+            dict(duration=1),
+        ]:
+            self.assertFalse(h.valid(key, meta | kw))
+        with patch("metro_pipeline.YoutubeDL") as yt:
+            client = yt.return_value.__enter__.return_value
+            client.extract_info.return_value = meta | dict(title="PUBG")
+            self.p.download(self.db, bot)
+            self.assertEqual(
+                self.db.execute("SELECT state FROM jobs").fetchone()[0], "skipped"
+            )
+
+    def test_archive_learning_gate(self):
+        h = self.p.history
+        rows = [(str(i), v, [v * 0.3, 0.0, 0.0]) for i in range(5) for v in (1, -1)]
+        self.assertFalse(h.direction(rows[:-2]).any())
+        self.assertTrue(0 < h.direction(rows)[0] <= 0.12)
+        self.assertFalse(
+            h.direction(rows[:6] + [(k, -y, x) for k, y, x in rows[6:]]).any()
+        )
+        self.assertFalse(h.direction([(k, 1, x) for k, y, x in rows]).any())
+
+    def test_archive_no_delivery(self):
+        h = self.p.history
+        key = "12345678901"
+        with (
+            patch.object(h, "INDEX", {key: [[4, 1], [12, -1]]}),
+            patch("metro_mix.subprocess.check_output", return_value=b"00"),
+            patch("metro_visual.scan") as scan,
+            patch("metro_mix.render") as render,
+        ):
+
+            def sample(*args, **kwargs):
+                for t in (0, 0, 8, 16):
+                    kwargs["observe"](t, [0.2, 0.1, 0.3, 0.0])
+                return [(1, 0, 15, [])]
+
+            scan.side_effect = sample
+            self.db.execute(
+                "INSERT INTO jobs(id,platform,state,duration) VALUES(?,'YouTube','ready',400)",
+                (key,),
+            )
+            self.db.execute(
+                "INSERT INTO replay(id,stamp,verified) VALUES(?,0,1)", (key,)
+            )
+            self.p.analyze(self.db, bot)
+            render.assert_not_called()
+            self.assertEqual(
+                self.db.execute("SELECT sec,vote FROM past ORDER BY sec").fetchall(),
+                [(4, 1), (12, -1)],
+            )
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 0
+            )
+            self.assertEqual(
+                self.db.execute("SELECT count(*) FROM clips").fetchone()[0], 0
+            )

@@ -14,6 +14,7 @@ from pathlib import Path
 import requests
 from yt_dlp import YoutubeDL
 import metro_guard as guard
+import metro_history as history
 import metro_mix as mix
 from pubg_metro_royale_gate import title_metro_hint, CLASSIC_MAP_RE
 
@@ -46,6 +47,7 @@ FEEDS = {
 
 
 def init(db):
+    history.init(db)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,platform TEXT,url TEXT UNIQUE,
       state TEXT DEFAULT 'new',due REAL DEFAULT 0,attempts INTEGER DEFAULT 0,
@@ -279,6 +281,7 @@ def stats(db):
     one = lambda sql: db.execute(sql).fetchone()[0] or 0
     loaded = one("SELECT count(*) FROM jobs WHERE duration>0 AND platform!='Архив'")
     lines = [
+        history.status(db),
         f"Найдено {sum(counts.values())} • ждут загрузки {counts.get('new',0)}",
         f"Загружено {loaded} • в запасе {counts.get('ready',0)}",
         f"Обработано {counts.get('done',0)} • сцен {one('SELECT sum(found) FROM jobs')}",
@@ -377,6 +380,8 @@ def original(key):
 
 def download(db, bot):
     now = time.time()
+    room = min(LIMIT - used(CACHE), shutil.disk_usage(".").free - 8 * GB)
+    history.schedule(db, now, room)
     pick = db.execute(
         """SELECT id,platform,url FROM jobs WHERE state='new' AND due<=? AND platform NOT IN
     (SELECT platform FROM pauses WHERE until>?) ORDER BY priority DESC,attempts,rowid LIMIT 1""",
@@ -386,7 +391,7 @@ def download(db, bot):
         return 15, "нет доступных записей"
     key, platform, url = pick
     dest = original(key)
-    room = min(LIMIT - used(CACHE), shutil.disk_usage(".").free - 8 * GB)
+    replay = db.execute("SELECT 1 FROM replay WHERE id=?", (key,)).fetchone()
     if room < 2 * GB and not dest.exists():
         return 60, "мало места"
     note(db, "download", platform)
@@ -399,6 +404,14 @@ def download(db, bot):
             with tempfile.TemporaryDirectory(dir=CACHE, prefix="part-") as tmp:
                 folder = Path(tmp)
                 budget = min(MAX_FILE, room // 2)
+                if replay:
+                    budget = min(
+                        budget,
+                        history.CAP
+                        - int(
+                            db.execute("SELECT total(bytes) FROM replay").fetchone()[0]
+                        ),
+                    )
                 last = [0]
 
                 def hook(info):
@@ -411,6 +424,16 @@ def download(db, bot):
                             raise OSError("capacity")
                         guard.progress("download", key)
 
+                verified = [False]
+
+                def filter_record(info, *, incomplete=False):
+                    error = bot.limit(info, incomplete=incomplete)
+                    if error or incomplete:
+                        return error
+                    verified[0] = history.valid(key, info)
+                    if replay and not verified[0]:
+                        return "Archive source mismatch"
+
                 opts = dict(
                     quiet=True,
                     noplaylist=True,
@@ -418,14 +441,21 @@ def download(db, bot):
                     retries=2,
                     fragment_retries=2,
                     skip_unavailable_fragments=False,
-                    match_filter=bot.limit,
+                    match_filter=filter_record,
                     max_filesize=budget,
                     format="bv[height=720][vcodec^=avc1]+ba/b[height<=720]/bv[height<=720]+ba",
                     progress_hooks=[hook],
                     outtmpl=str(folder / "src.%(ext)s"),
                 )
                 with YoutubeDL(opts) as ydl:
-                    ydl.extract_info(url, download=True)
+                    info = ydl.extract_info(url, download=True)
+                if replay and (not verified[0] or not history.valid(key, info or {})):
+                    with db:
+                        db.execute(
+                            "UPDATE jobs SET state='skipped',error='archive mismatch' WHERE id=?",
+                            (key,),
+                        )
+                    return 10, "архив не подтверждён"
                 files = list(folder.glob("src.*"))
                 if (
                     len(files) != 1
@@ -434,6 +464,17 @@ def download(db, bot):
                 ):
                     raise ValueError("Incomplete")
                 media(files[0])
+                if verified[0]:
+                    with db:
+                        if replay:
+                            db.execute(
+                                "UPDATE replay SET verified=1,bytes=? WHERE id=?",
+                                (files[0].stat().st_size, key),
+                            )
+                        else:
+                            db.execute(
+                                "INSERT OR IGNORE INTO verified_vods VALUES(?)", (key,)
+                            )
                 files[0].replace(dest)
         duration = media(dest)
         with db:
@@ -461,6 +502,8 @@ def download(db, bot):
                due=?,error=? WHERE id=?""",
                 (int(blocked), time.time() + 3600, reason, key),
             )
+            if replay and not blocked:
+                db.execute("UPDATE jobs SET state='failed' WHERE id=?", (key,))
         logging.warning("Download %s %s", platform, reason)
         return 10, platform + " " + reason
 
@@ -485,11 +528,29 @@ def analyze(db, bot):
         )
     try:
         duration = duration or media(path)
+        replay = db.execute("SELECT verified FROM replay WHERE id=?", (key,)).fetchone()
+        verified = (replay and replay[0]) or db.execute(
+            "SELECT 1 FROM verified_vods WHERE id=?", (key,)
+        ).fetchone()
+        if replay and not verified:
+            raise ValueError("unverified")
+        if replay:
+            upcoming = [
+                int(t // STEP) * STEP for t, _ in history.INDEX[key] if t >= pos
+            ]
+            if upcoming:
+                pos = min(upcoming)
         # 16 s context on both sides. Each start belongs to exactly one core.
         left = max(0, pos - 16)
         stop = min(duration, pos + STEP)
         span = min(duration, stop + 16) - left
         with tempfile.TemporaryDirectory() as tmp:
+
+            def record(t, x):
+                if pos <= t < stop:
+                    history.observe(db, key, t, x)
+
+            options = {"observe": record, "training": bool(replay)} if verified else {}
             scenes = mix.window(
                 path,
                 Path(tmp),
@@ -501,6 +562,7 @@ def analyze(db, bot):
                 stop,
                 last,
                 lambda: guard.progress("analysis", key),
+                **options,
             )
             rows = []
             for start, end, features, file in scenes:
@@ -510,7 +572,9 @@ def analyze(db, bot):
                 tmpfile.replace(target)
                 rows.append((key, str(target), start, end, json.dumps(features)))
                 last = end
-            finished = stop >= duration
+            finished = stop >= duration or bool(
+                replay and stop > history.INDEX[key][-1][0]
+            )
             with db:
                 db.executemany("INSERT INTO pending VALUES(?,?,?,?,?)", rows)
                 db.execute(
@@ -525,7 +589,7 @@ def analyze(db, bot):
                         key,
                     ),
                 )
-                if finished:
+                if finished and not replay:
                     db.execute("INSERT OR IGNORE INTO empty VALUES(?)", (key,))
         logging.info("Window completed %d scenes", len(rows))
     except Exception as exc:

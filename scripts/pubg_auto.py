@@ -62,6 +62,7 @@ def connect():
 
 def profile(db):
     weights = np.zeros(4)
+    weights[:3] = pipeline.history.prior(db)
     for data, vote in db.execute(
         "SELECT features,vote FROM clips WHERE sent AND vote!=0 ORDER BY id"
     ):

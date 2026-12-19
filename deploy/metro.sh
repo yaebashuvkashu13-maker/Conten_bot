@@ -18,7 +18,9 @@ export PATH="$base/node_modules/.bin:$base/venv/bin:$PATH"
 deno --version
 "$py" -m unittest discover -s tests -p test_pubg_auto.py
 cp -r scripts config "$base/app/"
-chmod -R a+rX "$base/app"
+install -d -o root -g metro-bot -m750 "$base/app/history-input"
+install -m640 -g metro-bot archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json "$base/app/history-input/"
+chmod -R a+rX "$base/app/scripts" "$base/app/config"
 install -m 644 deploy/metro.service /etc/systemd/system/metro.service
 systemctl daemon-reload
 cd /var/lib/metro-bot
