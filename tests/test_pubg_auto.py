@@ -29,10 +29,46 @@ class AutoTest(unittest.TestCase):
         self.assertEqual(delay(self.db, 10000), 3600)
         self.assertEqual(delay(self.db, 15000), 1800)
         self.db.execute("INSERT INTO deliveries VALUES(10000)")
-        self.assertEqual(delay(self.db, 15000), 81400)
+        self.assertEqual(delay(self.db, 15000), 1800)
+        with patch.object(bot, "search", return_value=[]) as search:
+            with self.assertRaises(RuntimeError):
+                bot.cycle(self.db, 42)
+            search.assert_called_once()
 
-        self.assertEqual(bot.guard.quota_resume(self.db, 15000), 96399)
-        self.assertIsNone(bot.guard.quota_resume(self.db, 96399))
+    @patch.object(bot, "api")
+    def test_buttons(self, api):
+        self.db.execute("INSERT INTO clips(source) VALUES('test')")
+        msg = {
+            "chat": {"id": 42},
+            "message_id": 7,
+            "reply_markup": {"inline_keyboard": [[{"callback_data": "yes:1"}]]},
+        }
+        for i, (action, label) in enumerate(
+            [
+                ("why", "Свернуть"),
+                ("run", "✅ Беготня"),
+                ("late", "✅ Начать раньше"),
+                ("close", "Правки ✅"),
+                ("yes", "👍 ✅"),
+            ]
+        ):
+            q = {"from": {"id": 42}, "message": msg, "data": action + ":1"}
+            ok = bot.feedback(self.db, {"callback_query": q, "update_id": i}, 42)
+            bot.refresh_buttons(self.db, q, 42, ok)
+            msg["reply_markup"] = api.call_args.kwargs["json"]["reply_markup"]
+            self.assertIn(label, str(msg["reply_markup"]))
+        self.assertNotIn("👎 ✅", str(msg))
+        self.assertEqual(api.call_count, 5)
+
+    def test_manual_keyboard(self):
+        g = bot.guard
+        with patch.object(bot, "api") as api:
+            g.send(api, 42, "OK", g.RUNNING)
+            button = api.call_args.kwargs["json"]["reply_markup"]["keyboard"][0][0]["text"]
+            msg = dict(chat=dict(id=42, type="private"), text=button, date=bot.time.time())
+            self.assertNotEqual(button, g.BUTTON)
+            msg["from"] = {"id": 42}
+            self.assertTrue(g.request({"message": msg}, 42))
 
     def test_owner_control(self):
         message = dict(
@@ -220,8 +256,6 @@ class AutoTest(unittest.TestCase):
                         ["yes:1", "yes:2", "yes:3"],
                     )
                     self.assertFalse(bot.deliver(self.db, 42))
-                    with patch.dict(os.environ, DAILY_LIMIT="1"):
-                        self.assertFalse(bot.quota(self.db))
                     self.assertEqual(
                         self.db.execute("SELECT sum(sent) FROM clips").fetchone()[0], 3
                     )

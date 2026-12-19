@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 BUTTON = "🔄 Возобновить"
+RUNNING = "🟢 Поиск запущен · Перезапустить"
 REQUEST = threading.Event()
 last_poll = time.monotonic()
 
@@ -56,12 +57,12 @@ def request(update, owner):
         msg.get("from", {}).get("id") == owner
         and msg.get("chat", {}).get("id") == owner
         and msg.get("chat", {}).get("type") == "private"
-        and msg.get("text") in (BUTTON, "/resume")
+        and msg.get("text") in (BUTTON, RUNNING, "/resume")
         and abs(time.time() - msg.get("date", 0)) < 180
     )
 
 
-def send(api, owner, text):
+def send(api, owner, text, button=BUTTON):
     try:
         api(
             "sendMessage",
@@ -69,7 +70,7 @@ def send(api, owner, text):
                 "chat_id": owner,
                 "text": text,
                 "reply_markup": {
-                    "keyboard": [[{"text": BUTTON}]],
+                    "keyboard": [[{"text": button}]],
                     "resize_keyboard": True,
                     "is_persistent": True,
                 },
@@ -99,7 +100,7 @@ def stop(proc):
     proc.wait(timeout=10)
 
 
-def run_once(script, db):
+def run_once(script, db, started=None):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "progress"
         env = dict(os.environ, METRO_PROGRESS=str(path), TMPDIR=folder)
@@ -108,6 +109,8 @@ def run_once(script, db):
             [sys.executable, script, "--worker"], env=env, start_new_session=True
         )
         logging.info("Metro worker started")
+        if started:
+            started()
         last, stage, source = time.monotonic(), "startup", ""
         while proc.poll() is None:
             tick()
@@ -142,20 +145,8 @@ def tick():
     notify()
 
 
-def quota_resume(db, now):
-    cap = max(1, int(os.getenv("DAILY_LIMIT", "2")))
-    row = db.execute(
-        "SELECT stamp FROM deliveries WHERE stamp>? ORDER BY stamp DESC LIMIT 1 OFFSET ?",
-        (now - 86400, cap - 1),
-    ).fetchone()
-    return row[0] + 86400 if row else None
-
-
 def next_delay(db, now):
     interval = max(300, int(os.getenv("INTERVAL", "3600")))
-    resume = quota_resume(db, now)
-    if resume:
-        return max(1, int(resume - now) + 1)
     _, last = db.execute(
         "SELECT COUNT(*),MAX(stamp) FROM deliveries WHERE stamp>?", (now - 86400,)
     ).fetchone()
@@ -176,35 +167,27 @@ def supervise(script, db, api, owner, poll):
         "Metro Royale запущен. Кнопка возобновляет поиск и сохраняет очередь.",
     )
     failures = 0
-    announced = None
     while True:
         manual = REQUEST.is_set()
         REQUEST.clear()
-        resume = quota_resume(db, time.time())
-        if resume:
-            logging.info("Metro quota pause")
-            if manual or announced != resume:
-                when = time.strftime("%d.%m %H:%M", time.gmtime(resume + 10800))
-                send(
-                    api,
-                    owner,
-                    f"Достигнут лимит за 24 ч. Поиск продолжится {when} МСК автоматически.",
-                )
-                announced = resume
-            while time.time() <= resume and not REQUEST.is_set():
-                tick()
-                REQUEST.wait(3)
-            continue
+        started = None
         if manual:
-            send(api, owner, "Перезапускаю поиск. Очередь и оценки сохранены.")
-        result = run_once(script, db)
+
+            def started():
+                send(api, owner, "✅ Поиск запущен. Оценки сохранены.", RUNNING)
+
+        result = run_once(script, db, started)
         if result == "manual":
             continue
         if result == "done":
             failures = 0
-            if quota_resume(db, time.time()):
-                continue
             delay = next_delay(db, time.time())
+            if manual:
+                send(
+                    api,
+                    owner,
+                    f"Цикл завершён. Следующий поиск через {delay // 60} мин.",
+                )
             logging.info("Next cycle in %d seconds", delay)
         else:
             failures += 1

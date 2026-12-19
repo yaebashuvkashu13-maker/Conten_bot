@@ -151,14 +151,21 @@ def poll(owner):
                     next_allowed = time.monotonic() + 30
                     guard.REQUEST.set()
                 if "callback_query" in update:
-                    if update["callback_query"].get("data", "").startswith("why:"):
-                        details(db, update, owner)
-                        ok = True
+                    try:
+                        status = refresh_buttons(
+                            db, update["callback_query"], owner, ok
+                        )
+                    except RuntimeError:
+                        status = (
+                            "Сохранено, кнопки не обновились"
+                            if ok
+                            else "Попробуй ещё раз"
+                        )
                     api(
                         "answerCallbackQuery",
                         json={
                             "callback_query_id": update["callback_query"]["id"],
-                            "text": "Учту в следующих клипах" if ok else "Недоступно",
+                            "text": status,
                         },
                     )
         except Exception as exc:
@@ -248,19 +255,7 @@ def stage(db, source, path, folder):
     logging.info("Source %s yielded %d scenes", source, len(scenes))
 
 
-def quota(db):
-    cap = max(1, int(os.getenv("DAILY_LIMIT", "2")))
-    return (
-        db.execute(
-            "SELECT count(*) FROM deliveries WHERE stamp>=?", (time.time() - 86400,)
-        ).fetchone()[0]
-        < cap
-    )
-
-
 def deliver(db, owner):
-    if not quota(db):
-        return False
     # Older queues may contain fragments from several different videos.
     rows = db.execute("""
         SELECT * FROM pending WHERE source=(
@@ -325,35 +320,86 @@ def deliver(db, owner):
     return True
 
 
-def details(db, update, owner):
-    q = update.get("callback_query", {})
-    match = re.fullmatch(r"why:(\d{1,15})", q.get("data", ""))
-    if not match or q.get("from", {}).get("id") != owner:
-        return
+def refresh_buttons(db, q, owner, saved):
     msg = q.get("message", {})
-    if msg.get("chat", {}).get("id") != owner:
-        return
-    key = int(match[1])
-    row = db.execute("SELECT source,start FROM clips WHERE id=?", (key,)).fetchone()
-    if not row:
-        return
-    buttons = [
-        {"text": v, "callback_data": f"{k}:{key}"}
-        for k, v in ACTIONS.items()
-        if k not in ("yes", "no", "why")
+    action, _, key = q.get("data", "").partition(":")
+    if (
+        q.get("from", {}).get("id") != owner
+        or msg.get("chat", {}).get("id") != owner
+        or not re.fullmatch(r"[0-9]{1,15}", key)
+        or (not saved and action not in ("why", "close"))
+    ):
+        return "Недоступно"
+    old = msg.get("reply_markup", {}).get("inline_keyboard", [])
+    ids = [
+        b["callback_data"][4:]
+        for row in old
+        for b in row
+        if re.fullmatch(r"yes:[0-9]{1,15}", b.get("callback_data", ""))
     ]
-    api(
-        "sendMessage",
-        json={
-            "chat_id": owner,
-            "text": f"Эпизод {key} • {int(row[1])} с. Причина отказа или правка границ",
-            "reply_parameters": {"message_id": msg["message_id"]},
-            "reply_markup": {
-                "inline_keyboard": [
-                    buttons[i : i + 2] for i in range(0, len(buttons), 2)
+    if ids and key not in ids:
+        return "Недоступно"
+    rows = []
+    for i, k in enumerate(ids or [key], 1):
+        state = db.execute(
+            "SELECT vote,pre,post FROM clips WHERE id=?", (k,)
+        ).fetchone()
+        if not state:
+            return "Недоступно"
+        vote, pre, post = state
+        chosen = {
+            r[0]
+            for r in db.execute(
+                "SELECT reason FROM rejection_reasons WHERE clip=?", (k,)
+            )
+        }
+        if pre:
+            chosen.add("late" if pre > 0 else "early")
+        if post:
+            chosen.add("tail" if post > 0 else "short")
+        expanded = k == key and action not in ("close", "yes", "no")
+        if ids:
+            rows.append(
+                [
+                    {
+                        "text": f"{i} 👍" + (" ✅" if vote == 1 else ""),
+                        "callback_data": f"yes:{k}",
+                    },
+                    {
+                        "text": f"{i} 👎" + (" ✅" if vote == -1 else ""),
+                        "callback_data": f"no:{k}",
+                    },
+                    {
+                        "text": f"{i} "
+                        + ("Свернуть" if expanded else "Правки")
+                        + (" ✅" if chosen else ""),
+                        "callback_data": ("close:" if expanded else "why:") + k,
+                    },
                 ]
+            )
+        if expanded or not ids:
+            buttons = [
+                {
+                    "text": ("✅ " if a in chosen else "") + label,
+                    "callback_data": f"{a}:{k}",
+                }
+                for a, label in ACTIONS.items()
+                if a not in ("yes", "no", "why")
+            ]
+            rows.extend(buttons[n : n + 2] for n in range(0, len(buttons), 2))
+    if rows != old:
+        api(
+            "editMessageReplyMarkup",
+            json={
+                "chat_id": owner,
+                "message_id": msg["message_id"],
+                "reply_markup": {"inline_keyboard": rows},
             },
-        },
+        )
+    return (
+        "✅ Сохранено"
+        if saved
+        else ("Правки открыты" if action == "why" else "Свёрнуто")
     )
 
 
@@ -377,7 +423,7 @@ def search():
 
 
 def cycle(db, owner, check=False):
-    if not check and (not quota(db) or deliver(db, owner)):
+    if not check and deliver(db, owner):
         return
     guard.progress("search")
     entries = search()

@@ -29,7 +29,7 @@ if [[ ! -s /etc/metro-bot.env ]]; then
     echo
     [[ "$owner" =~ ^[0-9]+$ && "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || exit 1
     umask 077
-    printf 'OWNER_ID=%s\nBOT_TOKEN=%s\nDAILY_LIMIT=2\nINTERVAL=3600\n' "$owner" "$token" > /etc/metro-bot.env
+    printf 'OWNER_ID=%s\nBOT_TOKEN=%s\nINTERVAL=3600\n' "$owner" "$token" > /etc/metro-bot.env
 fi
 systemctl enable metro
 systemctl restart metro
