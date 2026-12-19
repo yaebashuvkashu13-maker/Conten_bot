@@ -1,4 +1,4 @@
-"""Normalize each scene before joining, so sources can differ in FPS and size."""
+"""Normalize scenes and join complete triples from one recording."""
 
 import json
 import subprocess
@@ -153,3 +153,60 @@ def join(paths, target):
     if not 35 <= duration <= 50 or target.stat().st_size > 49_000_000:
         raise ValueError("Invalid montage")
     return duration
+
+
+def window(path, folder, settings, accept, offset, span, start, stop, last, pulse):
+    """Bound memory and decode only this part of the recording."""
+    from metro_visual import scan
+
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-ss",
+            str(offset),
+            "-t",
+            str(span),
+            "-i",
+            str(path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "11025",
+            "-f",
+            "s16le",
+            "-",
+        ],
+        timeout=180,
+    )
+    if not raw:
+        raise ValueError("Missing audio")
+    candidates = scan(
+        path,
+        np.frombuffer(raw, dtype="<i2"),
+        settings,
+        None,
+        offset=offset,
+        exhaustive=True,
+    )
+    selected = []
+    # Maximize the count first, then use learned scores to break ties.
+    plans = [(0, 0.0, [])]
+    for score, a, b, x in sorted(candidates, key=lambda row: row[2]):
+        a, b = offset + a, offset + b
+        if not start <= a < stop or a < last + 1 or b - a < 12 or not accept(x):
+            continue
+        count, quality, items = max(
+            (plan for plan in plans if not plan[2] or plan[2][-1][1] + 1 <= a),
+            key=lambda plan: plan[:2],
+        )
+        plans.append((count + 1, quality + score, items + [(a, b, x)]))
+    for a, b, x in max(plans, key=lambda plan: plan[:2])[2]:
+        pulse()
+        target = folder / f"scene{len(selected)}.mp4"
+        if render(path, target, a, b - a):
+            selected.append((a, b, x, target))
+    return selected

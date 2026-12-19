@@ -21,7 +21,7 @@ def visual_candidates(path, pcm, settings):
         yield from scan(path, pcm, settings, Path(tmp) if cache else None)
 
 
-def scan(path, pcm, settings, cache):
+def scan(path, pcm, settings, cache, offset=0, exhaustive=False):
     weights, pre, post = settings
     duration = len(pcm) / 11025
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "3", "-filter_threads", "1"]
@@ -29,6 +29,10 @@ def scan(path, pcm, settings, cache):
         cmd.extend(["-skip_frame", "noref"])
     cmd.extend(
         [
+            "-ss",
+            str(offset),
+            "-t",
+            str(duration),
             "-i",
             str(path),
             "-map",
@@ -82,7 +86,9 @@ def scan(path, pcm, settings, cache):
         sound = pcm[start * 11025 : (start + 8) * 11025].astype(float) / 32768
         rms = float(np.sqrt(np.mean(sound**2)))
         ranked.append((motion + min(rms * 100, 10), start, motion, rms))
-    for _, start, motion, rms in sorted(ranked, reverse=True)[:12]:
+    for _, start, motion, rms in sorted(ranked, reverse=True)[
+        : None if exhaustive else 12
+    ]:
         samples = None
         if cache is not None:
             images = []
@@ -99,7 +105,7 @@ def scan(path, pcm, settings, cache):
                 samples = images
         score, meta = score_kill_notification_segment(
             path,
-            start,
+            offset + start,
             min(8, duration - start),
             full_frame=True,
             sample_frames=samples,

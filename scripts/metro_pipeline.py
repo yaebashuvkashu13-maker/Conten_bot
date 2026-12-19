@@ -1,0 +1,631 @@
+"""One consumer per stage. SQLite is the durable handoff between processes."""
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import requests
+from yt_dlp import YoutubeDL
+import metro_guard as guard
+import metro_mix as mix
+from pubg_metro_royale_gate import title_metro_hint, CLASSIC_MAP_RE
+
+CACHE = Path("metro-cache")
+QUEUE = Path("metro-queue")
+ARCHIVE = Path("archive-inbox")
+GB = 10**9
+LIMIT = 40 * GB
+MAX_FILE = 12 * GB
+STEP = 240
+ROLES = {
+    "search": "Поиск",
+    "download": "Загрузка",
+    "analysis": "Анализ",
+    "delivery": "Отправка",
+}
+VIDEOS = {
+    "YouTube": r"(?:www\.)?(?:youtube\.com/(?:watch\?v=|live/)|youtu\.be/)([\w-]{11})",
+    "Twitch": r"(?:www\.)?twitch\.tv/videos/(\d+)",
+    "VK": r"(?:vkvideo\.ru|vk\.com)/video(-?\d+_\d+)",
+    "VKPlay": r"(?:vkplay\.live|live\.vk(?:video|play)\.ru)/[\w.-]+/record/([a-f\d-]+)",
+    "Kick": r"(?:www\.)?kick\.com/[\w-]+/videos/([a-f\d-]{36})",
+}
+FEEDS = {
+    "Twitch": r"(?:www\.)?twitch\.tv/[\w-]+/videos",
+    "Kick": r"(?:www\.)?kick\.com/[\w-]+/videos",
+    "VK": r"vkvideo\.ru/(?:@[\w.-]+(?:/all)?|playlist/-?\d+_-?\d+)",
+    "YouTube": r"(?:www\.)?youtube\.com/@[\w.-]+/(?:streams|videos)",
+}
+
+
+def init(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,platform TEXT,url TEXT UNIQUE,
+      state TEXT DEFAULT 'new',due REAL DEFAULT 0,attempts INTEGER DEFAULT 0,
+      duration REAL DEFAULT 0,pos INTEGER DEFAULT 0,last_end REAL DEFAULT -1,
+      found INTEGER DEFAULT 0,error TEXT DEFAULT '',priority INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS feeds(url TEXT PRIMARY KEY,platform TEXT,due REAL DEFAULT 0,error TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS pauses(platform TEXT PRIMARY KEY,until REAL,reason TEXT);
+    CREATE TABLE IF NOT EXISTS activity(role TEXT PRIMARY KEY,note TEXT,stamp REAL);
+    CREATE TABLE IF NOT EXISTS holds(source TEXT PRIMARY KEY,reason TEXT);
+    INSERT OR IGNORE INTO feeds(url,platform) VALUES('search','YouTube');
+    """)
+    if os.getenv("VK_VIDEO_TOKEN"):
+        with db:
+            db.execute(
+                "INSERT OR IGNORE INTO feeds(url,platform) VALUES('vksearch','VK')"
+            )
+    if os.getenv("TWITCH_CLIENT_ID") and os.getenv("TWITCH_CLIENT_SECRET"):
+        with db:
+            db.execute(
+                "INSERT OR IGNORE INTO feeds(url,platform) VALUES('helix','Twitch')"
+            )
+
+
+def parse(url, patterns):
+    for platform, pattern in patterns.items():
+        m = re.fullmatch("https://" + pattern + r"/?", url)
+        if m:
+            return platform, m
+    return None, None
+
+
+def add(db, url, manual=False):
+    if len(url) > 512:
+        return "Слишком длинная ссылка"
+    url = url.strip().split("#")[0].split("&")[0]
+    if "youtube.com/watch?v=" not in url:
+        url = url.split("?")[0]
+    if re.fullmatch(r"https://(?:www\.)?(?:twitch\.tv|kick\.com)/[\w-]+/?", url):
+        url = url.rstrip("/") + "/videos"
+    platform, m = parse(url, VIDEOS)
+    with db:
+        if not m:
+            platform, m = parse(url, FEEDS)
+            if not m:
+                return "Нужна HTTPS-ссылка на запись или список записей."
+            db.execute(
+                "INSERT OR IGNORE INTO feeds(url,platform) VALUES(?,?)", (url, platform)
+            )
+            return platform + " • список подключён"
+        key = m[1] if platform == "YouTube" else platform + "-" + m[1]
+        if db.execute("SELECT 1 FROM empty WHERE source=?", (key,)).fetchone():
+            return "Уже обработано"
+        inserted = db.execute(
+            "INSERT OR IGNORE INTO jobs(id,platform,url,priority) VALUES(?,?,?,?)",
+            (key, platform, url, int(manual)),
+        ).rowcount
+        if not inserted and manual:
+            db.execute("UPDATE jobs SET priority=1 WHERE id=? AND state='new'", (key,))
+    return platform + (" • в очереди" if inserted else " • уже добавлено")
+
+
+def helix():
+    client = os.environ["TWITCH_CLIENT_ID"]
+    token = requests.post(
+        "https://id.twitch.tv/oauth2/token",
+        data=dict(
+            client_id=client,
+            client_secret=os.environ["TWITCH_CLIENT_SECRET"],
+            grant_type="client_credentials",
+        ),
+        timeout=15,
+    ).json()["access_token"]
+
+    def get(path, **params):
+        res = requests.get(
+            "https://api.twitch.tv/helix/" + path,
+            params=params,
+            headers={"Client-Id": client, "Authorization": "Bearer " + token},
+            timeout=20,
+        )
+        res.raise_for_status()
+        return res.json()["data"]
+
+    game = get("games", name="PUBG Mobile")[0]["id"]
+    return get(
+        "videos", game_id=game, type="archive", first=100, period="week", sort="time"
+    )
+
+
+def discover(db, bot):
+    # Only import completed files. Archive never gets deleted or renamed.
+    for p in ARCHIVE.glob("*"):
+        if (
+            p.is_symlink()
+            or not p.is_file()
+            or p.suffix.lower() not in (".mp4", ".mkv", ".webm", ".mov")
+        ):
+            continue
+        st = p.stat()
+        if st.st_mtime > time.time() - 60:
+            continue
+        key = (
+            "local-"
+            + hashlib.sha256(
+                f"{p.name}:{st.st_size}:{st.st_mtime_ns}".encode()
+            ).hexdigest()[:24]
+        )
+        with db:
+            db.execute(
+                "INSERT OR IGNORE INTO jobs(id,platform,url,state,priority) VALUES(?, 'Архив',?,'ready',2)",
+                (key, str(p)),
+            )
+    row = db.execute(
+        """SELECT url,platform FROM feeds WHERE due<=? AND platform NOT IN
+      (SELECT platform FROM pauses WHERE until>?) ORDER BY due,rowid LIMIT 1""",
+        (time.time(), time.time()),
+    ).fetchone()
+    if not row:
+        return 30, "ожидание списка"
+    url, platform = row
+    with db:
+        db.execute("UPDATE feeds SET due=? WHERE url=?", (time.time() + 900, url))
+    try:
+        if url == "search":
+            entries = bot.search()
+        elif url == "vksearch":
+            response = requests.post(
+                "https://api.vk.com/method/video.search",
+                data={
+                    "access_token": os.environ["VK_VIDEO_TOKEN"],
+                    "v": "5.199",
+                    "q": "PUBG Mobile Metro Royale",
+                    "count": 50,
+                    "sort": 2,
+                },
+                timeout=20,
+            )
+            response.raise_for_status()
+            entries = response.json()["response"]["items"]
+            for e in entries:
+                e["url"] = (
+                    f"https://vkvideo.ru/video{int(e['owner_id'])}_{int(e['id'])}"
+                )
+        elif url == "helix":
+            entries = helix()
+        else:
+            with YoutubeDL(
+                dict(
+                    quiet=True,
+                    extract_flat=True,
+                    playlistend=30,
+                    socket_timeout=20,
+                    retries=1,
+                )
+            ) as ydl:
+                entries = list(ydl.extract_info(url, download=False)["entries"])
+        for e in entries:
+            if not e:
+                continue
+            title = e.get("title") or ""
+            if not title_metro_hint(title) or CLASSIC_MAP_RE.search(title):
+                continue
+            if e.get("is_live") or e.get("live_status") in (
+                "is_live",
+                "is_upcoming",
+                "post_live",
+            ):
+                continue
+            if isinstance(e.get("duration"), (float, int)) and bot.limit(e):
+                continue
+            link = e.get("url") or e.get("webpage_url") or ""
+            if platform == "YouTube":
+                link = "https://youtu.be/" + str(e.get("id", ""))
+            if platform == "Twitch" and str(e.get("id", "")).isdigit():
+                link = "https://www.twitch.tv/videos/" + str(e["id"])
+            if parse(link.split("?")[0], VIDEOS)[0] == platform:
+                add(db, link)
+        error = ""
+    except Exception as exc:
+        error = type(exc).__name__
+    with db:
+        db.execute("UPDATE feeds SET error=? WHERE url=?", (error, url))
+    return 5, platform + " " + (error or "проверен")
+
+
+def used(folder):
+    total = 0
+    for p in folder.glob("**/*"):
+        try:
+            if p.is_file():
+                total += p.stat().st_size
+        except FileNotFoundError:
+            pass
+    return total
+
+
+def stats(db):
+    counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
+    one = lambda sql: db.execute(sql).fetchone()[0] or 0
+    loaded = one("SELECT count(*) FROM jobs WHERE duration>0 AND platform!='Архив'")
+    lines = [
+        f"Найдено {sum(counts.values())} • ждут загрузки {counts.get('new',0)}",
+        f"Загружено {loaded} • в запасе {counts.get('ready',0)}",
+        f"Обработано {counts.get('done',0)} • сцен {one('SELECT sum(found) FROM jobs')}",
+        f"Отправлено всего {one('SELECT count(*) FROM deliveries')} • оценок {one('SELECT count(*) FROM clips WHERE sent AND vote!=0')}",
+        f"Кэш {used(CACHE)/GB:.1f}/40 ГБ • ошибок {counts.get('failed',0)}",
+    ]
+    lines.extend(
+        f"{ROLES[role]} · {note}"
+        for role, note in db.execute("SELECT role,note FROM activity")
+    )
+    lines.append(
+        "Источники · "
+        + ", ".join(
+            r[0]
+            for r in db.execute(
+                "SELECT platform FROM feeds UNION SELECT platform FROM jobs"
+            )
+        )
+    )
+    for platform, until, reason in db.execute(
+        "SELECT * FROM pauses WHERE until>?", (time.time(),)
+    ):
+        lines.append(
+            f"{platform} · {reason}, повтор через {int((until-time.time())/60)+1} мин"
+        )
+    for platform, error in db.execute(
+        "SELECT DISTINCT platform,error FROM feeds WHERE error!=''"
+    ):
+        lines.append(f"{platform} · ошибка списка {error}")
+    for source, reason in db.execute("SELECT * FROM holds LIMIT 3"):
+        lines.append(f"{source} · {reason}")
+    for platform, pos, duration in db.execute(
+        "SELECT platform,pos,duration FROM jobs WHERE state='ready' AND pos>0 LIMIT 2"
+    ):
+        lines.append(f"{platform} · {pos//60}/{int(duration//60)} мин")
+    return "\n".join(lines)
+
+
+def control(db, bot, update, owner):
+    msg = update.get("message", {})
+    if (
+        msg.get("from", {}).get("id") != owner
+        or msg.get("chat", {}).get("id") != owner
+        or msg.get("chat", {}).get("type") != "private"
+    ):
+        return
+    text = msg.get("text", "").strip()
+    if text in (guard.STATS, "/stats"):
+        reply = stats(db)
+    elif text.startswith("https://"):
+        reply = add(db, text, True)
+    elif text in ("/start", "/help"):
+        reply = "Пришли ссылку на запись Metro Royale или на список записей Twitch, Kick, VK Видео, YouTube. /stats — состояние."
+    else:
+        return
+    guard.send(bot.api, owner, reply)
+
+
+def note(db, role, text):
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO activity VALUES(?,?,?)", (role, text, time.time())
+        )
+
+
+def media(path):
+    data = mix.probe(path)
+    seconds = float(data["format"]["duration"])
+    if not 30 <= seconds <= 14400 or not {"audio", "video"} <= {
+        s["codec_type"] for s in data["streams"]
+    }:
+        raise ValueError("Invalid media")
+    return seconds
+
+
+def original(key):
+    return CACHE / (key + ".media")
+
+
+def download(db, bot):
+    now = time.time()
+    pick = db.execute(
+        """SELECT id,platform,url FROM jobs WHERE state='new' AND due<=? AND platform NOT IN
+    (SELECT platform FROM pauses WHERE until>?) ORDER BY priority DESC,attempts,rowid LIMIT 1""",
+        (now, now),
+    ).fetchone()
+    if not pick:
+        return 15, "нет доступных записей"
+    key, platform, url = pick
+    dest = original(key)
+    room = min(LIMIT - used(CACHE), shutil.disk_usage(".").free - 8 * GB)
+    if room < 2 * GB and not dest.exists():
+        return 60, "мало места"
+    note(db, "download", platform)
+    with db:
+        db.execute(
+            "UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?", (now + 900, key)
+        )
+    try:
+        if not dest.exists():
+            with tempfile.TemporaryDirectory(dir=CACHE, prefix="part-") as tmp:
+                folder = Path(tmp)
+                budget = min(MAX_FILE, room // 2)
+                last = [0]
+
+                def hook(info):
+                    if time.monotonic() - last[0] > 2:
+                        last[0] = time.monotonic()
+                        if (
+                            used(folder) > budget
+                            or shutil.disk_usage(".").free < 6 * GB
+                        ):
+                            raise OSError("capacity")
+                        guard.progress("download", key)
+
+                opts = dict(
+                    quiet=True,
+                    noplaylist=True,
+                    socket_timeout=25,
+                    retries=2,
+                    fragment_retries=2,
+                    skip_unavailable_fragments=False,
+                    match_filter=bot.limit,
+                    max_filesize=budget,
+                    format="bv[height=720][vcodec^=avc1]+ba/b[height<=720]/bv[height<=720]+ba",
+                    progress_hooks=[hook],
+                    outtmpl=str(folder / "src.%(ext)s"),
+                )
+                with YoutubeDL(opts) as ydl:
+                    ydl.extract_info(url, download=True)
+                files = list(folder.glob("src.*"))
+                if (
+                    len(files) != 1
+                    or files[0].suffix in (".part", ".ytdl")
+                    or files[0].stat().st_size > budget
+                ):
+                    raise ValueError("Incomplete")
+                media(files[0])
+                files[0].replace(dest)
+        duration = media(dest)
+        with db:
+            db.execute(
+                "UPDATE jobs SET state='ready',duration=?,attempts=0,due=0,error='' WHERE id=?",
+                (duration, key),
+            )
+        return 10, platform + " загружено"
+    except Exception as exc:
+        blocked = "sign in to confirm" in str(exc).lower()
+        reason = "нужно подтверждение" if blocked else type(exc).__name__
+        with db:
+            if (
+                isinstance(exc, (ValueError, subprocess.CalledProcessError))
+                and dest.exists()
+            ):
+                dest.unlink(missing_ok=True)
+            if blocked:
+                db.execute(
+                    "INSERT OR REPLACE INTO pauses VALUES(?,?,?)",
+                    (platform, time.time() + 3600, reason),
+                )
+            db.execute(
+                """UPDATE jobs SET state=CASE WHEN attempts>=3 AND ?=0 THEN 'failed' ELSE 'new' END,
+               due=?,error=? WHERE id=?""",
+                (int(blocked), time.time() + 3600, reason, key),
+            )
+        logging.warning("Download %s %s", platform, reason)
+        return 10, platform + " " + reason
+
+
+def analyze(db, bot):
+    if shutil.disk_usage(".").free < 5 * GB or used(QUEUE) > 6 * GB:
+        return 30, "ожидание места для монтажа"
+    row = db.execute(
+        """SELECT id,platform,url,pos,duration,last_end,attempts FROM jobs
+       WHERE state='ready' AND due<=? ORDER BY priority DESC,pos DESC,rowid LIMIT 1""",
+        (time.time(),),
+    ).fetchone()
+    if not row:
+        return 8, "нет исходников"
+    key, platform, url, pos, duration, last, tries = row
+    path = Path(url) if platform == "Архив" else original(key)
+    note(db, "analysis", f"{platform} с {pos//60} мин")
+    with db:
+        db.execute(
+            "UPDATE jobs SET attempts=attempts+1,due=? WHERE id=?",
+            (time.time() + 900, key),
+        )
+    try:
+        duration = duration or media(path)
+        # 16 s context on both sides. Each start belongs to exactly one core.
+        left = max(0, pos - 16)
+        stop = min(duration, pos + STEP)
+        span = min(duration, stop + 16) - left
+        with tempfile.TemporaryDirectory() as tmp:
+            scenes = mix.window(
+                path,
+                Path(tmp),
+                bot.profile(db),
+                bot.preference_filter(db),
+                left,
+                span,
+                pos,
+                stop,
+                last,
+                lambda: guard.progress("analysis", key),
+            )
+            rows = []
+            for start, end, features, file in scenes:
+                target = QUEUE / f"{key}-{round(start*1000)}.mp4"
+                tmpfile = target.with_suffix(".tmp")
+                shutil.copyfile(file, tmpfile)
+                tmpfile.replace(target)
+                rows.append((key, str(target), start, end, json.dumps(features)))
+                last = end
+            finished = stop >= duration
+            with db:
+                db.executemany("INSERT INTO pending VALUES(?,?,?,?,?)", rows)
+                db.execute(
+                    """UPDATE jobs SET state=?,pos=?,duration=?,last_end=?,found=found+?,
+                   attempts=0,due=0,error='' WHERE id=?""",
+                    (
+                        "done" if finished else "ready",
+                        stop,
+                        duration,
+                        last,
+                        len(rows),
+                        key,
+                    ),
+                )
+                if finished:
+                    db.execute("INSERT OR IGNORE INTO empty VALUES(?)", (key,))
+        logging.info("Window completed %d scenes", len(rows))
+    except Exception as exc:
+        with db:
+            db.execute(
+                "UPDATE jobs SET error=?,due=?,state=? WHERE id=?",
+                (
+                    type(exc).__name__,
+                    time.time() + 300,
+                    "failed" if tries >= 2 else "ready",
+                    key,
+                ),
+            )
+        if tries >= 2 and platform != "Архив":
+            path.unlink(missing_ok=True)
+        logging.warning("Window failed %s", type(exc).__name__)
+        return 5, "ошибка " + type(exc).__name__
+    if finished and platform != "Архив":
+        path.unlink(missing_ok=True)
+    return 1, f"отобрано {len(rows)}"
+
+
+def cleanup(db):
+    # Only the delivery process removes pending rows. Wait for the final commit.
+    leftovers = db.execute("""SELECT source FROM pending JOIN jobs ON source=jobs.id
+        WHERE jobs.state IN ('done','failed') AND source NOT IN (SELECT source FROM holds)
+        GROUP BY source HAVING count(*)<3""").fetchall()
+    for (key,) in leftovers:
+        files = db.execute("SELECT file FROM pending WHERE source=?", (key,)).fetchall()
+        with db:
+            db.execute("DELETE FROM pending WHERE source=?", (key,))
+        for (file,) in files:
+            Path(file).unlink(missing_ok=True)
+
+
+def send_next(db, bot):
+    cleanup(db)
+    if not db.execute(
+        """SELECT 1 FROM pending WHERE source NOT IN (SELECT source FROM holds)
+        GROUP BY source HAVING count(*)>=3"""
+    ).fetchone():
+        return 10, "нет полной тройки"
+    note(db, "delivery", "монтаж и отправка")
+    sent = bot.deliver(db, int(os.environ["OWNER_ID"]))
+    return (5, "отправлено") if sent else (10, "проверка очереди")
+
+
+def worker(role, db, bot):
+    if role == "analysis":
+        for p in QUEUE.glob("*.mp4"):
+            if (
+                not db.execute(
+                    "SELECT 1 FROM pending WHERE file=?", (str(p),)
+                ).fetchone()
+                and db.execute(
+                    "SELECT 1 FROM clips WHERE sent AND source=?", (str(p),)
+                ).fetchone()
+            ):
+                p.unlink(missing_ok=True)
+        for p in QUEUE.glob("*.tmp"):
+            p.unlink(missing_ok=True)
+    if role == "download":
+        for p in CACHE.glob("part-*"):
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+    note(db, role, "запуск")
+    functions = {
+        "search": discover,
+        "download": download,
+        "analysis": analyze,
+        "delivery": send_next,
+    }
+    while True:
+        guard.progress(role)
+        try:
+            delay, message = functions[role](db, bot)
+        except Exception as exc:
+            logging.warning("Stage %s failed %s", role, type(exc).__name__)
+            delay, message = 30, "ошибка " + type(exc).__name__
+        note(db, role, message)
+        guard.progress(role)
+        time.sleep(delay)
+
+
+def supervise(script, db, bot, owner):
+    import threading
+    import sys
+
+    for folder in (CACHE, ARCHIVE, QUEUE):
+        folder.mkdir(exist_ok=True)
+    db.execute("PRAGMA journal_mode=WAL")
+    # Reclaim only files created by this pipeline after a crash.
+    for p in CACHE.glob("*.media"):
+        if db.execute(
+            "SELECT 1 FROM jobs WHERE id=? AND state IN ('done','failed')", (p.stem,)
+        ).fetchone():
+            p.unlink()
+    guard.pulse()
+    threading.Thread(target=bot.poll, args=(owner,), daemon=True).start()
+    children = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        first = True
+        while True:
+            guard.tick()
+            manual = guard.REQUEST.is_set()
+            if manual:
+                guard.REQUEST.clear()
+                with db:
+                    db.execute("UPDATE feeds SET due=0")
+            for role in ROLES:
+                path = Path(tmp) / role
+                proc = children.get(role)
+                if proc and proc.poll() is None:
+                    last, _, key = json.loads(path.read_text())
+                    stale = time.monotonic() - last > guard.timeout(role)
+                    if not stale and not (manual and role == "search"):
+                        continue
+                    guard.stop(proc)
+                    if stale:
+                        logging.warning("Worker timeout during %s", role)
+                elif proc:
+                    guard.stop(proc)
+                    logging.warning("Restart stage %s", role)
+                if role in ("download", "analysis"):
+                    state = "new" if role == "download" else "ready"
+                    with db:
+                        db.execute(
+                            """UPDATE jobs SET due=0,state=CASE WHEN attempts>=3 THEN 'failed' ELSE state END
+                            WHERE state=? AND due>0 AND error=''""",
+                            (state,),
+                        )
+                path.write_text(json.dumps([time.monotonic(), role, ""]))
+                env = dict(
+                    os.environ, METRO_PROGRESS=str(path), OPENBLAS_NUM_THREADS="1"
+                )
+                env.pop("NOTIFY_SOCKET", None)
+                children[role] = subprocess.Popen(
+                    [sys.executable, script, "--stage", role],
+                    env=env,
+                    start_new_session=True,
+                )
+                logging.info("Metro worker started %s", role)
+            if first or manual:
+
+                guard.send(
+                    bot.api,
+                    owner,
+                    "✅ Поиск запущен. Анализ и отправка идут отдельно. Состояние — /stats.",
+                    guard.RUNNING if manual else guard.BUTTON,
+                )
+                first = False
+            guard.REQUEST.wait(2)

@@ -1,21 +1,22 @@
-"""One private Telegram chat, one worker. Run from the repository root."""
+"""One private Telegram chat, four independent workers. Run from the repository root."""
 
 import argparse
 import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import tempfile
 import time
 from pathlib import Path
 
 import metro_guard as guard
+import metro_pipeline as pipeline
+import sys
 import numpy as np
 import requests
 from metro_mix import collect, join
-from pubg_metro_royale_gate import CLASSIC_MAP_RE, title_metro_hint
+from pubg_metro_royale_gate import title_metro_hint
 from yt_dlp import YoutubeDL
 
 DB = "metro-visual.sqlite3"
@@ -55,6 +56,7 @@ def connect():
     CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER);
     INSERT OR IGNORE INTO cursor_state VALUES(1,0);
     """)
+    pipeline.init(db)
     return db
 
 
@@ -146,6 +148,7 @@ def poll(owner):
                 },
             ):
                 guard.pulse()
+                pipeline.control(db, sys.modules[__name__], update, owner)
                 ok = feedback(db, update, owner)
                 if guard.request(update, owner) and time.monotonic() >= next_allowed:
                     next_allowed = time.monotonic() + 30
@@ -171,37 +174,6 @@ def poll(owner):
         except Exception as exc:
             logging.warning("Telegram polling: %s", type(exc).__name__)
             time.sleep(10)
-
-
-def process(db, source, owner, folder):
-    start_clock = time.monotonic()
-    guard.progress("download", source)
-    url = "https://www.youtube.com/watch?v=" + source
-    with YoutubeDL(
-        {
-            "outtmpl": str(folder / "src.%(ext)s"),
-            "noplaylist": True,
-            "format": "bv[height=720][vcodec^=avc1]+ba/bv[height<=720]+ba/b[height<=720]",
-            "quiet": True,
-            "socket_timeout": 30,
-            "retries": 3,
-            "max_filesize": 1_500_000_000,
-            "match_filter": limit,
-        }
-    ) as ydl:
-        ydl.extract_info(url, download=True)
-    inputs = list(folder.glob("src.*"))
-    if len(inputs) != 1 or inputs[0].suffix in (".part", ".ytdl"):
-        raise RuntimeError("Download incomplete")
-    downloaded = time.monotonic()
-    guard.progress("analysis", source)
-    stage(db, source, inputs[0], folder)
-    logging.info(
-        "Timing download=%.1fs processing=%.1fs",
-        downloaded - start_clock,
-        time.monotonic() - downloaded,
-    )
-    return deliver(db, owner)
 
 
 def preference_filter(db):
@@ -234,49 +206,39 @@ def preference_filter(db):
     return accept
 
 
-def stage(db, source, path, folder):
-    queue = Path("metro-queue")
-    queue.mkdir(exist_ok=True)
-    scenes = collect(path, folder, profile(db), accept=preference_filter(db))
-    with db:
-        # Only persist a complete montage. Incomplete renders expire with folder.
-        for start, end, x, video in (
-            sorted(scenes, key=lambda x: x[0]) if len(scenes) == 3 else []
-        ):
-            name = f"{source}-{int(start * 1000)}"
-            target = queue / (name + ".mp4")
-            shutil.copyfile(video, target.with_suffix(".tmp"))
-            target.with_suffix(".tmp").replace(target)
-            db.execute(
-                "INSERT INTO pending VALUES(?,?,?,?,?)",
-                (source, str(target), start, end, json.dumps(x)),
-            )
-        db.execute("INSERT OR IGNORE INTO empty VALUES(?)", (source,))
-    logging.info("Source %s yielded %d scenes", source, len(scenes))
-
-
 def deliver(db, owner):
     # Older queues may contain fragments from several different videos.
     rows = db.execute("""
         SELECT * FROM pending WHERE source=(
-            SELECT source FROM pending GROUP BY source HAVING count(*)=3
+            SELECT source FROM pending WHERE source NOT IN (SELECT source FROM holds) GROUP BY source HAVING count(*)>=3
             ORDER BY min(rowid) LIMIT 1
-        ) ORDER BY start
+        ) ORDER BY start LIMIT 3
     """).fetchall()
     for source, file, *_ in rows:
         if not Path(file).is_file():
             with db:
-                db.execute("DELETE FROM pending WHERE source=?", (source,))
-                db.execute("DELETE FROM empty WHERE source=?", (source,))
+                db.execute("DELETE FROM pending WHERE file=?", (file,))
+
             return False
     if len(rows) < 3:
         return False
-    guard.protect_delivery()
+    source = rows[0][0]
+    origin = db.execute(
+        "SELECT platform,url FROM jobs WHERE id=?", (source,)
+    ).fetchone()
     guard.progress("delivery")
     paths = [Path(row[1]) for row in rows]
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "metro.mp4"
-        duration = join(paths, output)
+        try:
+            duration = join(paths, output)
+        except Exception:
+            with db:
+                db.execute(
+                    "INSERT OR REPLACE INTO holds VALUES(?,?)",
+                    (source, "ошибка монтажа"),
+                )
+            raise
         keys, keyboard, links = [], [], []
         with db:
             for i, (source, file, start, end, features) in enumerate(rows, 1):
@@ -288,7 +250,12 @@ def deliver(db, owner):
                     "SELECT id FROM clips WHERE source=?", (file,)
                 ).fetchone()[0]
                 keys.append(key)
-                links.append(f"{i}. https://youtu.be/{source}?t={int(start)}")
+                if not origin or origin[0] == "YouTube":
+                    links.append(f"{i}. https://youtu.be/{source}?t={int(start)}")
+                else:
+                    if i == 1:
+                        links.append(origin[1] if origin[0] != "Архив" else "Архив")
+                    links.append(f"{i}. {int(start)//60}:{int(start)%60:02d}")
                 keyboard.append(
                     [
                         {
@@ -298,6 +265,10 @@ def deliver(db, owner):
                         for action in ("yes", "no", "why")
                     ]
                 )
+        with db:
+            db.execute(
+                "INSERT INTO holds VALUES(?,?)", (source, "отправка не подтверждена")
+            )
         with output.open("rb") as stream:
             api(
                 "sendVideo",
@@ -310,6 +281,7 @@ def deliver(db, owner):
                 },
             )
         with db:
+            db.execute("DELETE FROM holds WHERE source=?", (source,))
             db.executemany("UPDATE clips SET sent=1 WHERE id=?", [(k,) for k in keys])
             db.executemany(
                 "DELETE FROM pending WHERE file=?", [(str(p),) for p in paths]
@@ -404,10 +376,14 @@ def refresh_buttons(db, q, owner, saved):
 
 
 def limit(info, *, incomplete=False):
-    if incomplete is not True and (
-        info.get("is_live") or not 30 <= (info.get("duration") or 0) <= 1800
+    if info.get("is_live") or info.get("live_status") in (
+        "is_live",
+        "is_upcoming",
+        "post_live",
     ):
-        return "Только записи от 30 секунд до 30 минут"
+        return "Только завершённые записи"
+    if not incomplete and not 30 <= (info.get("duration") or 0) <= 14400:
+        return "Только записи от 30 секунд до 4 часов"
 
 
 def search():
@@ -415,102 +391,31 @@ def search():
         "PUBG Mobile Metro Royale gameplay no commentary",
         "ПУБГ Мобайл Метро Рояль соло против сквадов",
         "PUBG Mobile Metro Royale solo vs squad",
+        "PUBG Mobile Metro Royale полный стрим",
+        "PUBG Mobile Metro Royale stream replay",
     ]
-    query = os.getenv("PUBG_QUERY") or queries[int(time.time() // 3600) % len(queries)]
+    query = os.getenv("PUBG_QUERY") or queries[int(time.time() // 900) % len(queries)]
     with YoutubeDL({"extract_flat": True, "quiet": True, "socket_timeout": 30}) as ydl:
         entries = ydl.extract_info("ytsearch30:" + query, download=False)["entries"]
     return list(entries)
 
 
-def cycle(db, owner, check=False):
-    if not check and deliver(db, owner):
-        return
-    guard.progress("search")
-    entries = search()
-    attempts = 0
-    successes = 0
-    entries = [e for e in entries if e]
-    if not entries:
-        raise RuntimeError("Empty search")
-    shift = (int(time.time() // 3600) * 4) % len(entries)
-    entries = entries[shift:] + entries[:shift]
-    for entry in entries:
-        if not entry or not re.fullmatch(r"[\w-]{11}", entry.get("id", "")):
-            continue
-        title = entry.get("title") or ""
-        if not title_metro_hint(title) or CLASSIC_MAP_RE.search(title):
-            continue
-        source = entry["id"]
-        if (
-            not check
-            and db.execute(
-                "SELECT 1 FROM cooldown WHERE source=? AND expires>?",
-                (source, time.time()),
-            ).fetchone()
-        ):
-            continue
-        if (
-            not check
-            and db.execute("SELECT 1 FROM empty WHERE source=?", (source,)).fetchone()
-        ):
-            continue
-        if not 30 <= (entry.get("duration") or 60) <= 1800:
-            continue
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                if check:
-                    with YoutubeDL(
-                        {
-                            "outtmpl": tmp + "/sample.%(ext)s",
-                            "test": True,
-                            "noplaylist": True,
-                            "socket_timeout": 20,
-                            "format": "b[height<=720]/bv[height<=720]",
-                            "match_filter": limit,
-                        }
-                    ) as ydl:
-                        ydl.extract_info(
-                            "https://www.youtube.com/watch?v=" + source, download=True
-                        )
-                    if any(
-                        f.suffix not in (".part", ".ytdl") and f.stat().st_size > 0
-                        for f in Path(tmp).glob("sample.*")
-                    ):
-                        print("YouTube sample OK", source)
-                        return
-                    raise RuntimeError("Empty sample")
-                if process(db, source, owner, Path(tmp)):
-                    return
-                successes += 1
-        except Exception as exc:
-            logging.warning("%s: %s", source, type(exc).__name__)
-            if not check:
-                with db:
-                    db.execute(
-                        "INSERT OR REPLACE INTO cooldown VALUES(?,?)",
-                        (source, time.time() + 1800),
-                    )
-                if db.execute(
-                    "SELECT 1 FROM pending GROUP BY source HAVING count(*)=3"
-                ).fetchone():
-                    raise
-        attempts += 1
-        if attempts >= 4:
-            break
-    if check or (attempts and not successes):
-        raise RuntimeError("No accessible Metro Royale source")
+def check_search():
+    if not any(e and title_metro_hint(e.get("title")) for e in search()):
+        raise RuntimeError("No matching search results")
+    print("Metro search OK")
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--stage", choices=pipeline.ROLES)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--local", type=Path, nargs="+")
     logging.basicConfig(level=logging.INFO)
     args = parser.parse_args()
     db = connect()
     if args.check:
-        cycle(db, None, check=True)
+        check_search()
         return
     if args.local:
         target = Path("metro.highlight.mp4")
@@ -535,16 +440,10 @@ def main():
                     return
             parser.error(f"В лучшем исходнике {best} эпизодов из 3")
     owner = int(os.environ["OWNER_ID"])
-    if args.worker:
-        try:
-            cycle(db, owner)
-        except Exception as exc:
-            logging.warning("Search: %s", type(exc).__name__)
-            raise SystemExit(1)
+    if args.stage:
+        pipeline.worker(args.stage, db, sys.modules[__name__])
         return
-    if api("getWebhookInfo").get("url"):
-        raise RuntimeError("Telegram webhook active")
-    guard.supervise(str(Path(__file__).resolve()), db, api, owner, poll)
+    pipeline.supervise(str(Path(__file__).resolve()), db, sys.modules[__name__], owner)
 
 
 if __name__ == "__main__":

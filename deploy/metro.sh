@@ -22,7 +22,6 @@ chmod -R a+rX "$base/app"
 install -m 644 deploy/metro.service /etc/systemd/system/metro.service
 systemctl daemon-reload
 cd /var/lib/metro-bot
-runuser -u metro-bot -- env PATH="$PATH" "$py" "$base/app/scripts/pubg_auto.py" --check
 if [[ ! -s /etc/metro-bot.env ]]; then
     read -rp "Telegram user ID: " owner
     read -rsp "BotFather token: " token

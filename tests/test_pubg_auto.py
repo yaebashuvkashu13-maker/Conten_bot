@@ -19,22 +19,6 @@ class AutoTest(unittest.TestCase):
             self.db = bot.connect()
         self.addCleanup(self.db.close)
 
-    @patch.dict(os.environ, INTERVAL="3600", DAILY_LIMIT="2")
-    def test_adaptive_pause(self):
-        delay = bot.guard.next_delay
-        self.assertEqual(delay(self.db, 10000), 1800)
-        self.db.execute("INSERT INTO pending VALUES('s','p',0,15,'[]')")
-        self.assertEqual(delay(self.db, 10000), 1800)
-        self.db.execute("INSERT INTO deliveries VALUES(9999)")
-        self.assertEqual(delay(self.db, 10000), 3600)
-        self.assertEqual(delay(self.db, 15000), 1800)
-        self.db.execute("INSERT INTO deliveries VALUES(10000)")
-        self.assertEqual(delay(self.db, 15000), 1800)
-        with patch.object(bot, "search", return_value=[]) as search:
-            with self.assertRaises(RuntimeError):
-                bot.cycle(self.db, 42)
-            search.assert_called_once()
-
     @patch.object(bot, "api")
     def test_buttons(self, api):
         self.db.execute("INSERT INTO clips(source) VALUES('test')")
@@ -64,8 +48,12 @@ class AutoTest(unittest.TestCase):
         g = bot.guard
         with patch.object(bot, "api") as api:
             g.send(api, 42, "OK", g.RUNNING)
-            button = api.call_args.kwargs["json"]["reply_markup"]["keyboard"][0][0]["text"]
-            msg = dict(chat=dict(id=42, type="private"), text=button, date=bot.time.time())
+            button = api.call_args.kwargs["json"]["reply_markup"]["keyboard"][0][0][
+                "text"
+            ]
+            msg = dict(
+                chat=dict(id=42, type="private"), text=button, date=bot.time.time()
+            )
             self.assertNotEqual(button, g.BUTTON)
             msg["from"] = {"id": 42}
             self.assertTrue(g.request({"message": msg}, 42))
@@ -84,32 +72,6 @@ class AutoTest(unittest.TestCase):
         message["chat"]["type"] = "private"
         message["date"] -= 600
         self.assertFalse(bot.guard.request({"message": message}, 42))
-
-    def test_recover_stuck_worker(self):
-        g = bot.guard
-        g.pulse()
-        self.addCleanup(g.REQUEST.clear)
-        self.db.execute("INSERT INTO pending VALUES('a','queued',0,15,'[]')")
-        self.db.commit()
-        with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "worker.py"
-            script.write_text(
-                "import time,os,json,pathlib\npathlib.Path(os.environ['METRO_PROGRESS']).write_text(json.dumps([time.monotonic()-9999,'analysis','stuck']))\ntime.sleep(60)"
-            )
-            self.assertEqual(g.run_once(str(script), self.db), "timeout")
-            self.assertTrue(
-                self.db.execute(
-                    "SELECT 1 FROM cooldown WHERE source='stuck'"
-                ).fetchone()
-            )
-            g.REQUEST.set()
-            self.assertEqual(g.run_once(str(script), self.db), "manual")
-            g.REQUEST.clear()
-            script.write_text("pass")
-            self.assertEqual(g.run_once(str(script), self.db), "done")
-            self.assertEqual(
-                self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 1
-            )
 
     def test_rejections(self):
         self.db.execute("INSERT INTO clips(sent) VALUES(1)")
@@ -200,68 +162,6 @@ class AutoTest(unittest.TestCase):
         self.db.execute("UPDATE clips SET vote=1 WHERE id=2")
         self.assertTrue(bot.preference_filter(self.db)([0, 0, 0, 0]))
 
-    def test_queue(self):
-        old = os.getcwd()
-        with tempfile.TemporaryDirectory() as tmp:
-            os.chdir(tmp)
-            try:
-
-                def fake(path, folder, settings, accept):
-                    path.write_bytes(b"scene")
-                    return [(t, t + 15, [0.1] * 4, path) for t in (40, 0, 20)]
-
-                def combine(paths, target):
-                    self.assertEqual(len(set(paths)), 3)
-                    target.write_bytes(b"video")
-                    return 45
-
-                with (
-                    patch.object(bot, "collect", fake),
-                    patch.object(bot, "join", combine),
-                    patch.object(bot, "api") as api,
-                ):
-                    for i in range(3):
-                        self.db.execute(
-                            "INSERT INTO pending VALUES(?,?,0,15,'[]')",
-                            (str(i + 5), str(i)),
-                        )
-                    with patch.object(
-                        bot, "collect", return_value=[(0, 15, [], Path("missing"))]
-                    ):
-                        bot.stage(self.db, "1", Path("video"), Path("."))
-                    self.assertFalse(bot.deliver(self.db, 42))
-                    bot.stage(self.db, "2", Path("video"), Path("."))
-                    api.side_effect = RuntimeError
-                    with self.assertRaises(RuntimeError):
-                        bot.deliver(self.db, 42)
-                    self.assertEqual(
-                        self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 6
-                    )
-                    api.side_effect = None
-                    self.assertTrue(bot.deliver(self.db, 42))
-                    data = api.call_args.kwargs["data"]
-                    self.assertEqual(data["caption"].count("youtu.be/2?"), 3)
-                    self.assertEqual(
-                        [
-                            r[0]
-                            for r in self.db.execute(
-                                "SELECT start FROM clips ORDER BY id"
-                            )
-                        ],
-                        [0, 20, 40],
-                    )
-                    keys = json.loads(data["reply_markup"])["inline_keyboard"]
-                    self.assertEqual(
-                        [r[0]["callback_data"] for r in keys],
-                        ["yes:1", "yes:2", "yes:3"],
-                    )
-                    self.assertFalse(bot.deliver(self.db, 42))
-                    self.assertEqual(
-                        self.db.execute("SELECT sum(sent) FROM clips").fetchone()[0], 3
-                    )
-            finally:
-                os.chdir(old)
-
     def test_nonoverlap(self):
         candidates = [
             (0.9, 0, 15, []),
@@ -310,7 +210,7 @@ class AutoTest(unittest.TestCase):
     def test_search(self):
         with (
             patch.object(bot, "YoutubeDL") as yt,
-            patch.object(bot, "process", return_value=True) as process,
+            patch.object(bot.pipeline, "ARCHIVE", Path("nonexistent")),
         ):
             yt.return_value.__enter__.return_value.extract_info.return_value = {
                 "entries": [
@@ -319,8 +219,10 @@ class AutoTest(unittest.TestCase):
                     {"title": "Метро Рояль", "id": "33333333333"},
                 ]
             }
-            bot.cycle(self.db, 42)
-            self.assertEqual(process.call_args.args[1], "33333333333")
+            bot.pipeline.discover(self.db, bot)
+            self.assertEqual(
+                self.db.execute("SELECT id FROM jobs").fetchall(), [("33333333333",)]
+            )
 
     def test_learning(self):
         self.db.execute("INSERT INTO clips(features,sent) VALUES('[0.3,0.2,0,0]',1)")
@@ -349,3 +251,228 @@ class AutoTest(unittest.TestCase):
         weights, pre, post = bot.profile(self.db)
         self.assertLess(weights[0], 0)
         self.assertEqual((pre, post), (0.4, 3.5))
+
+
+class PipelineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.tmp.name)
+        self.p = bot.pipeline
+        self.db = bot.connect()
+        self.addCleanup(self.db.close)
+        for folder in (self.p.CACHE, self.p.QUEUE, self.p.ARCHIVE):
+            folder.mkdir()
+        self.env = patch.dict(os.environ, OWNER_ID="42")
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.space = patch("metro_pipeline.shutil.disk_usage")
+        self.space.start().return_value.free = 70 * 10**9
+        self.addCleanup(self.space.stop)
+
+    def test_links(self):
+        for url in [
+            "https://twitch.tv/videos/123456",
+            "https://vkvideo.ru/video-42_2",
+            "https://live.vkvideo.ru/test/record/abcdef-111",
+            "https://kick.com/name/videos/abcdefab-abcd-abcd-abcd-abcdefabcdef",
+            "https://www.youtube.com/watch?v=12345678901&t=1",
+        ]:
+            self.p.add(self.db, url)
+        self.p.add(self.db, "https://youtu.be/12345678901")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 5)
+        for url in [
+            "https://twitch.tv/a/videos",
+            "https://kick.com/b/videos",
+            "https://vkvideo.ru/@channel",
+        ]:
+            self.assertIn("подключён", self.p.add(self.db, url))
+        for url in [
+            "https://127.0.0.1/a",
+            "file:///tmp/x",
+            "https://twitch.tv@localhost/videos/1",
+        ]:
+            self.assertIn("Нужна", self.p.add(self.db, url))
+        self.assertIsNone(bot.limit({"duration": 14400}))
+        self.assertTrue(bot.limit({"duration": 14401}))
+        self.assertTrue(bot.limit({"duration": 30, "is_live": True}))
+
+    def test_pause_isolated(self):
+        self.p.add(self.db, "https://youtu.be/12345678901")
+        self.p.add(self.db, "https://twitch.tv/videos/9876")
+        with patch("metro_pipeline.YoutubeDL") as yt:
+            client = yt.return_value.__enter__.return_value
+            client.extract_info.side_effect = RuntimeError("Sign in to confirm")
+            self.p.download(self.db, bot)
+            self.p.download(self.db, bot)
+            self.assertIn("twitch.tv", client.extract_info.call_args.args[0])
+            self.assertIn("нужно подтверждение", self.p.stats(self.db))
+            self.assertEqual(self.p.download(self.db, bot)[0], 15)
+
+    def test_cache_limit(self):
+        self.p.add(self.db, "https://youtu.be/12345678901")
+        with (
+            patch("metro_pipeline.used", return_value=40 * 10**9),
+            patch("metro_pipeline.YoutubeDL") as yt,
+        ):
+            self.assertIn("места", self.p.download(self.db, bot)[1])
+            yt.assert_not_called()
+
+    def archive(self):
+        f = self.p.ARCHIVE / "stream.mp4"
+        f.write_bytes(b"archive")
+        os.utime(f, (1, 1))
+        with patch.object(bot, "search", return_value=[]):
+            self.p.discover(self.db, bot)
+        return f
+
+    def fake_window(
+        self, path, folder, settings, accept, offset, span, start, stop, last, pulse
+    ):
+        scenes = []
+        for t in ([0, 20] if start == 0 else [241, 260, 280, 300, 330]):
+            f = folder / f"{t}.mp4"
+            f.write_bytes(b"scene")
+            scenes.append((t, t + 15, [0.1] * 4, f))
+        return scenes
+
+    @staticmethod
+    def merge(paths, target):
+        target.write_bytes(b"mix")
+        return 45
+
+    @patch("metro_pipeline.media", return_value=370)
+    @patch("metro_mix.window")
+    def test_reopen_and_multiple(self, window, media):
+        window.side_effect = self.fake_window
+        f = self.archive()
+        self.p.analyze(self.db, bot)
+        self.assertFalse(bot.deliver(self.db, 42))
+        with bot.connect() as resumed:
+            self.p.analyze(resumed, bot)
+        resumed.close()
+        self.assertEqual(window.call_args.args[6], 240)
+        self.assertTrue(f.exists())
+        with patch.object(bot, "join", self.merge), patch.object(bot, "api") as api:
+            for _ in range(2):
+                self.assertTrue(bot.deliver(self.db, 42))
+            self.assertFalse(bot.deliver(self.db, 42))
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual(
+                len(
+                    json.loads(api.call_args.kwargs["data"]["reply_markup"])[
+                        "inline_keyboard"
+                    ]
+                ),
+                3,
+            )
+        self.p.cleanup(self.db)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM pending").fetchone()[0], 0
+        )
+        self.assertEqual(
+            [
+                x[0]
+                for x in self.db.execute(
+                    "SELECT start FROM clips WHERE sent ORDER BY id"
+                )
+            ],
+            [0, 20, 241, 260, 280, 300],
+        )
+        self.assertIn("Отправлено всего 2", self.p.stats(self.db))
+
+    def test_hold_and_no_mixing(self):
+        for k in ("a", "b"):
+            for t in range(2):
+                name = k + str(t)
+                Path(name).touch()
+                self.db.execute(
+                    "INSERT INTO pending VALUES(?,?,?,15,'[]')", (k, name, t)
+                )
+        self.assertFalse(bot.deliver(self.db, 42))
+        Path("a2").touch()
+        self.db.execute("INSERT INTO pending VALUES('a','a2',2,15,'[]')")
+        with (
+            patch.object(bot, "join", self.merge),
+            patch.object(bot, "api", side_effect=RuntimeError),
+        ):
+            with self.assertRaises(RuntimeError):
+                bot.deliver(self.db, 42)
+            self.assertFalse(bot.deliver(self.db, 42))
+        self.assertIn("не подтверждена", self.p.stats(self.db))
+
+    def test_segment_boundary(self):
+        with (
+            patch("metro_mix.subprocess.check_output", return_value=b"00"),
+            patch(
+                "metro_visual.scan",
+                return_value=[
+                    (1, 0, 15, []),
+                    (1, 16, 31, []),
+                    (1, 32, 47, []),
+                    (1, 256, 271, []),
+                ],
+            ),
+            patch("metro_mix.render", return_value=True),
+        ):
+            result = metro_mix.window(
+                Path("a"),
+                Path("."),
+                None,
+                lambda x: True,
+                224,
+                272,
+                240,
+                480,
+                250,
+                lambda: None,
+            )
+            self.assertEqual([x[0] for x in result], [256])
+
+    def test_watchdog(self):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            start_new_session=True,
+        )
+        bot.guard.stop(proc)
+        self.assertIsNotNone(proc.poll())
+
+    @unittest.skipUnless(os.getenv("METRO_RENDER_TEST") == "1", "FFmpeg integration")
+    def test_real_offset(self):
+        path = Path("sample.mp4")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=blue:s=160x90:r=5:d=270",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=600:duration=270",
+                "-preset",
+                "ultrafast",
+                str(path),
+            ],
+            check=True,
+        )
+        self.assertEqual(self.p.media(path), 270)
+        self.assertEqual(
+            metro_mix.window(
+                path,
+                Path("."),
+                bot.profile(self.db),
+                lambda x: True,
+                224,
+                46,
+                240,
+                270,
+                -1,
+                lambda: None,
+            ),
+            [],
+        )
