@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 92af3c04df972fcf415740d765e2118735f6cf6f
+          ref: df2315199d50db660ab56c502fab28390e8430cd
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 92af3c04df972fcf415740d765e2118735f6cf6f /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx df2315199d50db660ab56c502fab28390e8430cd /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -60,9 +60,9 @@ jobs:
           unit=/etc/systemd/system/metro.service
           "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
           systemd-analyze verify deploy/metro.service
-          files="pubg_auto.py metro_guard.py metro_visual.py pubg_kill_notification.py"
+          files="pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
           mkdir previous
-          for f in $files; do cp "$app/$f" previous/; done
+          for f in $files; do if test -f "$app/$f"; then cp "$app/$f" previous/; fi; done
           cp "$unit" previous.service
           rollback() {
             install -m644 previous/*.py "$app/"
@@ -72,6 +72,11 @@ jobs:
           }
           trap rollback ERR
           systemctl stop metro
+          "$base/venv/bin/python" - <<'PY'
+          import sqlite3
+          with sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True) as db:
+              db.backup(sqlite3.connect("previous/state.sqlite3"))
+          PY
           for f in $files; do install -m644 "scripts/$f" "$app/"; done
           install -m644 deploy/metro.service "$unit"
           systemctl daemon-reload
@@ -81,7 +86,14 @@ jobs:
           systemctl show metro -p WatchdogUSec -p NRestarts
           invocation=$(systemctl show metro -p InvocationID --value)
           journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'Metro worker started'
-          echo 92af3c04df972fcf415740d765e2118735f6cf6f > "$base/release"
+          pid=$(systemctl show metro -p MainPID --value)
+          test "$(ps --ppid "$pid" -o comm= | grep -c '^python')" -eq 4
+          "$base/venv/bin/python" - <<'PY'
+          import sqlite3
+          db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
+          assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
+          PY
+          echo df2315199d50db660ab56c502fab28390e8430cd > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -112,6 +124,9 @@ jobs:
                   print("Probe missing",pkg)
           import sqlite3
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
+          print("Probe active stages", db.execute("select count(*) from activity").fetchone()[0])
+          print("Probe queue", db.execute("select state,count(*) from jobs group by state").fetchall())
+          print("Probe source pauses", db.execute("select platform,reason from pauses where until>strftime('%s','now')").fetchall())
           print("Probe feedback total positive negative adjusted reasons", *db.execute("""
               SELECT count(*),sum(vote=1),sum(vote=-1),sum(pre!=0 OR post!=0),
               (SELECT count(*) FROM rejection_reasons r JOIN clips c ON c.id=r.clip WHERE c.sent AND c.vote=-1)
