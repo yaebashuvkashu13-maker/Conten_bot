@@ -16,12 +16,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 60d6adaea29bee49f00561b9360e686468226bfd
+          ref: 16622c62837e625a5ce34fa58277a92049a7e6a1
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y sshpass
-          git archive HEAD scripts config deploy/metro.sh deploy/metro.service tests/test_pubg_auto.py > "$RUNNER_TEMP/metro.tar"
+          git archive HEAD archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json scripts config deploy/metro.sh deploy/metro.service tests/test_pubg_auto.py > "$RUNNER_TEMP/metro.tar"
       - name: Verify server and install
         shell: bash
         env:
@@ -49,7 +49,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 60d6adaea29bee49f00561b9360e686468226bfd /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 16622c62837e625a5ce34fa58277a92049a7e6a1 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -60,7 +60,7 @@ jobs:
           unit=/etc/systemd/system/metro.service
           "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
           systemd-analyze verify deploy/metro.service
-          files="pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
+          files="metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
           mkdir previous
           for f in $files; do if test -f "$app/$f"; then cp "$app/$f" previous/; fi; done
           cp "$unit" previous.service
@@ -77,6 +77,8 @@ jobs:
           with sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True) as db:
               db.backup(sqlite3.connect("previous/state.sqlite3"))
           PY
+          install -d -o root -g metro-bot -m750 "$base/app/history-input"
+          install -m640 -g metro-bot archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json "$base/app/history-input/"
           for f in $files; do install -m644 "scripts/$f" "$app/"; done
           install -m644 deploy/metro.service "$unit"
           (cd /var/lib/metro-bot && runuser -u metro-bot -- "$base/venv/bin/python" -B - <<'PY'
@@ -84,6 +86,7 @@ jobs:
           sys.path.insert(0,"/opt/metro-bot/app/scripts")
           import pubg_auto as bot
           db=bot.connect()
+          print("Probe history index",sum(map(len,bot.pipeline.history.INDEX.values())))
           channels="tt__panda benny_play_661 monster27rus34 black1crystal qamaradnan04 hayakawa_akii baby67n1 yadolovsolo haslega neegoistka nntonex tw_marsy ggusenn shamrai336 c4_kasper xxxneopoznano bomi_stream kevol_s vilon303 p1cklee444 shulya90 neon_pm7 fantomyt_vk madamkapubg aress44444 redprizrak77 keksikvv promaxxxpubg ytwinnerleila satya_islive 812killa derling_0".split()
           print("Probe import",bot.pipeline.import_channels(db,chr(10).join(channels)))
           assert len(set(channels))==32
@@ -104,7 +107,7 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           PY
-          echo 60d6adaea29bee49f00561b9360e686468226bfd > "$base/release"
+          echo 16622c62837e625a5ce34fa58277a92049a7e6a1 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -137,6 +140,8 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True)
           print("Probe Twitch total attempted errors",db.execute("select count(*),sum(due>0),sum(error!='') from feeds where platform='Twitch' and url!='helix'").fetchone())
           print("Probe Twitch jobs",db.execute("select state,count(*) from jobs where platform='Twitch' group by state").fetchall())
+          print("Probe replay",db.execute("select state,verified,count(*) from jobs join replay using(id) group by state,verified").fetchall())
+          print("Probe matched",db.execute("select count(*),count(distinct id) from past").fetchone())
           print("Probe active stages", db.execute("select count(*) from activity").fetchone()[0])
           print("Probe queue", db.execute("select state,count(*) from jobs group by state").fetchall())
           print("Probe source pauses", db.execute("select platform,reason from pauses where until>strftime('%s','now')").fetchall())
