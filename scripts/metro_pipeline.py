@@ -53,6 +53,7 @@ def init(db):
       state TEXT DEFAULT 'new',due REAL DEFAULT 0,attempts INTEGER DEFAULT 0,
       duration REAL DEFAULT 0,pos INTEGER DEFAULT 0,last_end REAL DEFAULT -1,
       found INTEGER DEFAULT 0,error TEXT DEFAULT '',priority INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS rotation(source TEXT PRIMARY KEY, dry INTEGER, resume REAL);
     CREATE TABLE IF NOT EXISTS feeds(url TEXT PRIMARY KEY,platform TEXT,due REAL DEFAULT 0,error TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS pauses(platform TEXT PRIMARY KEY,until REAL,reason TEXT);
     CREATE TABLE IF NOT EXISTS activity(role TEXT PRIMARY KEY,note TEXT,stamp REAL);
@@ -285,7 +286,11 @@ def stats(db):
     counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
     one = lambda sql: db.execute(sql).fetchone()[0] or 0
     loaded = one("SELECT count(*) FROM jobs WHERE duration>0 AND platform!='Архив'")
+    best = one("""SELECT max(n) FROM (SELECT count(*) n FROM pending
+        WHERE source NOT IN (SELECT source FROM holds)
+        AND source NOT IN (SELECT source FROM rejected_recordings) GROUP BY source)""")
     lines = [
+        f"Для следующего ролика · {min(best,3)}/3 из одной записи",
         history.status(db),
         f"Отклонено исходников {one('SELECT count(*) FROM rejected_recordings')}",
         f"Найдено {sum(counts.values())} • ждут загрузки {counts.get('new',0)}",
@@ -398,6 +403,14 @@ def download(db, bot):
     key, platform, url = pick
     dest = original(key)
     replay = db.execute("SELECT 1 FROM replay WHERE id=?", (key,)).fetchone()
+    if (
+        db.execute(
+            "SELECT count(*) FROM jobs WHERE state='ready' AND priority=0"
+        ).fetchone()[0]
+        >= 8
+        and not db.execute("SELECT priority FROM jobs WHERE id=?", (key,)).fetchone()[0]
+    ):
+        return 30, "запас заполнен, идёт анализ"
     if room < 2 * GB and not dest.exists():
         return 60, "мало места"
     note(db, "download", platform)
@@ -540,6 +553,37 @@ def rejected(db, key):
     )
 
 
+def next_recording(db, now):
+    # A cooldown changes order only. A lone stream can continue immediately.
+    return db.execute(
+        """
+        SELECT id,platform,url,pos,duration,last_end,attempts
+        FROM jobs j LEFT JOIN rotation r ON r.source=j.id
+        WHERE state='ready' AND due<=? AND id NOT IN (SELECT source FROM rejected_recordings)
+        ORDER BY coalesce(r.resume,0)>?,
+          priority DESC,
+          (SELECT count(*) FROM pending p WHERE p.source=j.id) % 3 DESC,
+          CASE WHEN duration>0 AND duration-pos<=1800 THEN 0 ELSE 1 END,
+          CASE WHEN duration>0 THEN duration-pos ELSE 999999 END,
+          j.rowid LIMIT 1
+    """,
+        (now, now),
+    ).fetchone()
+
+
+def rotate(db, key, found, now):
+    # Three consecutive empty 4-minute windows yield to another source.
+    db.execute(
+        """
+        INSERT INTO rotation VALUES(?,?,0)
+        ON CONFLICT(source) DO UPDATE SET
+          dry=CASE WHEN excluded.dry=0 THEN 0 ELSE (rotation.dry+1)%3 END,
+          resume=CASE WHEN excluded.dry=1 AND rotation.dry>=2 THEN ? ELSE 0 END
+    """,
+        (key, int(not found), now + 1800),
+    )
+
+
 def analyze(db, bot):
     for blocked, platform in db.execute(
         "SELECT id,platform FROM jobs WHERE state='ready' AND id IN (SELECT source FROM rejected_recordings)"
@@ -550,11 +594,7 @@ def analyze(db, bot):
             original(blocked).unlink(missing_ok=True)
     if shutil.disk_usage(".").free < 5 * GB or used(QUEUE) > 6 * GB:
         return 30, "ожидание места для монтажа"
-    row = db.execute(
-        """SELECT id,platform,url,pos,duration,last_end,attempts FROM jobs
-       WHERE state='ready' AND id NOT IN (SELECT source FROM rejected_recordings) AND due<=? ORDER BY priority DESC,pos DESC,rowid LIMIT 1""",
-        (time.time(),),
-    ).fetchone()
+    row = next_recording(db, time.time())
     if not row:
         return 8, "нет исходников"
     key, platform, url, pos, duration, last, tries = row
@@ -630,6 +670,10 @@ def analyze(db, bot):
                         key,
                     ),
                 )
+                if not finished:
+                    rotate(db, key, len(rows), time.time())
+                else:
+                    db.execute("DELETE FROM rotation WHERE source=?", (key,))
                 if finished and not replay:
                     db.execute("INSERT OR IGNORE INTO empty VALUES(?)", (key,))
         logging.info("Window completed %d scenes", len(rows))
