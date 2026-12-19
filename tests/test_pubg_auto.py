@@ -147,9 +147,18 @@ class AutoTest(unittest.TestCase):
             self.assertFalse(run())
             detect.return_value = (
                 0.6,
-                dict(notification_frames=12, notification_hit=True),
+                dict(
+                    notification_frames=12,
+                    notification_hit=True,
+                    notification_event_index=3,
+                ),
             )
+            self.assertFalse(run())
+            for i in [20, 30, 40]:
+                pcm[i * 220 : (i + 1) * 220] = 12000
             self.assertEqual(len(run()), 1)
+            detect.return_value[1]["notification_class"] = "teammate_kill"
+            self.assertFalse(run())
 
     def test_repeated_dislikes(self):
         for i in range(3):
@@ -161,6 +170,16 @@ class AutoTest(unittest.TestCase):
         self.assertTrue(accept([0.4, 0.4, 0.4, 0]))
         self.db.execute("UPDATE clips SET vote=1 WHERE id=2")
         self.assertTrue(bot.preference_filter(self.db)([0, 0, 0, 0]))
+
+    def test_reason_pair(self):
+        for i in (1, 2):
+            self.db.execute(
+                "INSERT INTO clips(id,features,vote,sent) VALUES(?, '[0,0,0,0]',-1,1)",
+                (i,),
+            )
+            self.db.execute("INSERT INTO rejection_reasons VALUES(?,'run')", (i,))
+        self.assertFalse(bot.preference_filter(self.db)([0, 0.11, 0, 0]))
+        self.assertTrue(bot.preference_filter(self.db)([0, 0.4, 0, 0]))
 
     def test_nonoverlap(self):
         candidates = [
@@ -355,8 +374,11 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(window.call_args.args[6], 240)
         self.assertTrue(f.exists())
         with patch.object(bot, "join", self.merge), patch.object(bot, "api") as api:
-            for _ in range(2):
-                self.assertTrue(bot.deliver(self.db, 42))
+            self.assertTrue(bot.deliver(self.db, 42))
+            self.assertFalse(bot.deliver(self.db, 42))
+            with self.db:
+                self.db.execute("UPDATE clips SET vote=1 WHERE sent")
+            self.assertTrue(bot.deliver(self.db, 42))
             self.assertFalse(bot.deliver(self.db, 42))
             self.assertEqual(api.call_count, 2)
             self.assertEqual(
@@ -580,3 +602,31 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(
                 self.db.execute("SELECT count(*) FROM clips").fetchone()[0], 0
             )
+
+    def test_reject_one_recording(self):
+        key = "a_b-cdefghi"
+        for i in range(3):
+            self.db.execute(
+                "INSERT INTO clips(source,sent,vote,features) VALUES(?,1,-1,'[0,0,0,0]')",
+                (f"metro-queue/{key}-{i}.mp4",),
+            )
+        self.db.execute("INSERT INTO deliveries VALUES(1)")
+        self.p.load_batches(self.db)
+        self.p.load_batches(self.db)
+        self.assertTrue(self.p.rejected(self.db, key))
+        for source in (key, key + "a"):
+            for i in (4, 5, 6):
+                f = self.p.QUEUE / f"{source}-{i}.mp4"
+                f.touch()
+                self.db.execute(
+                    "INSERT INTO pending VALUES(?,?,?,15,'[0.4,0.4,0.4,0]')",
+                    (source, str(f), i),
+                )
+        self.p.cleanup(self.db)
+        self.assertEqual(
+            self.db.execute("SELECT DISTINCT source FROM pending").fetchall(),
+            [(key + "a",)],
+        )
+        with patch.object(bot, "join", self.merge), patch.object(bot, "api") as api:
+            self.assertTrue(bot.deliver(self.db, 42))
+            self.assertIn(key + "a?", api.call_args.kwargs["data"]["caption"])

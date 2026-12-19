@@ -9,6 +9,19 @@ import numpy as np
 from pubg_kill_notification import load_config, score_kill_notification_segment
 
 
+def combat_audio(samples, onset):
+    """Require transient audio near the event. This alone cannot establish a kill."""
+    audio = samples[: len(samples) // 220 * 220].astype(float) / 32768
+    if len(audio) < 440:
+        return False
+    rms = np.sqrt(np.mean(audio.reshape(-1, 220) ** 2, axis=1))
+    attacks = np.flatnonzero((rms[1:] > 2 * rms[:-1]) & (rms[1:] > 0.035)) + 1
+    if len(attacks) < 3:
+        return False
+    seconds = attacks * 220 / 11025
+    return bool(np.any((seconds >= onset - 3) & (seconds <= onset + 0.7)))
+
+
 def visual_candidates(path, pcm, settings):
     duration = len(pcm) / 11025
     config = load_config()
@@ -112,7 +125,18 @@ def scan(path, pcm, settings, cache, offset=0, exhaustive=False, observe=None):
         )
         if not meta.get("notification_frames"):
             raise RuntimeError("Cannot decode notification frames")
-        if not meta.get("notification_hit"):
+        if not meta.get("notification_hit") or meta.get("notification_class") in (
+            "knock",
+            "teammate_kill",
+            "hud_fp",
+            "map_blue",
+        ):
+            continue
+        index = meta.get("notification_event_index")
+        if index is None or not combat_audio(
+            pcm[start * 11025 : (start + 8) * 11025],
+            index / float(load_config().get("sample_fps", 1.5)),
+        ):
             continue
         x = np.minimum([score, motion / 45, rms / 0.12, len(ranked) / 12], 1.0) - 0.5
         if observe and duration - start >= 8:

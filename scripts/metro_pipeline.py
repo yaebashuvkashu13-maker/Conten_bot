@@ -56,6 +56,11 @@ def init(db):
     CREATE TABLE IF NOT EXISTS feeds(url TEXT PRIMARY KEY,platform TEXT,due REAL DEFAULT 0,error TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS pauses(platform TEXT PRIMARY KEY,until REAL,reason TEXT);
     CREATE TABLE IF NOT EXISTS activity(role TEXT PRIMARY KEY,note TEXT,stamp REAL);
+    CREATE TABLE IF NOT EXISTS batches(source TEXT,stamp REAL,first_id INTEGER PRIMARY KEY,second_id INTEGER,third_id INTEGER);
+    CREATE VIEW IF NOT EXISTS rejected_recordings AS
+      SELECT DISTINCT b.source FROM batches b
+      JOIN clips x ON x.id=b.first_id JOIN clips y ON y.id=b.second_id JOIN clips z ON z.id=b.third_id
+      WHERE x.vote=-1 AND y.vote=-1 AND z.vote=-1;
     CREATE TABLE IF NOT EXISTS holds(source TEXT PRIMARY KEY,reason TEXT);
     INSERT OR IGNORE INTO feeds(url,platform) VALUES('search','YouTube');
     """)
@@ -282,6 +287,7 @@ def stats(db):
     loaded = one("SELECT count(*) FROM jobs WHERE duration>0 AND platform!='Архив'")
     lines = [
         history.status(db),
+        f"Отклонено исходников {one('SELECT count(*) FROM rejected_recordings')}",
         f"Найдено {sum(counts.values())} • ждут загрузки {counts.get('new',0)}",
         f"Загружено {loaded} • в запасе {counts.get('ready',0)}",
         f"Обработано {counts.get('done',0)} • сцен {one('SELECT sum(found) FROM jobs')}",
@@ -508,12 +514,45 @@ def download(db, bot):
         return 10, platform + " " + reason
 
 
+def load_batches(db):
+    # Old versions inserted one delivery timestamp for each three sent clips.
+    clips = db.execute("SELECT id,source FROM clips WHERE sent ORDER BY id").fetchall()
+    stamps = db.execute("SELECT stamp FROM deliveries ORDER BY rowid").fetchall()
+    if len(clips) != 3 * len(stamps):
+        return
+    with db:
+        for i, (stamp,) in enumerate(stamps):
+            triple = clips[3 * i : 3 * i + 3]
+            sources = {Path(name).stem.rsplit("-", 1)[0] for _, name in triple}
+            if len(sources) == 1:
+                db.execute(
+                    "INSERT OR IGNORE INTO batches VALUES(?,?,?,?,?)",
+                    (sources.pop(), stamp, *[key for key, _ in triple]),
+                )
+
+
+def rejected(db, key):
+    return (
+        db.execute(
+            "SELECT 1 FROM rejected_recordings WHERE source=?", (key,)
+        ).fetchone()
+        is not None
+    )
+
+
 def analyze(db, bot):
+    for blocked, platform in db.execute(
+        "SELECT id,platform FROM jobs WHERE state='ready' AND id IN (SELECT source FROM rejected_recordings)"
+    ).fetchall():
+        with db:
+            db.execute("UPDATE jobs SET state='rejected' WHERE id=?", (blocked,))
+        if platform != "Архив":
+            original(blocked).unlink(missing_ok=True)
     if shutil.disk_usage(".").free < 5 * GB or used(QUEUE) > 6 * GB:
         return 30, "ожидание места для монтажа"
     row = db.execute(
         """SELECT id,platform,url,pos,duration,last_end,attempts FROM jobs
-       WHERE state='ready' AND due<=? ORDER BY priority DESC,pos DESC,rowid LIMIT 1""",
+       WHERE state='ready' AND id NOT IN (SELECT source FROM rejected_recordings) AND due<=? ORDER BY priority DESC,pos DESC,rowid LIMIT 1""",
         (time.time(),),
     ).fetchone()
     if not row:
@@ -564,6 +603,8 @@ def analyze(db, bot):
                 lambda: guard.progress("analysis", key),
                 **options,
             )
+            if rejected(db, key):
+                return 1, "исходник отклонён"
             rows = []
             for start, end, features, file in scenes:
                 target = QUEUE / f"{key}-{round(start*1000)}.mp4"
@@ -614,6 +655,17 @@ def analyze(db, bot):
 
 def cleanup(db):
     # Only the delivery process removes pending rows. Wait for the final commit.
+    # Keep held sends intact for manual reconciliation. Never delete user archives.
+    for (key,) in db.execute(
+        "SELECT DISTINCT source FROM pending WHERE source IN (SELECT source FROM rejected_recordings) AND source NOT IN (SELECT source FROM holds)"
+    ).fetchall():
+        with db:
+            files = db.execute(
+                "DELETE FROM pending WHERE source=? RETURNING file", (key,)
+            ).fetchall()
+        for (f,) in files:
+            if Path(f).parent == QUEUE:
+                Path(f).unlink(missing_ok=True)
     leftovers = db.execute("""SELECT source FROM pending JOIN jobs ON source=jobs.id
         WHERE jobs.state IN ('done','failed') AND source NOT IN (SELECT source FROM holds)
         GROUP BY source HAVING count(*)<3""").fetchall()
@@ -634,7 +686,7 @@ def send_next(db, bot):
         return 10, "нет полной тройки"
     note(db, "delivery", "монтаж и отправка")
     sent = bot.deliver(db, int(os.environ["OWNER_ID"]))
-    return (5, "отправлено") if sent else (10, "проверка очереди")
+    return (5, "отправлено") if sent else (10, "пауза для оценки или повторный отбор")
 
 
 def worker(role, db, bot):
@@ -681,6 +733,7 @@ def supervise(script, db, bot, owner):
     for folder in (CACHE, ARCHIVE, QUEUE):
         folder.mkdir(exist_ok=True)
     db.execute("PRAGMA journal_mode=WAL")
+    load_batches(db)
     # Reclaim only files created by this pipeline after a crash.
     for p in CACHE.glob("*.media"):
         if db.execute(

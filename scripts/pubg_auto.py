@@ -194,27 +194,37 @@ def preference_filter(db):
         votes = []
         for example, vote, reasons in examples:
             scale = np.array([3.0, 1.0, 1.0])
-            if "nokill" in reasons:
-                scale[0] = 5.0
-            if any(reason in reasons for reason in ("run", "loot", "menu")):
-                scale[1] = 2.0
             distance = np.linalg.norm((point - example) * scale)
+            explicit = bool(set(reasons) & {"nokill", "run", "loot", "menu", "npc"})
             if distance < 0.22:
-                votes.append((distance, vote))
+                votes.append((distance, vote, explicit))
         nearest = sorted(votes)[:5]
-        return len(nearest) < 3 or sum(v for _, v in nearest) > -3
+        if len(nearest) >= 2 and all(
+            v < 0 and explicit and d < 0.12 for d, v, explicit in nearest[:2]
+        ):
+            return False
+        return len(nearest) < 3 or sum(v for _, v, _ in nearest) > -3
 
     return accept
 
 
 def deliver(db, owner):
-    # Older queues may contain fragments from several different videos.
-    rows = db.execute("""
+    # Give the owner time to rate a video before sending another from that source.
+    rows = db.execute(
+        """
         SELECT * FROM pending WHERE source=(
-            SELECT source FROM pending WHERE source NOT IN (SELECT source FROM holds) GROUP BY source HAVING count(*)>=3
+            SELECT source FROM pending WHERE source NOT IN (SELECT source FROM holds)
+            AND source NOT IN (SELECT source FROM rejected_recordings)
+            AND source NOT IN (
+              SELECT b.source FROM batches b JOIN clips a ON a.id=b.first_id
+              JOIN clips c ON c.id=b.second_id JOIN clips d ON d.id=b.third_id
+              WHERE b.stamp>? AND (a.vote=0 OR c.vote=0 OR d.vote=0))
+            GROUP BY source HAVING count(*)>=3
             ORDER BY min(rowid) LIMIT 1
         ) ORDER BY start LIMIT 3
-    """).fetchall()
+    """,
+        (time.time() - 600,),
+    ).fetchall()
     for source, file, *_ in rows:
         if not Path(file).is_file():
             with db:
@@ -227,6 +237,15 @@ def deliver(db, owner):
     origin = db.execute(
         "SELECT platform,url FROM jobs WHERE id=?", (source,)
     ).fetchone()
+    accept = preference_filter(db)
+    rejected_files = [(row[1],) for row in rows if not accept(json.loads(row[4]))]
+    if rejected_files:
+        with db:
+            db.executemany("DELETE FROM pending WHERE file=?", rejected_files)
+        for (f,) in rejected_files:
+            if Path(f).parent == pipeline.QUEUE:
+                Path(f).unlink(missing_ok=True)
+        return False
     guard.progress("delivery")
     paths = [Path(row[1]) for row in rows]
     with tempfile.TemporaryDirectory() as tmp:
@@ -266,6 +285,8 @@ def deliver(db, owner):
                         for action in ("yes", "no", "why")
                     ]
                 )
+        if pipeline.rejected(db, source):
+            return False
         with db:
             db.execute(
                 "INSERT INTO holds VALUES(?,?)", (source, "отправка не подтверждена")
@@ -287,7 +308,9 @@ def deliver(db, owner):
             db.executemany(
                 "DELETE FROM pending WHERE file=?", [(str(p),) for p in paths]
             )
-            db.execute("INSERT INTO deliveries VALUES(?)", (time.time(),))
+            stamp = time.time()
+            db.execute("INSERT INTO deliveries VALUES(?)", (stamp,))
+            db.execute("INSERT INTO batches VALUES(?,?,?,?,?)", (source, stamp, *keys))
         for path in paths:
             path.unlink(missing_ok=True)
     return True
