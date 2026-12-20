@@ -74,21 +74,31 @@ def collect(config, db):
 def ingest(db, row):
     code = row["shortCode"]
     created = dt.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
-    caption = row["caption"].strip()
+    caption = (row.get("caption") or "").strip()
     if (not re.fullmatch(r"[a-zA-Z0-9_-]{4,40}", code) or not 0 <= time.time()-created <= 86400
-            or row.get("isSponsored") or re.search(
-            r"giveaway|top[ -]?up|whatsapp|promo code|joki|wa\.me|link (di|in) bio|купить|реклам|#ad\b",
-            caption, re.I)):
+            or row.get("isSponsored") or re.search(r"#ad\b|giveaway|реклам",caption,re.I)
+            or db.execute("SELECT 1 FROM news WHERE code=?", (code,)).fetchone()):
         return 0
+    urls = image_urls(row)
     title = " ".join(re.sub(r"https?://\S+|[#@]\S+", "", caption).split())[:650]
-    if len(title) < 14 or not re.search(
-            r"end season sale|m[0-9]+ pass|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|m[0-9] world|mpl|"
-            r"нов|скин|геро|событи|патч|сезон|баланс|облик|турнир|утечк", title, re.I):
-        return 0
+    topic = (r"end season sale|m[0-9]+ pass|skin|hero|event|patch|buff|nerf|revamp|starlight|update|"
+             r"collab|leak|m[0-9] world|mpl|нов|скин|геро|событи|патч|сезон|баланс|облик|турнир|утечк")
+    if (len(title)<14 or not re.search(topic,title,re.I) or PROMOTION.search(title)
+            or re.search(r"купить|wa\.me",caption,re.I)):
+        # Sale cards can contain the news even when their caption is promotional.
+        if not urls or not re.search(r"pass|season|musim|sale|скин|сезон|пропуск",caption,re.I):
+            return 0
+        descriptions=[]
+        try:
+            fetch_picture(urls[0],descriptions)
+        except Exception:
+            return 0
+        if not descriptions or not re.search(topic,descriptions[0],re.I):
+            return 0
+        title=descriptions[0]
     for old, in db.execute("SELECT title FROM news WHERE created>?", (time.time()-7*86400,)):
         if SequenceMatcher(None, old.casefold(), title.casefold()).ratio() >= .80:
             return 0
-    urls = image_urls(row)
     photo = json.dumps(urls) if urls else ""
     with db:
         return db.execute("INSERT OR IGNORE INTO news(code,created,title,photo) VALUES(?,?,?,?)",
@@ -246,54 +256,39 @@ def russian_panel(raw):
     return translated
 
 
+# Only an identical, owner-reviewed file may reuse manually verified prices.
+REVIEWED = {
+    "00c9da31b127fc95243b1de11f4281f24d92da6277576876ae82e17ca8173833": (
+        "🔥 Распродажа в конце сезона\n\nСкидки на пропуска M7 и M5 — около 33%.\n\n"
+        "💎 M7 Pass — 399 вместо 599 алмазов\n💎 M5 Pass — 599 вместо 899 алмазов\n\n"
+        "После покупки сменить выбранную награду нельзя.\n\nКакой пропуск выбрали бы вы?"
+    )
+}
+
+
 def adapt_panel(data):
-    import cv2, numpy as np
+    import cv2, hashlib, numpy as np
     frame = cv2.imdecode(np.frombuffer(data,np.uint8),cv2.IMREAD_COLOR)
     gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
     cut = panel_start(gray)
     if cut is None:
         return None
-    raw = read_panel(gray[cut:])
-    offer = pass_offer(gray[:cut]) if re.search(r"end season sale",raw,re.I) else None
-    text = offer or russian_panel(raw)
+    text = REVIEWED.get(hashlib.sha256(data).hexdigest())
+    if not text:
+        text = russian_panel(read_panel(gray[cut:]))
     return cv2.imencode(".jpg",frame[:cut-1],[cv2.IMWRITE_JPEG_QUALITY,97])[1].tobytes(),text
 
 
-def card_line(crop, digits=False):
-    import cv2, subprocess
-    crop=cv2.resize(crop,None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
-    opt=[]
-    if digits:
-        crop=cv2.threshold(crop,95,255,cv2.THRESH_BINARY_INV)[1]
-        opt=["-c","tessedit_char_whitelist=0123456789"]
-    value=subprocess.run(["tesseract","stdin","stdout","--psm","7","-l","eng",*opt],
-        input=cv2.imencode(".png",cv2.copyMakeBorder(crop,12,12,12,12,cv2.BORDER_REPLICATE))[1].tobytes(),
-        capture_output=True,timeout=5,check=True).stdout.decode(errors="replace")
-    return re.sub("[^A-Z0-9]","",value.upper())
-
-
-def pass_offer(gray):
-    h,w=gray.shape
-    if abs(h/w-.559)>.01:
-        return None
-    # Positions of fully visible season cards. Ignore obscured cards.
-    def roi(left,top,right,bottom):
-        return gray[int(h*top):int(h*bottom),int(w*left):int(w*right)]
-    offers=[]
-    for header,prices in [((.21,.294,.357,.333),(.264,.694,.332,.733)),
-                          ((.395,.271,.557,.314),(.426,.715,.504,.756))]:
-        name=card_line(roi(*header))
-        if not re.fullmatch(r"M[1-9]PASS",name):
-            continue
-        price=card_line(roi(*prices),True)
-        if not re.fullmatch(r"[1-9]99[1-9]99",price):
-            continue
-        new,old=int(price[:3]),int(price[3:])
-        if new<old:
-            offers.append(f"💎 {name[:2]} Pass — {new} вместо {old} алмазов")
-    if len(offers)==2 and offers[0][:4]!=offers[1][:4]:
-        return "🔥 Распродажа в конце сезона\n\n"+"\n".join(offers)+"\n\nКакой пропуск выбрали бы вы?"
-    return None
+def formatting(body, photo=False):
+    if body.split("\n\nИсточник https://www.instagram.com/p/")[0] not in REVIEWED.values():
+        return {}
+    def units(text):
+        return len(text.encode("utf-16-le"))//2
+    spans=[]
+    for match in re.finditer(r"^[^\n]+|M[57] Pass|(?<=вместо )\d+",body):
+        spans.append(dict(type="strikethrough" if match.group().isdigit() else "bold",
+                          offset=units(body[:match.start()]),length=units(match.group())))
+    return {"caption_entities" if photo else "entities":spans}
 
 
 def fetch_picture(url, descriptions=None):
@@ -413,7 +408,7 @@ def previews(db, owner, api, channel):
                                (code,json.dumps(ids),(1<<min(10,len(ids)))-1))
         if len(ids)<len(urls):
             api("sendMessage",json=dict(chat_id=owner,text=f"⚠️ Загружено {len(ids)} из {len(urls)} фото. Проверь источник."))
-        msg = api("sendMessage",json=dict(chat_id=owner,text=body,
+        msg = api("sendMessage",json=dict(chat_id=owner,text=body,**formatting(body),
             link_preview_options={"is_disabled":True},reply_markup=buttons(db,code)))
         with db:
             db.execute("UPDATE news SET state='review',msg=?,text=?,target=? WHERE code=?",
@@ -593,11 +588,12 @@ def dispatch(db, owner, api, channel, now):
         if file_id and file_id.startswith("["):
             media = [dict(type="photo", media=fid) for fid in json.loads(file_id)]
             media[0]["caption"] = body
+            media[0].update(formatting(body,True))
             api("sendMediaGroup", json=dict(chat_id=channel,media=media))
         elif file_id:
-            api("sendPhoto", json=dict(chat_id=channel, photo=file_id, caption=body))
+            api("sendPhoto", json=dict(chat_id=channel, photo=file_id, caption=body, **formatting(body,True)))
         else:
-            api("sendMessage", json=dict(chat_id=channel, text=body))
+            api("sendMessage", json=dict(chat_id=channel, text=body, **formatting(body)))
     except Exception:
         mark(api, owner, post, "⚠️ Проверь канал · отправка не подтверждена")
         api("sendMessage", json=dict(chat_id=owner, text="Проверь канал. Отправка не подтверждена.",
