@@ -737,6 +737,30 @@ class MlbbTests(unittest.TestCase):
             list(m.fights([(12, 3), (15, 4), (18, 5), (48, 3)])), [(18, 5), (48, 3)]
         )
 
+    def test_ml_dates(self):
+        import mlbb_mode as m
+
+        for day in [None, "20251231", "20260229", "2026", "invalid"]:
+            self.assertFalse(m.recent({"upload_date": day}))
+        for day in ["20260101", "20271231", "20280229"]:
+            self.assertTrue(m.recent({"upload_date": day}))
+        with (
+            patch.object(bot.pipeline, "MLBB", True),
+            patch.object(bot, "DB", ":memory:"),
+        ):
+            d = bot.connect()
+            self.addCleanup(d.close)
+            d.execute(
+                "INSERT INTO jobs(id,state,platform,url) VALUES('a','ready','YouTube','url')"
+            )
+            self.assertIsNone(bot.pipeline.next_recording(d, 10))
+            with patch.object(m, "YoutubeDL") as yt:
+                yt.return_value.__enter__.return_value.extract_info.return_value = dict(
+                    id="a", upload_date="20260101"
+                )
+                self.assertTrue(m.recheck(d, None, 10))
+            self.assertEqual(bot.pipeline.next_recording(d, 11)[0], "a")
+
     def test_ml_delivery(self):
         with (
             patch.object(bot.pipeline, "MLBB", True),
@@ -761,6 +785,8 @@ class MlbbTests(unittest.TestCase):
                         "INSERT INTO pending VALUES(?,?,0,14,'[0,0,0,0]')",
                         (key, f"{i}-{j}.mp4"),
                     )
+                self.assertFalse(bot.deliver(d, 123))
+                d.execute("INSERT INTO ml_dates VALUES(?,'20260101')", (key,))
                 self.assertTrue(bot.deliver(d, 123))
                 data = api.call_args.kwargs["data"]
                 self.assertIn("Ling", data["caption"])
