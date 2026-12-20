@@ -50,8 +50,21 @@ def recent(info):
         return False
 
 
+def blocked(info):
+    for field in ("uploader_id", "uploader_url", "channel_url", "channel", "uploader"):
+        value = str(info.get(field) or "").casefold().split("?")[0].rstrip("/")
+        if re.sub(r"[^a-z0-9]", "", value.split("/")[-1]) == "gameplayproplayer":
+            return True
+    return False
+
+
+def has_handle(info):
+    return any(re.search(r"(?:^|/)@[^/]+", str(info.get(k) or ""))
+               for k in ("uploader_id", "uploader_url", "channel_url"))
+
+
 def verify_date(db, key, info):
-    if not info or info.get("id") != key or not recent(info):
+    if not info or info.get("id") != key or not recent(info) or blocked(info) or not has_handle(info):
         return False
     with db:
         db.execute(
@@ -91,11 +104,13 @@ def recheck(db, original, now):
         info = yt.extract_info(url, download=False)
     if not info or info.get("id") != key or not info.get("upload_date"):
         return True
+    if not blocked(info) and not has_handle(info):
+        return True
     ok = verify_date(db, key, info)
     with db:
         db.execute(
             "UPDATE jobs SET state=?,due=0,error=? WHERE id=?",
-            (state if ok else "skipped", "" if ok else "upload date", key),
+            (state if ok else "skipped", "" if ok else ("channel blocked" if blocked(info) else "upload date"), key),
         )
     if not ok and state == "ready":
         original(key).unlink(missing_ok=True)
@@ -104,7 +119,8 @@ def recheck(db, original, now):
 
 def eligible(info):
     return (
-        not info.get("is_live")
+        not blocked(info)
+        and not info.get("is_live")
         and info.get("live_status") not in ("is_live", "is_upcoming", "post_live")
         and 300 <= (info.get("duration") or 0) <= 14400
         and hero(info.get("title") or "")
