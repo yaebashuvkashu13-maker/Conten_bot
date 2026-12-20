@@ -54,6 +54,7 @@ def init(db):
     history.init(db)
     if MLBB:
         db.executescript("""
+        CREATE TABLE IF NOT EXISTS ml_dates(id TEXT PRIMARY KEY,uploaded TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS ml_state(name TEXT PRIMARY KEY,value INTEGER);
         INSERT OR IGNORE INTO ml_state VALUES('turn',0);
         CREATE TABLE IF NOT EXISTS ml_heroes(id TEXT PRIMARY KEY,name TEXT);
@@ -410,6 +411,8 @@ def original(key):
 def download(db, bot):
     now = time.time()
     room = min(LIMIT - used(CACHE), shutil.disk_usage(".").free - 8 * GB)
+    if MLBB and mlbb_mode.recheck(db, original, now):
+        return 3, "проверка даты загрузки"
     if not MLBB:
         history.schedule(db, now, room)
     pick = db.execute(
@@ -438,6 +441,16 @@ def download(db, bot):
             "UPDATE jobs SET due=?,attempts=attempts+1 WHERE id=?", (now + 900, key)
         )
     try:
+        if (
+            MLBB
+            and dest.exists()
+            and not db.execute("SELECT 1 FROM ml_dates WHERE id=?", (key,)).fetchone()
+        ):
+            with db:
+                db.execute(
+                    "UPDATE jobs SET state='ready',due=0,error='' WHERE id=?", (key,)
+                )
+            return 1, "проверка кэша"
         if not dest.exists():
             with tempfile.TemporaryDirectory(dir=CACHE, prefix="part-") as tmp:
                 folder = Path(tmp)
@@ -469,6 +482,8 @@ def download(db, bot):
                     if error or incomplete:
                         return error
                     if MLBB:
+                        if not mlbb_mode.recent(info):
+                            return "MLBB upload date"
                         expected = db.execute(
                             "SELECT name FROM ml_heroes WHERE id=?", (key,)
                         ).fetchone()
@@ -502,10 +517,11 @@ def download(db, bot):
                         "SELECT name FROM ml_heroes WHERE id=?", (key,)
                     ).fetchone()
                     != (mlbb_mode.eligible(info),)
+                    or not mlbb_mode.verify_date(db, key, info)
                 ):
                     with db:
                         db.execute("UPDATE jobs SET state='skipped' WHERE id=?", (key,))
-                    return 2, "неподходящий герой"
+                    return 2, "не подходит герой или дата"
                 if replay and (not verified[0] or not history.valid(key, info or {})):
                     with db:
                         db.execute(
@@ -592,12 +608,18 @@ def rejected(db, key):
 
 
 def next_recording(db, now):
+    dated = (
+        "AND j.id IN (SELECT id FROM ml_dates WHERE uploaded>='20260101')"
+        if MLBB
+        else ""
+    )
     # A cooldown changes order only. A lone stream can continue immediately.
     return db.execute(
-        """
+        f"""
         SELECT id,platform,url,pos,duration,last_end,attempts
         FROM jobs j LEFT JOIN rotation r ON r.source=j.id
         WHERE state='ready' AND due<=? AND id NOT IN (SELECT source FROM rejected_recordings)
+        {dated}
         ORDER BY coalesce(r.resume,0)>?,
           priority DESC,
           (SELECT count(*) FROM pending p WHERE p.source=j.id) % 3 DESC,
