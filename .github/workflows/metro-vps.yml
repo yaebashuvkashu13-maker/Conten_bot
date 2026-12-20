@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: c86a68bcdbe97c04f3aa425cf007ca5f4315af52
+          ref: 1fe07100565bc93508032fce8c489d78c284b7d7
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -41,7 +41,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx c86a68bcdbe97c04f3aa425cf007ca5f4315af52 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 1fe07100565bc93508032fce8c489d78c284b7d7 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -93,7 +93,7 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           PY
-          echo c86a68bcdbe97c04f3aa425cf007ca5f4315af52 > "$base/release"
+          echo 1fe07100565bc93508032fce8c489d78c284b7d7 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
