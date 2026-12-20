@@ -766,6 +766,8 @@ class MlbbTests(unittest.TestCase):
             patch.object(bot.pipeline, "MLBB", True),
             patch.object(bot, "DB", ":memory:"),
             patch.object(bot, "api") as api,
+            patch.object(bot.shutil,"copyfile"),
+            patch.object(bot.shutil,"disk_usage",return_value=type("Disk",(),{"free":10**11})()),
             patch.object(bot, "join", return_value=14),
             patch.object(Path, "open", create=True),
             patch.object(Path, "is_file", return_value=True),
@@ -785,13 +787,14 @@ class MlbbTests(unittest.TestCase):
                         "INSERT INTO pending VALUES(?,?,0,14,'[0,0,0,0]')",
                         (key, f"{i}-{j}.mp4"),
                     )
+                api.return_value={"message_id":i}
                 self.assertFalse(bot.deliver(d, 123))
                 d.execute("INSERT INTO ml_dates VALUES(?,'20260101')", (key,))
                 self.assertTrue(bot.deliver(d, 123))
                 data = api.call_args.kwargs["data"]
                 self.assertIn("Ling", data["caption"])
                 self.assertEqual(
-                    len(json.loads(data["reply_markup"])["inline_keyboard"]), i
+                    len(json.loads(data["reply_markup"])["inline_keyboard"]), i+1
                 )
             self.assertEqual(
                 d.execute("SELECT count(*) FROM clips WHERE sent").fetchone()[0], 6
