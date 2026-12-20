@@ -34,6 +34,43 @@ def visual_candidates(path, pcm, settings):
         yield from scan(path, pcm, settings, Path(tmp) if cache else None)
 
 
+MAX_SCENE = 24
+
+
+def fight_bounds(pcm, t, left, right):
+    """Expand only along connected bursts near the confirmed event."""
+    rate = 11025
+    duration = len(pcm) / rate
+    start = max(0, int((t - MAX_SCENE) * rate))
+    samples = pcm[start : int((t + MAX_SCENE) * rate)].astype(float) / 32768
+    if len(samples) < 440:
+        return left, right
+    rms = np.sqrt(
+        np.mean(samples[: len(samples) // 220 * 220].reshape(-1, 220) ** 2, axis=1)
+    )
+    hits = (
+        np.flatnonzero(
+            (rms[1:] > 1.8 * rms[:-1]) & (rms[1:] > max(0.015, 1.6 * np.median(rms)))
+        )
+        + 1
+    )
+    times = (start + hits * 220) / rate
+    # Ignore isolated impacts and stop at a break in the firefight.
+    bursts = [v for v in times if np.count_nonzero(abs(times - v) <= 0.8) >= 3]
+    before, after = t, t
+    for v in reversed(bursts):
+        if v <= before and before - v <= 2:
+            before = v
+    for v in bursts:
+        if v >= after and v - after <= 2:
+            after = v
+    if after > t:
+        right = min(duration, left + MAX_SCENE, max(right, after + 1.5))
+    if before < t:
+        left = max(0.0, right - MAX_SCENE, min(left, before - 1.0))
+    return float(left), float(right)
+
+
 def hud_candidates(path, pcm, settings, offset, observe):
     """Use notification time, independent of the old eight-second motion bins."""
     from metro_hud import scan_video
@@ -70,7 +107,12 @@ def hud_candidates(path, pcm, settings, offset, observe):
         )
         if observe:
             observe(offset + left, x.tolist())
-        yield float(1 + weights @ x), left, left + length, x.tolist()
+        score = float(1 + weights @ x)
+        a, b = fight_bounds(pcm, t, left, left + length)
+        if b - a > length + 0.25:
+            # Prefer the full fight, retain the compact alternative for close events.
+            yield score + 0.1, a, b, x.tolist()
+        yield score, left, left + length, x.tolist()
 
 
 def scan(path, pcm, settings, cache, offset=0, exhaustive=False, observe=None):
