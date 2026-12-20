@@ -1,5 +1,5 @@
 [Unit]
-Description=Metro Royale highlights
+Description=Mobile Legends highlights
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
@@ -13,7 +13,9 @@ EnvironmentFile=/etc/metro-bot.env
 Environment=PATH=/opt/metro-bot/node_modules/.bin:/opt/metro-bot/venv/bin:/usr/bin:/bin
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=OMP_NUM_THREADS=1
-Environment=METRO_REPLAY=1
+Environment=METRO_REPLAY=0
+Environment=HIGHLIGHT_GAME=mlbb
+Environment=OMP_THREAD_LIMIT=1
 Environment=PUBG_KILL_NOTIFICATION_CLASSIFIER=/var/lib/metro-bot/notification.joblib
 Environment=PUBG_KILL_NOTIFICATION_SAVE_CROPS=0
 ExecStart=/opt/metro-bot/venv/bin/python -u /opt/metro-bot/app/scripts/pubg_auto.py
@@ -29,3 +31,4 @@ UMask=0077
 
 [Install]
 WantedBy=multi-user.target
+
