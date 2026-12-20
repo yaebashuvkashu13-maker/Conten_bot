@@ -1,0 +1,40 @@
+name: Check YouTube connection
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/check-youtube.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read YouTube publishing capability without uploading
+        env:
+          ZERNIO_API_KEY: ${{ secrets.ZERNIO_API_KEY }}
+        run: |
+          python3 -I - <<'PY'
+          import http.client, os, json, re
+          key = os.environ.get("ZERNIO_API_KEY", "").strip()
+          if not key:
+              raise SystemExit("Check result: missing secret")
+          if not re.fullmatch(r"sk_[A-Za-z0-9_-]+", key):
+              raise SystemExit("Check result: expected a Zernio key")
+          try:
+              conn = http.client.HTTPSConnection("zernio.com", timeout=20)
+              conn.request("GET", "/api/v1/accounts/health?platform=youtube",
+                           headers={"Authorization":"Bearer "+key, "Accept":"application/json"})
+              r = conn.getresponse()
+              if r.status != 200:
+                  raise SystemExit("Check result: HTTP %d" % r.status)
+              accounts = [a for a in json.loads(r.read())["accounts"] if a.get("platform")=="youtube"]
+              if not accounts:
+                  raise SystemExit("Check result: YouTube not connected")
+              if not any(a.get("canPost") is True and a.get("tokenValid") is not False and not a.get("needsReconnect") for a in accounts):
+                  raise SystemExit("Check result: publishing not confirmed")
+              print("Check result: YouTube publishing available")
+          except Exception:
+              raise SystemExit("Check result: health check unavailable") from None
+          PY
