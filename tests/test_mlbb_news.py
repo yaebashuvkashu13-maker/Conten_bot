@@ -251,3 +251,48 @@ class Review(unittest.TestCase):
         self.click(-1,0)
         self.publish()
         self.assertEqual(self.api.call_args_list[0].args[0],"sendMessage")
+
+
+    def test_white_panel(self):
+        import numpy as np
+        gray=np.full((1000,900),255,dtype=np.uint8)
+        self.assertIsNone(n.panel_start(gray))
+        gray[:500]=40
+        gray[30:470,200:500]=142
+        self.assertIsNone(n.panel_start(gray))
+        for y in range(520,950,90):
+            gray[y:y+30,30:860:3]=0
+        self.assertEqual(n.panel_start(gray),500)
+
+    def test_drop_promo(self):
+        with patch.object(n,"translate",return_value="Новый облик появится 21 декабря") as tr:
+            n.russian_panel("Skin baru 21 Desember. Follow us! Link di bio.")
+            tr.assert_called_once_with("Skin baru 21 Desember.")
+        with patch.object(n,"translate",return_value="Новый облик появится 25 декабря"):
+            with self.assertRaises(ValueError):
+                n.russian_panel("Skin baru 21 Desember.")
+        with self.assertRaises(ValueError):
+            n.russian_panel("Giveaway! Follow us!")
+
+    def test_preview_caption(self):
+        self.db.execute("""UPDATE news SET state='ready',text=NULL,msg=NULL,
+              photo='["https://a.cdninstagram.com/p"]'""")
+        self.db.commit()
+        def album(urls,owner,api,descriptions):
+            descriptions.append("Подтверждённое обновление игры")
+            return ["pic"]
+        with patch.object(n,"preview_pictures",side_effect=album),patch.object(n.time,"sleep"):
+            n.previews(self.db,7,self.api,self.target)
+        self.assertIn("Подтверждённое обновление",self.api.call_args.kwargs["json"]["text"])
+        self.decide()
+        self.publish()
+        caption=self.api.call_args_list[0].kwargs["json"]["caption"]
+        self.assertIn("Подтверждённое обновление",caption)
+        self.assertNotIn("instagram",caption)
+
+    def test_ocr_fallback(self):
+        r=Mock(status_code=200,headers={"Content-Type":"image/jpeg"})
+        r.raw.read.return_value=b'original'
+        with patch.object(n.requests,"get") as get, patch.object(n,"adapt_panel",side_effect=ValueError):
+            get.return_value.__enter__.return_value=r
+            self.assertEqual(n.fetch_picture("test",[])[0],b"original")
