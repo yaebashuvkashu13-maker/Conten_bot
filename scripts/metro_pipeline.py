@@ -619,10 +619,10 @@ def analyze(db, bot):
             ]
             if upcoming:
                 pos = min(upcoming)
-        # 16 s context on both sides. Each start belongs to exactly one core.
-        left = max(0, pos - 16)
+        # Cover the longest extended scene on both sides.
+        left = max(0, pos - mix.MAX_SCENE)
         stop = min(duration, pos + STEP)
-        span = min(duration, stop + 16) - left
+        span = min(duration, stop + mix.MAX_SCENE) - left
         with tempfile.TemporaryDirectory() as tmp:
 
             def record(t, x):
