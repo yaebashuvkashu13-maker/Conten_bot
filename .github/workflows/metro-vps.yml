@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency: metro-vps
+concurrency: clips-status
 jobs:
   deploy:
     if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
@@ -45,86 +45,4 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION'
-          set -eu
-          export DEBIAN_FRONTEND=noninteractive
-          id arvi-clips >/dev/null 2>&1 || useradd -r -m -d /var/lib/arvi-clips -s /usr/sbin/nologin arvi-clips
-          chmod 700 /var/lib/arvi-clips
-          python3 -m venv /opt/arvi-clips
-          /opt/arvi-clips/bin/pip install -q playwright==1.60.0
-          cd /var/lib/arvi-clips
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/playwright install firefox
-          command -v Xtigervnc
-          command -v tigervncpasswd || ls /usr/bin/*vnc*
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          with sync_playwright() as p:
-              browser=p.firefox.launch()
-              page=browser.new_page()
-              response=page.goto("https://vk.ru/clips-234820335", wait_until="domcontentloaded",timeout=45000)
-              print("Clips page HTTP",response.status)
-              browser.close()
-          PY
-          cat > /usr/local/bin/arvi-vk-login <<'LOGIN'
-          #!/bin/bash
-          set -euo pipefail
-          if [[ $UID == 0 ]]; then
-              cd /var/lib/arvi-clips
-              exec runuser -u arvi-clips -- /usr/bin/timeout -k 15 900 /usr/local/bin/arvi-vk-login
-          fi
-          export PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64
-          umask 077
-          cd /var/lib/arvi-clips
-          exec 8>session.lock
-          flock -n 8 || exit 1
-          tmp=$(mktemp -d)
-          export DISPLAY=:47 XAUTHORITY="$tmp/auth"
-          touch "$XAUTHORITY"
-          xauth add "$DISPLAY" . "$(mcookie)"
-          openssl rand -hex 4 > "$tmp/code"
-          tigervncpasswd -f < "$tmp/code" > "$tmp/password"
-          Xtigervnc :47 -geometry 1280x800 -depth 24 -localhost yes -rfbport 5947 -SecurityTypes VncAuth -PasswordFile "$tmp/password" -auth "$XAUTHORITY" -nolisten tcp >"$tmp/log" 2>&1 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true; rm -f "$tmp"/{auth,code,password,log}; rmdir "$tmp"' EXIT
-          sleep 2
-          kill -0 "$pid" || { tail "$tmp/log"; exit 1; }
-          echo "VNC 127.0.0.1:5947 (15 min)"
-          if [[ ${1:-} != --test ]]; then cat "$tmp/code"; fi
-          /opt/arvi-clips/bin/python /opt/arvi-clips/login.py "$@"
-          LOGIN
-          chmod 755 /usr/local/bin/arvi-vk-login
-          cat > /opt/arvi-clips/login.py <<'LOGINPY'
-          import signal
-          import sys
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          
-          def stop(*args):
-              raise SystemExit
-          
-          with sync_playwright() as p:
-              ctx=p.firefox.launch_persistent_context("/var/lib/arvi-clips/profile",
-                  headless=False,viewport={"width":1250,"height":700},
-                  args=["-width","1280","-height","800"],
-                  locale="ru-RU",accept_downloads=False,
-                  firefox_user_prefs={"signon.rememberSignons":False,"browser.shell.checkDefaultBrowser":False})
-              try:
-                  signal.signal(signal.SIGTERM,stop)
-                  signal.signal(signal.SIGHUP,stop)
-                  page=ctx.pages[0]
-                  if "--test" in sys.argv:
-                      page.goto("about:blank")
-                      print("VK desktop ready")
-                  else:
-                      page.goto("https://vk.ru/clips-234820335",wait_until="domcontentloaded",timeout=60000)
-                      input("Sign in, open community clips, then press Enter here to save and exit. ")
-                      for tab in ctx.pages:
-                          u=urlsplit(tab.url)
-                          if u.hostname in ("vk.ru","vk.com") and u.path=="/clips-234820335":
-                              print("Community page open. Upload button visible:",tab.get_by_text(
-                                  "Загрузить клип",exact=True).first.is_visible())
-              finally:
-                  ctx.close()
-          LOGINPY
-          runuser -u arvi-clips -- /usr/local/bin/arvi-vk-login --test
-          PROVISION
+          remote 'ps -u arvi-clips -o comm,etime | head; du -sh /var/lib/arvi-clips/.cache/ms-playwright || true; test -x /usr/local/bin/arvi-vk-login && echo ready || true'
