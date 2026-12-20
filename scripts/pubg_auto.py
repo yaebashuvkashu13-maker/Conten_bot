@@ -617,7 +617,7 @@ def publish_reel(k,title):
     token=json.loads(mlbb_news.CONFIG.read_text())["zernio"]
     def z(path,body=None):
         response=requests.request("GET" if body is None else "POST","https://zernio.com/api/v1/"+path,
-            headers={"Authorization":"Bearer "+token},json=body,timeout=90,allow_redirects=False)
+            headers={"Authorization":"Bearer "+token,**({"Idempotency-Key":f"mlbb-reel-{k}"} if path=="posts" else {})},json=body,timeout=90,allow_redirects=False)
         response.raise_for_status()
         return response.json()
     accounts=z("accounts/health")["accounts"]
@@ -643,11 +643,34 @@ def publish_reel(k,title):
     return post["_id"]
 
 
+def reconcile(db,owner):
+    import mlbb_news
+    for k,msg,ref,slot in db.execute("SELECT id,msg,ref,slot FROM reels WHERE state='submitted'").fetchall():
+        token=json.loads(mlbb_news.CONFIG.read_text())["zernio"]
+        r=requests.get("https://zernio.com/api/v1/posts/"+ref,
+                       headers={"Authorization":"Bearer "+token},timeout=12,allow_redirects=False)
+        r.raise_for_status()
+        post=r.json()["post"]
+        targets={a["platform"]:a for a in post["platforms"]}
+        done=all(targets.get(p,{}).get("status")=="published" for p in ("youtube","instagram"))
+        if not done and post["status"] not in ("failed","partial") and time.time()-slot<3600:
+            continue
+        lines=[]
+        for p in ("youtube","instagram"):
+            entry=targets.get(p,{})
+            lines.append(p+" · "+(entry.get("platformPostUrl") or "опубликовано"
+                         if entry.get("status")=="published" else "проверь Zernio"))
+        api("sendMessage",json=dict(chat_id=owner,text="\n".join(lines),reply_parameters=dict(message_id=msg,allow_sending_without_reply=True)))
+        with db:
+            db.execute("UPDATE reels SET state=? WHERE id=?",("published" if done else "check",k))
+
+
 def publisher(owner):
+    next_check=0
     db=sqlite3.connect(DB,timeout=15)
     while True:
         try:
-            for k, in db.execute("SELECT id FROM reels WHERE state IN ('skip','submitted') AND cleaned=0").fetchall():
+            for k, in db.execute("SELECT id FROM reels WHERE state IN ('skip','published') AND cleaned=0").fetchall():
                 (OUT/f"{k}.mp4").unlink(missing_ok=True)
                 with db:
                     db.execute("UPDATE reels SET cleaned=1 WHERE id=?", (k,))
@@ -667,6 +690,9 @@ def publisher(owner):
                 with db:
                     db.execute("UPDATE reels SET state=?,ref=? WHERE id=?", (state,ref,k))
                 api("sendMessage",json=dict(chat_id=owner,text=note,reply_parameters=dict(message_id=msg)))
+            if time.monotonic()>=next_check:
+                next_check=time.monotonic()+60
+                reconcile(db,owner)
         except Exception as e:
             logging.warning("Video scheduler %s",type(e).__name__)
         time.sleep(4)
