@@ -45,39 +45,6 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'TLS'
-          domain=arvicontentbot.duckdns.org
-          getent ahostsv4 "$domain" | grep -F '31.58.60.94 ' >/dev/null
-          if ! test -f /etc/caddy/metro-vk.conf; then
-            if ss -Hlt '( sport = :443 or sport = :80 )' | grep -q . || test -e /etc/caddy/Caddyfile; then
-              echo "Existing web service"; systemctl is-active nginx apache2 caddy || true; exit 1
-            fi
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends caddy
-            cp -p /etc/caddy/Caddyfile /etc/caddy/metro-original
-          fi
-          cat >/etc/caddy/metro-vk.conf <<'CADDY'
-          arvicontentbot.duckdns.org {
-              header {
-                  Cache-Control "no-store"
-                  Referrer-Policy "no-referrer"
-                  X-Content-Type-Options nosniff
-                  Content-Type "text/plain; charset=utf-8"
-              }
-              respond / "ContentBot · Подключение VK ID" 200
-              respond /vk/callback "ContentBot · Авторизация ещё не настроена." 200
-              respond 404
-          }
-          CADDY
-          chmod 644 /etc/caddy/metro-vk.conf
-          caddy validate --config /etc/caddy/metro-vk.conf --adapter caddyfile
-          install -m644 /etc/caddy/metro-vk.conf /etc/caddy/Caddyfile
-          systemctl enable --now caddy
-          systemctl reload caddy
-          systemctl is-active metro
-          TLS
-          curl --retry 15 --retry-all-errors --retry-delay 5 --max-time 10 -fsS https://arvicontentbot.duckdns.org/vk/callback | grep ContentBot
-          openssl s_client -connect arvicontentbot.duckdns.org:443 -servername arvicontentbot.duckdns.org </dev/null 2>/dev/null | openssl x509 -noout -dates -issuer
           if ! remote "test -f /opt/metro-bot/release && grep -qx 6b6b1c5f2afa570740dab16a720d83c730d805b2 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
