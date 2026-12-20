@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 6b6b1c5f2afa570740dab16a720d83c730d805b2
+          ref: 8b5704f3b4b3b64808e6783dd0358b3a8a7b5374
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,7 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 6b6b1c5f2afa570740dab16a720d83c730d805b2 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 8b5704f3b4b3b64808e6783dd0358b3a8a7b5374 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -117,7 +117,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo 6b6b1c5f2afa570740dab16a720d83c730d805b2 > "$base/release"
+          echo 8b5704f3b4b3b64808e6783dd0358b3a8a7b5374 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -145,3 +145,15 @@ jobs:
             if [[ "$result" == *error* || "$result" == *free_limit* || "$result" == *selected=0* ]]; then break; fi
             sleep 10
           done
+          remote 'bash -se' <<'WEB'
+          cd /etc/caddy
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18764/vk/callback)" = 400
+          sed 's@respond /vk/callback .*@reverse_proxy /vk/callback 127.0.0.1:18764@;s@respond 404@respond 404@' Caddyfile >metro-next
+          sed -i 's@reverse_proxy /vk/callback 127.0.0.1:18764@handle /vk/callback {\n        reverse_proxy 127.0.0.1:18764\n    }@;s@    respond 404@    handle {\n        respond 404\n    }@;s@    respond / @    respond / @' metro-next
+          sed -i '/^    respond \/ "/s@respond / \(.*\)@handle / {\n        respond \1\n    }@' metro-next
+          caddy validate --config metro-next --adapter caddyfile
+          install -m644 metro-next Caddyfile
+          systemctl reload caddy
+          WEB
+          test "$(curl -sS -o /dev/null -w '%{http_code}' https://arvicontentbot.duckdns.org/vk/callback)" = 400
+          echo "VK callback rejects missing state"
