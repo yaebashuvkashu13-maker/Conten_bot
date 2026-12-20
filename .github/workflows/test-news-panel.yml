@@ -24,7 +24,7 @@ jobs:
           TOKEN: ${{ secrets.APIFY_TOKEN }}
           OMP_THREAD_LIMIT: 1
         run: |
-          python3 -I - <<'PY'
+          python3 - <<'PY'
           import sys, os, requests, collections
           sys.excepthook=lambda k,v,t: print("Sample error",k.__name__)
           sys.path.insert(0,"scripts")
