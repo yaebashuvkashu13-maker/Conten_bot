@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 80643b2a028a61518aa6f2e977eb0f9ba3aa4699
+          ref: 1b5865613951e4fbcf8758a093907de1a1d4e32d
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -28,6 +28,7 @@ jobs:
           HOST: ${{ secrets.SERVER_HOST }}
           LOGIN: ${{ secrets.SERVER_USER }}
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          ZERNIO: ${{ secrets.ZERNIO_API_KEY }}
           NEWS_TOKEN: ${{ secrets.APIFY_TOKEN }}
           NEWS_CHANNEL: ${{ secrets.NEWS_CHANNEL }}
           NEWS_SOURCES: ${{ secrets.NEWS_SOURCES }}
@@ -44,23 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'MODELS'
-          cd /opt/metro-bot
-          test -x vision/bin/python || python3 -m venv vision
-          vision/bin/pip install -q rapidocr opencv-python-headless onnxruntime
-          if ! test -s vision/lama.onnx; then
-            curl -fsSL --retry 2 --max-time 300 https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx -o vision/model.part
-            echo '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6  vision/model.part' | sha256sum -c -
-            mv vision/model.part vision/lama.onnx
-          fi
-          vision/bin/python - <<'PY'
-          from rapidocr import RapidOCR
-          import onnxruntime as rt
-          RapidOCR()
-          print([(x.name,x.shape,x.type) for x in rt.InferenceSession("vision/lama.onnx").get_inputs()])
-          PY
-          MODELS
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 80643b2a028a61518aa6f2e977eb0f9ba3aa4699 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 1b5865613951e4fbcf8758a093907de1a1d4e32d /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -69,11 +54,11 @@ jobs:
           sources = re.split(r"[,;\s]+", os.environ["NEWS_SOURCES"].strip())
           channel = os.environ["NEWS_CHANNEL"].strip()
           token = os.environ["NEWS_TOKEN"].strip()
-          if not (token and re.fullmatch(r"@[a-zA-Z0-9_]{5,32}",channel)
+          if not (os.environ["ZERNIO"].strip() and token and re.fullmatch(r"@[a-zA-Z0-9_]{5,32}",channel)
                   and len(set(sources)) == len(sources) == 10
                   and all(re.fullmatch(r"[a-zA-Z0-9_.]{1,30}",s) for s in sources)):
               raise SystemExit("Check news configuration")
-          print(json.dumps(dict(token=token, channel=channel, sources=sources)))
+          print(json.dumps(dict(zernio=os.environ["ZERNIO"].strip(),token=token, channel=channel, sources=sources)))
           PY
           remote "cd $dir && bash -s" <<'UPGRADE'
           set -eu
@@ -132,7 +117,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo 80643b2a028a61518aa6f2e977eb0f9ba3aa4699 > "$base/release"
+          echo 1b5865613951e4fbcf8758a093907de1a1d4e32d > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -147,6 +132,8 @@ jobs:
             result=$(remote 'cd /var/lib/metro-bot && python3 -' <<'PY'
           import sqlite3
           db=sqlite3.connect("file:news.sqlite3?mode=ro",uri=True)
+          video=sqlite3.connect("file:mlbb-only.sqlite3?mode=ro",uri=True)
+          print("Videos",video.execute("select state,count(*) from jobs group by state").fetchall(),"pending",video.execute("select count(*) from pending").fetchone()[0],"reviews",video.execute("select count(*) from reels").fetchone()[0])
           row=db.execute("select status from runs order by day desc limit 1").fetchone()
           if row:
               print("News:",row[0],"reviews:",db.execute("select count(*) from news where state='review'").fetchone()[0])
