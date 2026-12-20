@@ -160,13 +160,8 @@ def mark_regions(words, width, height):
     return bottom, regions
 
 
-def clean_image(data):
-    import subprocess
-    import cv2
-    import numpy as np
-    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    if frame is None:
-        raise ValueError("decode")
+def sparse(frame):
+    import cv2,subprocess
     h,w = frame.shape[:2]
     scale = min(2, 1600/max(w,h))
     gray = cv2.resize(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY), None, fx=scale,fy=scale)
@@ -180,7 +175,17 @@ def clean_image(data):
             if len(parts)==12 and parts[0]=="5":
                 label = re.sub("[^A-Z0-9]", "", parts[11].upper())
                 words.append((label,*(round(int(p)/scale) for p in parts[6:10])))
-    bottom, boxes = mark_regions(words,w,h)
+    return mark_regions(words,w,h)
+
+def clean_image(data):
+    import subprocess
+    import cv2
+    import numpy as np
+    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise ValueError("decode")
+    h,w = frame.shape[:2]
+    bottom, boxes = sparse(frame)
     if not boxes and bottom==h:
         return data, ""
     mask = np.zeros((h,w),np.uint8)
@@ -291,13 +296,18 @@ def formatting(body, photo=False):
     return {"caption_entities" if photo else "entities":spans}
 
 
-def fetch_picture(url, descriptions=None):
+def download_picture(url):
     with requests.get(url, timeout=(5,12), allow_redirects=False, stream=True) as resp:
         if resp.status_code!=200 or not resp.headers.get("Content-Type","").startswith("image/"):
             raise ValueError("image unavailable")
         data = resp.raw.read(10_000_001)
     if not data or len(data)>10_000_000:
         raise ValueError("image size")
+    return data
+
+
+def fetch_picture(url, descriptions=None):
+    data=download_picture(url)
     if descriptions is not None:
         try:
             result = adapt_panel(data)
@@ -736,3 +746,99 @@ def start(owner, api):
 
 
 
+
+def vision(data, sources=()):
+    import cv2, numpy as np, onnxruntime as rt
+    from rapidocr import RapidOCR
+    if not hasattr(vision,"ocr"):
+        vision.ocr=RapidOCR()
+    image=cv2.imdecode(np.frombuffer(data,np.uint8),1)
+    h,w=image.shape[:2]
+    allowed={re.sub("[^A-Z0-9]","",s.upper()) for s in sources if len(s)>=6}
+    def locate(frame):
+        words=[]
+        extra=[]
+        out=vision.ocr(frame)
+        if out.txts:
+            for pts,txt,score in zip(out.boxes,out.txts,out.scores):
+                x,y,b,d=cv2.boundingRect(np.asarray(pts,np.int32))
+                label=re.sub("[^A-Z0-9]","",txt.upper())
+                words.append((label,x,y,b,d))
+                if (score>.78 and label in allowed and b<w*.33 and d<h*.055
+                    and label not in ("MLDATE","OTEPGAMING","MLUPDATES")):
+                    extra.append((max(0,x-3),max(0,y-3),min(w,x+b+3),min(h,y+d+3)))
+        bottom,boxes=mark_regions(words,w,frame.shape[0])
+        return bottom,boxes+extra
+    bottom,boxes=locate(image)
+    # Complement the neural detector with sparse text on bright backgrounds.
+    y2,more=sparse(image)
+    bottom=min(bottom,y2)
+    mask=np.zeros((h,w),np.uint8)
+    for l,t,r,b in boxes+more:
+        mask[t:min(b,bottom),l:r]=255
+    if np.count_nonzero(mask)>.035*h*w:
+        return data,"Проверь вручную"
+    if not mask.any() and bottom==h:
+        return data,"Не найдено"
+    if mask.any():
+        if not hasattr(vision,"net"):
+            opts=rt.SessionOptions()
+            opts.intra_op_num_threads=2
+            vision.net=rt.InferenceSession("/opt/metro-bot/vision/lama.onnx",opts,providers=["CPUExecutionProvider"])
+        for x,y,b,d,_ in cv2.connectedComponentsWithStats(mask)[2][1:]:
+            side=min(max(b*2,d*2,320),h,w)
+            left=max(0,min(w-side,x+b//2-side//2))
+            top=max(0,min(h-side,y+d//2-side//2))
+            roi=image[top:top+side,left:left+side]
+            m=mask[top:top+side,left:left+side]
+            inp=cv2.resize(roi,(512,512))[:,:,::-1].transpose(2,0,1)[None].astype('float32')/255
+            cut=(cv2.resize(m,(512,512))>0)[None,None].astype('float32')
+            pred=vision.net.run(None,{"image":inp,"mask":cut})[0][0]
+            if pred.shape[0]==3:
+                pred=pred.transpose(1,2,0)
+            if pred.max()<=1.5:
+                pred=pred*255
+            restored=cv2.resize(pred.clip(0,255).astype('uint8')[:,:,::-1],(side,side))
+            roi[m>0]=restored[m>0]
+    image=image[:bottom]
+    y,boxes=locate(image)
+    y2,more=sparse(image)
+    if boxes or more or min(y,y2)<bottom:
+        return data,"Осталась метка"
+    return cv2.imencode(".jpg",image,[cv2.IMWRITE_JPEG_QUALITY,96])[1].tobytes(),"Обработано"
+
+
+def samples():
+    import os
+    def api(method,**kw):
+        r=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/"+method,timeout=60,**kw)
+        if not r.ok: raise RuntimeError("private sample failed")
+    config=json.loads(CONFIG.read_text())
+    owner=int(os.environ["OWNER_ID"])
+    runs=apify(config,"acts/apify~instagram-post-scraper/runs?desc=1&limit=10&status=SUCCEEDED")["data"]["items"]
+    count=0
+    checked=0
+    for run in runs[:3]:
+        rows=apify(config,"datasets/"+run["defaultDatasetId"]+"/items?limit=50")
+        for row in rows:
+            for url in image_urls(row)[:2]:
+                try:
+                    data=download_picture(url)
+                except Exception:
+                    continue
+                out,flag=vision(data,config["sources"])
+                checked+=1
+                print("Scan",checked,flag,flush=True)
+                if out!=data:
+                    media=[dict(type="photo",media="attach://"+k,caption=t) for k,t in
+                           (("a","До"),("b","После · тест очистки"))]
+                    api("sendMediaGroup",data=dict(chat_id=owner,media=json.dumps(media)),
+                        files={"a":("a.jpg",data,"image/jpeg"),"b":("b.jpg",out,"image/jpeg")})
+                    count+=1
+                if count>=3 or checked>=40:
+                    break
+            if count>=3 or checked>=40:
+                break
+        if count>=3 or checked>=40:
+            break
+    print("Pairs delivered",count)
