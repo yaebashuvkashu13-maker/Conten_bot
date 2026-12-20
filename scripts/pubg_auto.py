@@ -19,7 +19,7 @@ from metro_mix import collect, join
 from pubg_metro_royale_gate import title_metro_hint
 from yt_dlp import YoutubeDL
 
-DB = "metro-visual.sqlite3"
+DB = "mlbb-only.sqlite3" if pipeline.MLBB else "metro-visual.sqlite3"
 ACTIONS = {
     "yes": "👍",
     "no": "👎",
@@ -37,6 +37,14 @@ REASONS = {
     "npc": "Бот или босс",
     "menu": "Меню",
 }
+if pipeline.MLBB:
+    REASONS = {
+        "run": "Беготня",
+        "hero": "Другой герой",
+        "nokill": "Нет серии",
+        "enemy": "Чужая серия",
+        "menu": "Меню",
+    }
 ACTIONS.update(REASONS)
 ACTIONS["why"] = "Правки"
 
@@ -56,6 +64,12 @@ def connect():
     CREATE TABLE IF NOT EXISTS cursor_state(id INTEGER PRIMARY KEY, offset INTEGER);
     INSERT OR IGNORE INTO cursor_state VALUES(1,0);
     """)
+    if pipeline.MLBB:
+        # Keep callbacks from previous games out of this database.
+        with db:
+            db.execute(
+                "INSERT OR IGNORE INTO clips(id,source) VALUES(1000000000,'mlbb-reserved')"
+            )
     pipeline.init(db)
     return db
 
@@ -210,8 +224,24 @@ def preference_filter(db):
 
 def deliver(db, owner):
     # Give the owner time to rate a video before sending another from that source.
-    rows = db.execute(
-        """
+    if pipeline.MLBB:
+        rows = db.execute("""
+        SELECT * FROM pending WHERE source=(
+          SELECT p.source FROM pending p JOIN jobs j ON j.id=p.source
+          WHERE p.source NOT IN (SELECT source FROM holds)
+          AND p.source NOT IN (SELECT source FROM rejected_recordings)
+          GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed')
+          ORDER BY min(p.rowid) LIMIT 1)
+        ORDER BY start LIMIT 3""").fetchall()
+        weights = profile(db)[0]
+        rows.sort(
+            key=lambda r: json.loads(r[4])[0]
+            + 0.15 * np.tanh(weights @ np.array(json.loads(r[4]))),
+            reverse=True,
+        )
+    else:
+        rows = db.execute(
+            """
         SELECT * FROM pending WHERE source=(
             SELECT source FROM pending WHERE source NOT IN (SELECT source FROM holds)
             AND source NOT IN (SELECT source FROM rejected_recordings)
@@ -223,21 +253,21 @@ def deliver(db, owner):
             ORDER BY min(rowid) LIMIT 1
         ) ORDER BY start LIMIT 3
     """,
-        (time.time() - 600,),
-    ).fetchall()
+            (time.time() - 600,),
+        ).fetchall()
     for source, file, *_ in rows:
         if not Path(file).is_file():
             with db:
                 db.execute("DELETE FROM pending WHERE file=?", (file,))
 
             return False
-    if len(rows) < 3:
+    if len(rows) < (1 if pipeline.MLBB else 3):
         return False
     source = rows[0][0]
     origin = db.execute(
         "SELECT platform,url FROM jobs WHERE id=?", (source,)
     ).fetchone()
-    accept = preference_filter(db)
+    accept = (lambda x: True) if pipeline.MLBB else preference_filter(db)
     rejected_files = [(row[1],) for row in rows if not accept(json.loads(row[4]))]
     if rejected_files:
         with db:
@@ -251,7 +281,11 @@ def deliver(db, owner):
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp) / "metro.mp4"
         try:
-            duration = join(paths, output)
+            duration = (
+                join(paths, output, flexible=True)
+                if pipeline.MLBB
+                else join(paths, output)
+            )
         except Exception:
             with db:
                 db.execute(
@@ -291,6 +325,16 @@ def deliver(db, owner):
             db.execute(
                 "INSERT INTO holds VALUES(?,?)", (source, "отправка не подтверждена")
             )
+        title = "Metro Royale"
+        if pipeline.MLBB:
+            hero = db.execute(
+                "SELECT name FROM ml_heroes WHERE id=?", (source,)
+            ).fetchone()[0]
+            series = ", ".join(
+                {-0.5: "Triple Kill", 0: "Maniac", 0.5: "Savage"}[json.loads(r[4])[0]]
+                for r in rows
+            )
+            title = f"MLBB · {hero} · {series}"
         with output.open("rb") as stream:
             api(
                 "sendVideo",
@@ -298,7 +342,7 @@ def deliver(db, owner):
                 data={
                     "chat_id": owner,
                     "supports_streaming": "true",
-                    "caption": f"Metro Royale • {duration:.1f} с\n" + "\n".join(links),
+                    "caption": f"{title} • {duration:.1f} с\n" + "\n".join(links),
                     "reply_markup": json.dumps({"inline_keyboard": keyboard}),
                 },
             )
@@ -310,7 +354,10 @@ def deliver(db, owner):
             )
             stamp = time.time()
             db.execute("INSERT INTO deliveries VALUES(?)", (stamp,))
-            db.execute("INSERT INTO batches VALUES(?,?,?,?,?)", (source, stamp, *keys))
+            db.execute(
+                "INSERT INTO batches VALUES(?,?,?,?,?)",
+                (source, stamp, *keys, *([None] * (3 - len(keys)))),
+            )
         for path in paths:
             path.unlink(missing_ok=True)
     return True
