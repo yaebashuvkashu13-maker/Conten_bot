@@ -684,6 +684,24 @@ def handle(update, owner, api):
     return True
 
 
+def prune_news(db):
+    with db:
+        db.execute("""UPDATE news SET state='expired' WHERE created<?
+                   AND state IN ('review','ready') AND code NOT IN (SELECT code FROM schedule)""",
+                   (time.time()-36*3600,))
+        # Keep titles for duplicate detection and sent_day for the posting limit.
+        db.execute("""UPDATE news SET photo='', text='' WHERE state IN ('sent','no','expired')
+                   AND (photo!='' OR text!='') AND code NOT IN (SELECT code FROM schedule)""")
+        db.execute("""DELETE FROM news WHERE state IN ('sent','no','expired')
+                   AND created<? AND (sent_day IS NULL OR sent_day<date('now','-1 day'))
+                   AND code NOT IN (SELECT code FROM schedule)""", (time.time()-7*86400,))
+        db.execute("""DELETE FROM gallery WHERE NOT EXISTS (SELECT 1 FROM news n
+                   WHERE n.code=gallery.code AND n.state NOT IN ('sent','no','expired'))
+                   AND code NOT IN (SELECT code FROM schedule)""")
+        db.execute("""DELETE FROM edits WHERE NOT EXISTS (SELECT 1 FROM news n
+                   WHERE n.msg=edits.post AND n.state NOT IN ('sent','no','expired'))""")
+
+
 def loop(owner, api):
     db = connect()
     config = json.loads(CONFIG.read_text())
@@ -693,12 +711,7 @@ def loop(owner, api):
     upgrade_buttons(db, owner, api, config["channel"])
     while True:
         try:
-            with db:
-                db.execute("DELETE FROM news WHERE state!='queued' AND created<? AND (sent_day IS NULL OR sent_day<date('now','-1 day'))", (time.time()-7*86400,))
-                db.execute("DELETE FROM gallery WHERE code NOT IN (SELECT code FROM news)")
-                db.execute("DELETE FROM edits WHERE NOT EXISTS (SELECT 1 FROM news WHERE msg=post)")
-                db.execute("UPDATE news SET state='expired' WHERE created<? AND state IN ('review','ready')",
-                           (time.time()-36*3600,))
+            prune_news(db)
             today = day()
             if not db.execute("SELECT 1 FROM runs WHERE day=?", (today,)).fetchone():
                 try:
