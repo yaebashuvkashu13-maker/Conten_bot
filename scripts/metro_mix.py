@@ -117,8 +117,8 @@ def collect(path, folder, settings, count=3, accept=None):
     return selected
 
 
-def join(paths, target):
-    if len(paths) != 3:
+def join(paths, target, flexible=False):
+    if not (1 if flexible else 3) <= len(paths) <= 3:
         raise ValueError("Need three scenes")
     # Only use internal numeric names in the concat manifest.
     import tempfile
@@ -128,7 +128,7 @@ def join(paths, target):
         for i, path in enumerate(paths):
             (folder / f"{i}.mp4").symlink_to(path.resolve())
         manifest = folder / "list.txt"
-        manifest.write_text("file 0.mp4\nfile 1.mp4\nfile 2.mp4\n")
+        manifest.write_text("".join(f"file {i}.mp4\n" for i in range(len(paths))))
         subprocess.run(
             [
                 "ffmpeg",
@@ -150,7 +150,12 @@ def join(paths, target):
             timeout=120,
         )
     duration = float(probe(target)["format"]["duration"])
-    if not 35 <= duration <= 3 * MAX_SCENE + 0.5 or target.stat().st_size > 49_000_000:
+    if (
+        not (12 * len(paths) - 0.1 if flexible else 35)
+        <= duration
+        <= len(paths) * MAX_SCENE + 0.5
+        or target.stat().st_size > 49_000_000
+    ):
         raise ValueError("Invalid montage")
     return duration
 
