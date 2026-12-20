@@ -296,3 +296,25 @@ class Review(unittest.TestCase):
         with patch.object(n.requests,"get") as get, patch.object(n,"adapt_panel",side_effect=ValueError):
             get.return_value.__enter__.return_value=r
             self.assertEqual(n.fetch_picture("test",[])[0],b"original")
+
+    def test_promoted_sale(self):
+        row=dict(self.row,shortCode="pass1",caption="End Season Sale! Link di bio.",
+                 displayUrl="https://a.cdninstagram.com/sale")
+        def panel(url,descriptions):
+            descriptions.append("Распродажа в конце сезона")
+        with patch.object(n,"fetch_picture",side_effect=panel):
+            self.assertEqual(n.ingest(self.db,row),1)
+        title=self.db.execute("SELECT title FROM news WHERE code='pass1'").fetchone()[0]
+        self.assertEqual(title,"Распродажа в конце сезона")
+
+    def test_exact_copy_format(self):
+        body=next(iter(n.REVIEWED.values()))
+        fields=n.formatting(body,True)["caption_entities"]
+        struck=[body.encode("utf-16-le")[2*f["offset"]:2*(f["offset"]+f["length"])].decode("utf-16-le")
+                for f in fields if f["type"]=="strikethrough"]
+        self.assertEqual(struck,["599","899"])
+        self.assertFalse(n.formatting(body+" другой текст"))
+
+    def test_unrelated_sale(self):
+        self.assertEqual(n.russian_panel("Распродажа в конце сезона. Link di bio!"),
+                         "Распродажа в конце сезона.")
