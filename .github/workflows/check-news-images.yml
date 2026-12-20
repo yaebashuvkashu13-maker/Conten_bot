@@ -1,0 +1,48 @@
+name: Check archived images
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/check-news-images.yml]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.actor == github.repository_owner && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 2f8c2cbe5524655d0cb6cf5bd853b8750b8086a9
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-requests python3-opencv tesseract-ocr-eng tesseract-ocr
+      - name: Evaluate archive without posting
+        env:
+          TOKEN: ${{ secrets.APIFY_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+        run: |
+          /usr/bin/python3 -I - <<'PY'
+          import sys, os, requests, collections
+          sys.excepthook=lambda k,v,t: print("Sample error",k.__name__)
+          sys.path.insert(0,"scripts")
+          import mlbb_news as n
+          def get(path):
+              r=requests.get("https://api.apify.com/v2/"+path,headers={"Authorization":"Bearer "+os.environ["TOKEN"]},timeout=30,allow_redirects=False)
+              r.raise_for_status()
+              return r.json()
+          runs=get("acts/apify~instagram-post-scraper/runs?desc=1&limit=10&status=SUCCEEDED")["data"]["items"]
+          run=next(r for r in runs if r["startedAt"].startswith("2026-12-20T15:"))
+          rows=get("datasets/"+run["defaultDatasetId"]+"/items?limit=50")
+          assert len(rows)==14
+          counts=collections.Counter()
+          for row in rows:
+              for url in n.image_urls(row)[:2]:
+                  try:
+                      _,note=n.fetch_picture(url)
+                      counts[note or "unchanged"]+=1
+                  except Exception:
+                      counts["unavailable"]+=1
+          print("Sample totals",dict(counts))
+          PY
