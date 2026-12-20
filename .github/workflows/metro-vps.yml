@@ -48,17 +48,15 @@ jobs:
           remote 'bash -se' <<'PROVISION'
           set -eu
           export DEBIAN_FRONTEND=noninteractive
-          apt-get update -qq >/dev/null
-          apt-get install -y --no-install-recommends tigervnc-standalone-server tigervnc-tools xauth fonts-liberation python3-venv libgtk-3-0t64 libdbus-glib-1-2 libasound2t64 libxtst6 libx11-xcb1 libnss3 libxcomposite1 libxdamage1 libxrandr2 libgbm1 libxfixes3 libxkbcommon0 ffmpeg >/dev/null
           id arvi-clips >/dev/null 2>&1 || useradd -r -m -d /var/lib/arvi-clips -s /usr/sbin/nologin arvi-clips
           chmod 700 /var/lib/arvi-clips
           python3 -m venv /opt/arvi-clips
           /opt/arvi-clips/bin/pip install -q playwright==1.60.0
           cd /var/lib/arvi-clips
-          runuser -u arvi-clips -- /opt/arvi-clips/bin/playwright install firefox
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/playwright install firefox
           command -v Xtigervnc
           command -v tigervncpasswd || ls /usr/bin/*vnc*
-          runuser -u arvi-clips -- /opt/arvi-clips/bin/python - <<'PY'
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
           with sync_playwright() as p:
               browser=p.firefox.launch()
@@ -74,6 +72,7 @@ jobs:
               cd /var/lib/arvi-clips
               exec runuser -u arvi-clips -- /usr/bin/timeout -k 15 900 /usr/local/bin/arvi-vk-login
           fi
+          export PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64
           umask 077
           cd /var/lib/arvi-clips
           exec 8>session.lock
