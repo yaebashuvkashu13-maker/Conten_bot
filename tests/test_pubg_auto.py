@@ -134,6 +134,20 @@ class AutoTest(unittest.TestCase):
                 pcm[t * 11025 : t * 11025 + 440] = 15000
             self.assertEqual(detect()[0][1:3], (5.0, 18.0))
 
+    def test_adaptive_bounds(self):
+        pcm = bot.np.zeros(45 * 11025, dtype="int16")
+        for t in (21, 26, 29):
+            pcm[t * 11025 : t * 11025 + 440] = 15000
+        self.assertEqual(metro_visual.fight_bounds(pcm, 20, 10, 23), (10, 23))
+        for t in bot.np.arange(7, 28, 0.2):
+            i = int(t * 11025)
+            pcm[i : i + 440] = 15000
+        a, b = metro_visual.fight_bounds(pcm, 20, 10, 23)
+        self.assertLess(a, 10)
+        self.assertGreater(b, 28)
+        self.assertLessEqual(b - a, 24)
+        self.assertLess(b, 30)
+
     def test_cached_samples(self):
         frames = bot.np.zeros((24, 54, 96), dtype="uint8")
         frames[::2] = 100
@@ -243,11 +257,11 @@ class AutoTest(unittest.TestCase):
                     "-f",
                     "lavfi",
                     "-i",
-                    "color=blue:s=320x180:d=13",
+                    "color=blue:s=320x180:d=25",
                     "-f",
                     "lavfi",
                     "-i",
-                    "sine=frequency=600:duration=13",
+                    "sine=frequency=600:duration=25",
                     str(src),
                 ],
                 check=True,
@@ -256,6 +270,8 @@ class AutoTest(unittest.TestCase):
             self.assertTrue(metro_mix.render(src, scene, 0, 12.5))
             target = src.with_name("out.mp4")
             self.assertAlmostEqual(metro_mix.join([scene] * 3, target), 37.5, delta=0.2)
+            self.assertTrue(metro_mix.render(src, scene, 0, 24))
+            self.assertAlmostEqual(metro_mix.join([scene] * 3, target), 72, delta=0.2)
             v, a = metro_mix.probe(target)["streams"]
             self.assertEqual(
                 (v["width"], v["height"], a["codec_type"]), (1080, 1920, "audio")
