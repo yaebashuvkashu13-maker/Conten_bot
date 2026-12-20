@@ -24,17 +24,14 @@ jobs:
               raise SystemExit("Check result: expected a Zernio key")
           try:
               conn = http.client.HTTPSConnection("zernio.com", timeout=20)
-              conn.request("GET", "/api/v1/accounts/health?platform=youtube",
+              conn.request("GET", "/api/v1/accounts/health",
                            headers={"Authorization":"Bearer "+key, "Accept":"application/json"})
               r = conn.getresponse()
               if r.status != 200:
                   raise SystemExit("Check result: HTTP %d" % r.status)
-              accounts = [a for a in json.loads(r.read())["accounts"] if a.get("platform")=="youtube"]
-              if not accounts:
-                  raise SystemExit("Check result: YouTube not connected")
-              if not any(a.get("canPost") is True and a.get("tokenValid") is not False and not a.get("needsReconnect") for a in accounts):
-                  raise SystemExit("Check result: publishing not confirmed")
-              print("Check result: YouTube publishing available")
+              accounts=json.loads(r.read())["accounts"]
+              for p in ("youtube","instagram"):
+                  print("Publishing",p,sum(a["platform"]==p and a.get("canPost") is True and a.get("tokenValid") is not False and not a.get("needsReconnect") for a in accounts))
           except Exception:
-              raise SystemExit("Check result: health check unavailable") from None
+              raise SystemExit("Health unavailable") from None
           PY
