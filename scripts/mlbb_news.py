@@ -29,6 +29,8 @@ def connect():
             state TEXT DEFAULT 'ready', msg INTEGER UNIQUE, sent_day TEXT, target TEXT);
         CREATE TABLE IF NOT EXISTS edits(
             post INTEGER PRIMARY KEY, prompt INTEGER UNIQUE, photo INTEGER, version INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS gallery(
+            code TEXT PRIMARY KEY, ids TEXT NOT NULL, mask INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS schedule(
             code TEXT PRIMARY KEY, slot INTEGER UNIQUE NOT NULL, body TEXT NOT NULL, file_id TEXT);
         CREATE TABLE IF NOT EXISTS runs(day TEXT PRIMARY KEY, status TEXT);
@@ -86,9 +88,8 @@ def ingest(db, row):
     for old, in db.execute("SELECT title FROM news WHERE created>?", (time.time()-7*86400,)):
         if SequenceMatcher(None, old.casefold(), title.casefold()).ratio() >= .80:
             return 0
-    photo = row.get("displayUrl") or ""
-    if not re.fullmatch(r"https://[\w.-]+\.(cdninstagram\.com|fbcdn\.net)/\S+", photo):
-        photo = ""
+    urls = image_urls(row)
+    photo = json.dumps(urls) if urls else ""
     with db:
         return db.execute("INSERT OR IGNORE INTO news(code,created,title,photo) VALUES(?,?,?,?)",
                           (code, created, title, photo)).rowcount
@@ -110,6 +111,148 @@ def used(db):
     return db.execute("SELECT count(*) FROM news WHERE sent_day=?", (day(),)).fetchone()[0]
 
 
+def image_urls(row):
+    children = [c.get("displayUrl") for c in row.get("childPosts") or []
+                if isinstance(c, dict) and not c.get("videoUrl")]
+    urls = row.get("images") or children or [row.get("displayUrl")]
+    if not isinstance(urls, list):
+        return []
+    return list(dict.fromkeys(u for u in urls if isinstance(u, str) and re.fullmatch(
+        r"https://[\w.-]+\.(cdninstagram\.com|fbcdn\.net)/\S+", u)))[:20]
+
+
+def mark_regions(words, width, height):
+    """Match small creator labels only. Never remove arbitrary game text."""
+    regions = []
+    bottom = height
+    for i, (word,x,y,w,h) in enumerate(words):
+        if not 0.005*height <= h <= 0.055*height:
+            continue
+        name = word
+        right = x+w
+        for other,xx,yy,ww,hh in words[i+1:i+2]:
+            if 0 <= xx-right <= 2*h and abs(yy-y) < h*.6:
+                joined = name + other
+                if joined in ("MLDATE","MLUPDATES","OTEPGAMING","STAYCONNECTED"):
+                    name, right = joined, xx+ww
+        if y > .93*height and name in ("STAYCONNECTED","MOBASUPPLYCOM","MOBASU","OTEPGAMING"):
+            bottom = min(bottom, int(height*(.915 if name.startswith("MOBA") else .94)))
+        elif name in ("MLDATE","MLUPDATES","OTEPGAMING") and right-x < width*.32:
+            # Instagram and video icons precede two of the labels.
+            left = x - int((right-x)*{"MLDATE":.51,"OTEPGAMING":.32,"MLUPDATES":.015}[name])
+            pad = int(h*(.65 if name=="MLDATE" else .28))+1
+            regions.append((max(0,left-2),max(0,y-pad),min(width,right+pad),min(height,y+h+pad)))
+    return bottom, regions
+
+
+def clean_image(data):
+    import subprocess
+    import cv2
+    import numpy as np
+    frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise ValueError("decode")
+    h,w = frame.shape[:2]
+    scale = min(2, 1600/max(w,h))
+    gray = cv2.resize(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY), None, fx=scale,fy=scale)
+    words = []
+    for plane in (gray, cv2.threshold(gray,205,255,cv2.THRESH_BINARY)[1]):
+        tsv = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","11","tsv"],
+            input=cv2.imencode(".png",plane)[1].tobytes(),capture_output=True,
+            timeout=10,check=True).stdout.decode(errors="replace")
+        for line in tsv.splitlines()[1:]:
+            parts = line.split("\t",11)
+            if len(parts)==12 and parts[0]=="5":
+                label = re.sub("[^A-Z0-9]", "", parts[11].upper())
+                words.append((label,*(round(int(p)/scale) for p in parts[6:10])))
+    bottom, boxes = mark_regions(words,w,h)
+    if not boxes and bottom==h:
+        return data, ""
+    mask = np.zeros((h,w),np.uint8)
+    for x,y,r,b in boxes:
+        mask[y:b,x:r]=255
+    if np.count_nonzero(mask) > .035*w*h:
+        return data, "⚠️ Проверь водяной знак"
+    if boxes:
+        frame = cv2.inpaint(frame,mask,3,cv2.INPAINT_TELEA)
+    encoded = cv2.imencode(".jpg",frame[:bottom],[cv2.IMWRITE_JPEG_QUALITY,96])[1]
+    return encoded.tobytes(), "🧹 Проверь обработку"
+
+
+def fetch_picture(url):
+    with requests.get(url, timeout=(5,12), allow_redirects=False, stream=True) as resp:
+        if resp.status_code!=200 or not resp.headers.get("Content-Type","").startswith("image/"):
+            raise ValueError("image unavailable")
+        data = resp.raw.read(10_000_001)
+    if not data or len(data)>10_000_000:
+        raise ValueError("image size")
+    try:
+        return clean_image(data)
+    except Exception:
+        return data, "⚠️ Без проверки"
+
+
+def preview_pictures(urls, owner, api):
+    files = []
+    for url in urls:
+        try:
+            files.append(fetch_picture(url))
+        except Exception:
+            logging.warning("News photo unavailable")
+    ids = []
+    for start in range(0,len(files),10):
+        group = files[start:start+10]
+        media, uploads = [], {}
+        for i,(data,flag) in enumerate(group,start+1):
+            key = f"img{i}"
+            uploads[key]=(key+".jpg",data,"image/jpeg")
+            media.append(dict(type="photo", media="attach://"+key,caption=f"№{i} {flag}".strip()))
+        if len(media)==1:
+            messages = [api("sendPhoto",data=dict(chat_id=owner,caption=media[0]["caption"]),
+                            files={"photo":next(iter(uploads.values()))})]
+        else:
+            messages = api("sendMediaGroup",data=dict(chat_id=owner,media=json.dumps(media)),files=uploads)
+        ids.extend(m["photo"][-1]["file_id"] for m in messages)
+    return ids
+
+
+def gallery(db, code):
+    row = db.execute("SELECT ids,mask FROM gallery WHERE code=?", (code,)).fetchone()
+    return (json.loads(row[0]),row[1]) if row else ([],0)
+
+
+def selected(ids, mask):
+    return [fid for i,fid in enumerate(ids) if mask & (1<<i)]
+
+
+def buttons(db, code, version=0):
+    ids, mask = gallery(db,code)
+    markup = keyboard(code,version)
+    if ids:
+        keys = [dict(text=("✅ " if mask & (1<<i) else "❌ ")+str(i+1),
+                     callback_data=f"news:p{i}:{code}:{version}") for i in range(len(ids))]
+        markup["inline_keyboard"][:0] = [keys[i:i+5] for i in range(0,len(keys),5)]
+        count = len(selected(ids,mask))
+        markup["inline_keyboard"][-1][0]["text"] = f"Опубликовать · {count} фото" if count else "Опубликовать без фото"
+    return markup
+
+
+def toggle(db, owner, api, post, code, index, version):
+    ids, mask = gallery(db,code)
+    if index>=len(ids):
+        return "Нет такого фото"
+    mask ^= 1<<index
+    if len(selected(ids,mask))>10:
+        return "Сначала исключи другое фото. Максимум 10."
+    revision = max(10_000_000_000,version+1)
+    db.execute("UPDATE gallery SET mask=? WHERE code=?", (mask,code))
+    db.execute("""INSERT INTO edits(post,version) VALUES(?,?)
+        ON CONFLICT(post) DO UPDATE SET version=excluded.version""", (post,revision))
+    api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=post,
+        reply_markup=buttons(db,code,revision)))
+    return "Фото возвращено" if mask & (1<<index) else "Фото исключено"
+
+
 def previews(db, owner, api, channel):
     slots = LIMIT - db.execute("SELECT count(*) FROM schedule").fetchone()[0] - db.execute(
         "SELECT count(*) FROM news WHERE state='review' AND target=?", (channel,)).fetchone()[0]
@@ -122,16 +265,22 @@ def previews(db, owner, api, channel):
         except Exception:
             logging.warning("News translation failed")
             continue
-        args = dict(chat_id=owner, reply_markup=keyboard(code))
-        if photo:
+        urls = json.loads(photo) if photo.startswith("[") else ([photo] if photo else [])
+        ids, _ = gallery(db,code)
+        if urls and not ids:
             try:
-                msg = api("sendPhoto", json=dict(args, photo=photo, caption=body))
-            except RuntimeError as err:
-                if "HTTP 400" not in str(err):
-                    raise
-                photo = ""
-        if not photo:
-            msg = api("sendMessage", json=dict(args, text=body))
+                ids = preview_pictures(urls, owner, api)
+            except Exception:
+                logging.warning("News album preview failed")
+                continue
+            if ids:
+                with db:
+                    db.execute("INSERT OR REPLACE INTO gallery VALUES(?,?,?)",
+                               (code,json.dumps(ids),(1<<min(10,len(ids)))-1))
+        if len(ids)<len(urls):
+            api("sendMessage",json=dict(chat_id=owner,text=f"⚠️ Загружено {len(ids)} из {len(urls)} фото. Проверь источник."))
+        msg = api("sendMessage",json=dict(chat_id=owner,text=body,
+            link_preview_options={"is_disabled":True},reply_markup=buttons(db,code)))
         with db:
             db.execute("UPDATE news SET state='review',msg=?,text=?,target=? WHERE code=?",
                        (msg["message_id"], body, channel, code))
@@ -151,15 +300,22 @@ def keyboard(code, version=0):
 
 def upgrade_buttons(db, owner, api, channel):
     updated = 0
-    rows = db.execute("""SELECT code, msg FROM news WHERE state='review' AND target=?
-        AND created>=? AND msg NOT IN (SELECT post FROM edits)""",
+    rows = db.execute("""SELECT n.code,n.msg,coalesce(e.version,0) FROM news n
+        LEFT JOIN edits e ON e.post=n.msg
+        WHERE n.state='review' AND n.target=? AND n.created>=? AND n.photo LIKE 'https://%'
+        AND NOT EXISTS (SELECT 1 FROM gallery g WHERE g.code=n.code)""",
         (channel, time.time()-36*3600)).fetchall()
-    for code, post in rows:
+    for code, post, version in rows:
         try:
-            api("editMessageReplyMarkup", json=dict(chat_id=owner, message_id=post,
-                reply_markup=keyboard(code)))
+            markup = keyboard(code, version)
+            markup["inline_keyboard"].insert(0, [dict(text="✅ 1",callback_data=f"news:p0:{code}:{version}")])
+            msg = api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=post,reply_markup=markup))
+            if not msg.get("photo"):
+                api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=post,reply_markup=keyboard(code,version)))
+                continue
             with db:
-                db.execute("INSERT OR IGNORE INTO edits(post) VALUES(?)", (post,))
+                db.execute("INSERT OR IGNORE INTO gallery VALUES(?,?,1)",
+                           (code,json.dumps([msg["photo"][-1]["file_id"]])))
             updated += 1
         except Exception:
             logging.warning("News keyboard refresh failed")
@@ -206,11 +362,13 @@ def edit_reply(db, msg, owner, api, channel):
     if not body or body.startswith("/"):
         return notify("Нужен текст. Ответь ещё раз на запрос описания.")
     body += "\n\n" + source
-    if len(body.encode("utf-16-le")) // 2 > (1024 if photo else 4096):
+    if len(body.encode("utf-16-le")) // 2 > (1024 if photo or gallery(db,code)[0] else 4096):
         return notify("Слишком длинно. Сократи текст и ответь на тот же запрос.")
     if body == previous:
         return notify("Текст не изменился.")
-    args = dict(chat_id=owner, message_id=post, reply_markup=keyboard(code, prompt))
+    args = dict(chat_id=owner, message_id=post, reply_markup=buttons(db,code, prompt))
+    if not photo:
+        args["link_preview_options"] = {"is_disabled":True}
     args["caption" if photo else "text"] = body
     try:
         api("editMessageCaption" if photo else "editMessageText", json=args)
@@ -270,7 +428,7 @@ def unschedule(db, owner, api, channel, post, slot):
         db.execute("""INSERT INTO edits(post,version) VALUES(?,?)
             ON CONFLICT(post) DO UPDATE SET version=excluded.version,prompt=NULL""", (post,slot))
     api("editMessageReplyMarkup", json=dict(chat_id=owner, message_id=post,
-        reply_markup=keyboard(code,slot)))
+        reply_markup=buttons(db,code,slot)))
     return "Снято с очереди"
 
 
@@ -298,7 +456,11 @@ def dispatch(db, owner, api, channel, now):
         mark(api, owner, post, slot_label(later), later)
         return
     try:
-        if file_id:
+        if file_id and file_id.startswith("["):
+            media = [dict(type="photo", media=fid) for fid in json.loads(file_id)]
+            media[0]["caption"] = body
+            api("sendMediaGroup", json=dict(chat_id=channel,media=media))
+        elif file_id:
             api("sendPhoto", json=dict(chat_id=channel, photo=file_id, caption=body))
         else:
             api("sendMessage", json=dict(chat_id=channel, text=body))
@@ -329,7 +491,7 @@ def decide(db, q, owner, api, channel):
     undo = re.fullmatch(r"news:undo:([0-9]{10})", q.get("data", ""))
     if undo and owner > 0 and msg.get("chat", {}).get("id") == q.get("from", {}).get("id") == owner:
         return unschedule(db, owner, api, channel, msg.get("message_id"), int(undo[1]))
-    match = re.fullmatch(r"news:(yes|no|edit):([\w-]{4,40})(?::([0-9]{1,12}))?", q.get("data", ""))
+    match = re.fullmatch(r"news:(yes|no|edit|p[0-9]{1,2}):([\w-]{4,40})(?::([0-9]{1,12}))?", q.get("data", ""))
     if (not match or q.get("from", {}).get("id") != owner or
             msg.get("chat", {}).get("id") != owner or owner <= 0):
         return "Нет доступа"
@@ -348,6 +510,8 @@ def decide(db, q, owner, api, channel):
             current = db.execute("SELECT version FROM edits WHERE post=?", (msg["message_id"],)).fetchone()
             if int(version or 0) != (current[0] if current else 0):
                 return "Проверь обновлённый пост"
+        if action.startswith("p"):
+            return toggle(db,owner,api,msg["message_id"],code,int(action[1:]),int(version or 0))
         slot = None
         if action == "yes":
             footer = f"\n\nИсточник https://www.instagram.com/p/{code}/"
@@ -356,6 +520,10 @@ def decide(db, q, owner, api, channel):
                 return "Проверь описание и сохрани его заново"
             slot = next_slot(db, time.time())
             file_id = msg["photo"][-1]["file_id"] if msg.get("photo") else None
+            ids, mask = gallery(db, code)
+            if ids:
+                keep = selected(ids, mask)
+                file_id = json.dumps(keep) if len(keep)>1 else next(iter(keep),None)
             db.execute("INSERT INTO schedule VALUES(?,?,?,?)", (code, slot, body, file_id))
             db.execute("UPDATE edits SET prompt=NULL WHERE post=?", (msg["message_id"],))
         db.execute("UPDATE news SET state=? WHERE code=?", ("queued" if slot else action, code))
@@ -397,6 +565,7 @@ def loop(owner, api):
         try:
             with db:
                 db.execute("DELETE FROM news WHERE state!='queued' AND created<? AND (sent_day IS NULL OR sent_day<date('now','-1 day'))", (time.time()-7*86400,))
+                db.execute("DELETE FROM gallery WHERE code NOT IN (SELECT code FROM news)")
                 db.execute("DELETE FROM edits WHERE NOT EXISTS (SELECT 1 FROM news WHERE msg=post)")
                 db.execute("UPDATE news SET state='expired' WHERE created<? AND state IN ('review','ready')",
                            (time.time()-36*3600,))
@@ -420,5 +589,6 @@ def start(owner, api):
         if owner > 0:
             threading.Thread(target=publisher, args=(owner, api), daemon=True).start()
         threading.Thread(target=loop, args=(owner, api), daemon=True).start()
+
 
 
