@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: dbdbb678929ad8b4d46284db8f07712e8c805e37
+          ref: 249c28aecda8c45a802afb7de936cba84be99b9a
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -44,7 +44,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx dbdbb678929ad8b4d46284db8f07712e8c805e37 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 249c28aecda8c45a802afb7de936cba84be99b9a /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -106,6 +106,7 @@ jobs:
           invocation=$(systemctl show metro -p InvocationID --value)
           journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'Metro worker started'
           journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News moderation started'
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News editor updated=' || true
           pid=$(systemctl show metro -p MainPID --value)
           test "$(ps --ppid "$pid" -o comm= | grep -c '^python')" -eq 4
           "$base/venv/bin/python" - <<'PY'
@@ -113,7 +114,7 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           PY
-          echo dbdbb678929ad8b4d46284db8f07712e8c805e37 > "$base/release"
+          echo 249c28aecda8c45a802afb7de936cba84be99b9a > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
