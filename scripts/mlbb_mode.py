@@ -1,6 +1,7 @@
 """One hero per long-form YouTube recording. Never enqueue generic streams."""
 
 import re
+from datetime import date
 import subprocess
 import time
 
@@ -39,6 +40,68 @@ def hero(title):
     return names[0] if len(names) == 1 else None
 
 
+def recent(info):
+    raw = info.get("upload_date")
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{8}", raw):
+        return False
+    try:
+        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:])) >= date(2026, 1, 1)
+    except ValueError:
+        return False
+
+
+def verify_date(db, key, info):
+    if not info or info.get("id") != key or not recent(info):
+        return False
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO ml_dates VALUES(?,?)", (key, info["upload_date"])
+        )
+    return True
+
+
+def recheck(db, original, now):
+    """Check legacy downloads and unsent material without downloading media again."""
+    row = db.execute(
+        """
+        SELECT id,url,state FROM jobs WHERE platform='YouTube'
+        AND (state='ready' OR (state IN ('done','failed') AND id IN (SELECT source FROM pending)))
+        AND id NOT IN (SELECT id FROM ml_dates) AND due<=?
+        AND NOT EXISTS (SELECT 1 FROM pauses WHERE platform='YouTube' AND until>?)
+        ORDER BY state='ready' DESC,rowid LIMIT 1
+        """,
+        (now, now),
+    ).fetchone()
+    if not row:
+        return False
+    key, url, state = row
+    with db:
+        db.execute(
+            "UPDATE jobs SET due=?,error='date check' WHERE id=?", (now + 900, key)
+        )
+    with YoutubeDL(
+        dict(
+            quiet=True,
+            noplaylist=True,
+            skip_download=True,
+            socket_timeout=20,
+            retries=1,
+        )
+    ) as yt:
+        info = yt.extract_info(url, download=False)
+    if not info or info.get("id") != key or not info.get("upload_date"):
+        return True
+    ok = verify_date(db, key, info)
+    with db:
+        db.execute(
+            "UPDATE jobs SET state=?,due=0,error=? WHERE id=?",
+            (state if ok else "skipped", "" if ok else "upload date", key),
+        )
+    if not ok and state == "ready":
+        original(key).unlink(missing_ok=True)
+    return True
+
+
 def eligible(info):
     return (
         not info.get("is_live")
@@ -60,13 +123,15 @@ def discover(db, bot):
         dict(quiet=True, extract_flat=True, socket_timeout=20, retries=1)
     ) as yt:
         entries = yt.extract_info(
-            f"ytsearch20:{name} MLBB {term} full gameplay", download=False
+            f"ytsearch20:{name} MLBB {term} full gameplay after:2025-12-31",
+            download=False,
         )["entries"]
     count = 0
     with db:
         for item in entries:
             if (
                 not item
+                or (item.get("upload_date") and not recent(item))
                 or eligible(item) != name
                 or not re.fullmatch(r"[\w-]{11}", item.get("id", ""))
             ):
