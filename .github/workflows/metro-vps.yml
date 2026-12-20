@@ -94,9 +94,10 @@ jobs:
               try:
                   signal.signal(signal.SIGTERM,stop)
                   signal.signal(signal.SIGHUP,stop)
-                  page=ctx.pages[0]
+                  page=ctx.new_page()
+                  ctx.pages[0].close()
                   if "--test" in sys.argv:
-                      page.goto("about:blank")
+                      print("Desktop HTTP",page.goto("https://vk.ru/clips-234820335",wait_until="domcontentloaded").status)
                       print("VK desktop ready")
                   else:
                       page.goto("https://vk.ru/clips-234820335",wait_until="domcontentloaded",timeout=60000)
