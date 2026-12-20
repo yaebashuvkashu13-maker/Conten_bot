@@ -34,7 +34,7 @@ class Review(unittest.TestCase):
     def test_repeat(self):
         self.decide()
         self.decide()
-        self.assertEqual([x.args[0] for x in self.api.call_args_list],["copyMessage","editMessageReplyMarkup"])
+        self.assertEqual([x.args[0] for x in self.api.call_args_list],["sendMessage","editMessageReplyMarkup"])
         self.assertEqual(n.used(self.db),1)
 
     def test_no(self):
@@ -100,6 +100,17 @@ class Review(unittest.TestCase):
         self.decide()
         self.assertEqual(n.used(self.db), 1)
 
+        sent = self.api.call_args_list[-2]
+        self.assertEqual(sent.args[0], "copyMessage")
+        self.assertEqual(sent.kwargs["json"]["caption"], "Новый облик")
+
+    def test_original_photo(self):
+        self.q["message"]["photo"] = [{}]
+        self.decide()
+        sent = self.api.call_args_list[0].kwargs["json"]
+        self.assertEqual(sent["caption"], "⚡ Mobile Legends\n\n" + self.row["caption"])
+        self.assertEqual(sent["message_id"], 8)
+
     def test_text(self):
         n.upgrade_buttons(self.db, 7, self.api, self.target)
         self.assertEqual(self.api.call_args.args[0], "editMessageReplyMarkup")
@@ -107,6 +118,12 @@ class Review(unittest.TestCase):
         self.reply("Правка")
         self.assertEqual(self.api.call_args_list[0].args[0],"editMessageText")
         self.assertEqual(n.used(self.db),0)
+
+        self.q["data"]="news:yes:abcd:99"
+        self.decide()
+        sent = self.api.call_args_list[-2]
+        self.assertEqual(sent.args[0], "sendMessage")
+        self.assertEqual(sent.kwargs["json"], {"chat_id": self.target, "text": "Правка"})
 
     def test_cancel(self):
         self.prompt(True)
