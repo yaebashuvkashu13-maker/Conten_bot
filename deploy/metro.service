@@ -15,6 +15,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=OMP_NUM_THREADS=1
 Environment=METRO_REPLAY=0
 Environment=HIGHLIGHT_GAME=mlbb
+Environment=VIDEO_DELIVERY_PAUSED=1
 Environment=OMP_THREAD_LIMIT=1
 Environment=PUBG_KILL_NOTIFICATION_CLASSIFIER=/var/lib/metro-bot/notification.joblib
 Environment=PUBG_KILL_NOTIFICATION_SAVE_CROPS=0
