@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
-from metro_visual import visual_candidates
+from metro_visual import MAX_SCENE, visual_candidates
 
 
 def probe(path):
@@ -57,7 +57,7 @@ def render(path, target, start, duration):
             "-crf",
             "20",
             "-maxrate",
-            "5M",
+            "4700k",
             "-bufsize",
             "6M",
             "-c:a",
@@ -76,7 +76,7 @@ def render(path, target, start, duration):
     )
     streams = probe(target)["streams"]
     return len(streams) == 2 and all(
-        12 <= float(s.get("duration", 0)) <= 16.6 for s in streams
+        12 <= float(s.get("duration", 0)) <= MAX_SCENE + 0.2 for s in streams
     )
 
 
@@ -150,7 +150,7 @@ def join(paths, target):
             timeout=120,
         )
     duration = float(probe(target)["format"]["duration"])
-    if not 35 <= duration <= 50 or target.stat().st_size > 49_000_000:
+    if not 35 <= duration <= 3 * MAX_SCENE + 0.5 or target.stat().st_size > 49_000_000:
         raise ValueError("Invalid montage")
     return duration
 
