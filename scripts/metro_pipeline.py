@@ -18,11 +18,15 @@ import metro_history as history
 import metro_mix as mix
 from pubg_metro_royale_gate import title_metro_hint, CLASSIC_MAP_RE
 
-CACHE = Path("metro-cache")
-QUEUE = Path("metro-queue")
+MLBB = os.getenv("HIGHLIGHT_GAME") == "mlbb"
+if MLBB:
+    import mlbb_mode
+
+CACHE = Path("mlbb-cache" if MLBB else "metro-cache")
+QUEUE = Path("mlbb-queue" if MLBB else "metro-queue")
 ARCHIVE = Path("archive-inbox")
 GB = 10**9
-LIMIT = 40 * GB
+LIMIT = (16 if MLBB else 40) * GB
 MAX_FILE = 12 * GB
 STEP = 240
 ROLES = {
@@ -48,6 +52,12 @@ FEEDS = {
 
 def init(db):
     history.init(db)
+    if MLBB:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS ml_state(name TEXT PRIMARY KEY,value INTEGER);
+        INSERT OR IGNORE INTO ml_state VALUES('turn',0);
+        CREATE TABLE IF NOT EXISTS ml_heroes(id TEXT PRIMARY KEY,name TEXT);
+        """)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,platform TEXT,url TEXT UNIQUE,
       state TEXT DEFAULT 'new',due REAL DEFAULT 0,attempts INTEGER DEFAULT 0,
@@ -283,6 +293,8 @@ def used(folder):
 
 
 def stats(db):
+    if MLBB:
+        return mlbb_mode.stats(db, ROLES)
     counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
     one = lambda sql: db.execute(sql).fetchone()[0] or 0
     loaded = one("SELECT count(*) FROM jobs WHERE duration>0 AND platform!='Архив'")
@@ -353,6 +365,12 @@ def control(db, bot, update, owner):
     text = msg.get("text", "").strip()
     if text in (guard.STATS, "/stats"):
         reply = stats(db)
+    elif MLBB:
+        if text not in ("/start", "/help"):
+            return
+        reply = (
+            "Mobile Legends · поиск Triple Kill, Maniac и Savage. /stats — состояние."
+        )
     elif text.startswith("/twitch ") or text.startswith("/twitch\n"):
         reply = import_channels(db, text[8:])
     elif ("\n" in text and any(twitch_channel(s) for s in text.splitlines())) or (
@@ -392,7 +410,8 @@ def original(key):
 def download(db, bot):
     now = time.time()
     room = min(LIMIT - used(CACHE), shutil.disk_usage(".").free - 8 * GB)
-    history.schedule(db, now, room)
+    if not MLBB:
+        history.schedule(db, now, room)
     pick = db.execute(
         """SELECT id,platform,url FROM jobs WHERE state='new' AND due<=? AND platform NOT IN
     (SELECT platform FROM pauses WHERE until>?) ORDER BY priority DESC,attempts,rowid LIMIT 1""",
@@ -449,6 +468,13 @@ def download(db, bot):
                     error = bot.limit(info, incomplete=incomplete)
                     if error or incomplete:
                         return error
+                    if MLBB:
+                        expected = db.execute(
+                            "SELECT name FROM ml_heroes WHERE id=?", (key,)
+                        ).fetchone()
+                        if not expected or mlbb_mode.eligible(info) != expected[0]:
+                            return "MLBB hero mismatch"
+                        return None
                     verified[0] = history.valid(key, info)
                     if replay and not verified[0]:
                         return "Archive source mismatch"
@@ -468,6 +494,18 @@ def download(db, bot):
                 )
                 with YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=True)
+                if MLBB and (
+                    not info
+                    or not mlbb_mode.eligible(info)
+                    or info.get("id") != key
+                    or db.execute(
+                        "SELECT name FROM ml_heroes WHERE id=?", (key,)
+                    ).fetchone()
+                    != (mlbb_mode.eligible(info),)
+                ):
+                    with db:
+                        db.execute("UPDATE jobs SET state='skipped' WHERE id=?", (key,))
+                    return 2, "неподходящий герой"
                 if replay and (not verified[0] or not history.valid(key, info or {})):
                     with db:
                         db.execute(
@@ -630,7 +668,8 @@ def analyze(db, bot):
                     history.observe(db, key, t, x)
 
             options = {"observe": record, "training": bool(replay)} if verified else {}
-            scenes = mix.window(
+            window = mlbb_mode.window if MLBB else mix.window
+            scenes = window(
                 path,
                 Path(tmp),
                 bot.profile(db),
@@ -710,6 +749,8 @@ def cleanup(db):
         for (f,) in files:
             if Path(f).parent == QUEUE:
                 Path(f).unlink(missing_ok=True)
+    if MLBB:
+        return
     leftovers = db.execute("""SELECT source FROM pending JOIN jobs ON source=jobs.id
         WHERE jobs.state IN ('done','failed') AND source NOT IN (SELECT source FROM holds)
         GROUP BY source HAVING count(*)<3""").fetchall()
@@ -723,6 +764,9 @@ def cleanup(db):
 
 def send_next(db, bot):
     cleanup(db)
+    if MLBB:
+        sent = bot.deliver(db, int(os.environ["OWNER_ID"]))
+        return (5, "отправлено") if sent else (10, "ожидание серий")
     if not db.execute(
         """SELECT 1 FROM pending WHERE source NOT IN (SELECT source FROM holds)
         GROUP BY source HAVING count(*)>=3"""
@@ -753,7 +797,7 @@ def worker(role, db, bot):
                 shutil.rmtree(p)
     note(db, role, "запуск")
     functions = {
-        "search": discover,
+        "search": mlbb_mode.discover if MLBB else discover,
         "download": download,
         "analysis": analyze,
         "delivery": send_next,
@@ -777,7 +821,8 @@ def supervise(script, db, bot, owner):
     for folder in (CACHE, ARCHIVE, QUEUE):
         folder.mkdir(exist_ok=True)
     db.execute("PRAGMA journal_mode=WAL")
-    load_batches(db)
+    if not MLBB:
+        load_batches(db)
     # Reclaim only files created by this pipeline after a crash.
     for p in CACHE.glob("*.media"):
         if db.execute(
@@ -834,7 +879,11 @@ def supervise(script, db, bot, owner):
                 guard.send(
                     bot.api,
                     owner,
-                    "✅ Поиск запущен. Анализ и отправка идут отдельно. Состояние — /stats.",
+                    (
+                        "✅ Mobile Legends · Triple Kill, Maniac, Savage. PUBG на паузе. /stats"
+                        if MLBB
+                        else "✅ Поиск запущен. Анализ и отправка идут отдельно. Состояние — /stats."
+                    ),
                     guard.RUNNING if manual else guard.BUTTON,
                 )
                 first = False
