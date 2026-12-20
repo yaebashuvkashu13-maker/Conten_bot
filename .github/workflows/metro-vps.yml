@@ -126,6 +126,7 @@ jobs:
           UPGRADE
           fi
           remote 'systemctl is-active metro && systemctl show metro -p NRestarts -p SubState'
+          remote 'cd /var/lib/metro-bot && df -h . && free -m && du -sh . *cache *queue news.sqlite3 2>/dev/null || true'
           for attempt in 1; do
             result=$(remote 'cd /var/lib/metro-bot && python3 -' <<'PY'
           import sqlite3
