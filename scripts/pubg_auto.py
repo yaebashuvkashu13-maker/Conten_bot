@@ -58,6 +58,8 @@ def connect():
     CREATE TABLE IF NOT EXISTS rejection_reasons(
         clip INTEGER, reason TEXT, PRIMARY KEY(clip,reason));
     CREATE TABLE IF NOT EXISTS pending(source TEXT,file TEXT PRIMARY KEY,start REAL,end REAL,features TEXT);
+    CREATE TABLE IF NOT EXISTS reels(id INTEGER PRIMARY KEY,msg INTEGER UNIQUE,state TEXT,
+        title TEXT,slot INTEGER UNIQUE,ref TEXT,cleaned INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS deliveries(stamp REAL);
     CREATE TABLE IF NOT EXISTS cooldown(source TEXT PRIMARY KEY, expires REAL);
     CREATE TABLE IF NOT EXISTS empty(source TEXT PRIMARY KEY);
@@ -151,6 +153,10 @@ def poll(owner):
     import mlbb_news
     db = connect()
     mlbb_news.start(owner, api)
+    if pipeline.MLBB:
+        with db:
+            db.execute("UPDATE reels SET state='check' WHERE state='sending'")
+        threading.Thread(target=publisher,args=(owner,),daemon=True).start()
     next_allowed = 0
     while True:
         try:
@@ -168,6 +174,13 @@ def poll(owner):
                 if mlbb_news.handle(update, owner, api):
                     with db:
                         db.execute("UPDATE cursor_state SET offset=?", (update["update_id"] + 1,))
+                    continue
+                q=update.get("callback_query",{})
+                if q.get("data","").startswith("reel:"):
+                    with db:
+                        db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
+                    status=reel_action(db,q,owner)
+                    api("answerCallbackQuery",json=dict(callback_query_id=q["id"],text=status))
                     continue
                 pipeline.control(db, sys.modules[__name__], update, owner)
                 ok = feedback(db, update, owner)
@@ -231,6 +244,8 @@ def preference_filter(db):
 def deliver(db, owner):
     # Give the owner time to rate a video before sending another from that source.
     if pipeline.MLBB:
+        if not available(db) or shutil.disk_usage(".").free < 5*1024**3:
+            return False
         rows = db.execute("""
         SELECT * FROM pending WHERE source=(
           SELECT p.source FROM pending p JOIN jobs j ON j.id=p.source
@@ -342,8 +357,11 @@ def deliver(db, owner):
                 for r in rows
             )
             title = f"MLBB · {hero} · {series}"
+            OUT.mkdir(exist_ok=True)
+            shutil.copyfile(output,OUT/f"{keys[0]}.mp4")
+            keyboard.append(choices(keys[0],"new"))
         with output.open("rb") as stream:
-            api(
+            receipt=api(
                 "sendVideo",
                 files={"video": stream},
                 data={
@@ -354,6 +372,9 @@ def deliver(db, owner):
                 },
             )
         with db:
+            if pipeline.MLBB:
+                db.execute("INSERT INTO reels(id,msg,state,title) VALUES(?,?,'new',?)",
+                           (keys[0],receipt['message_id'],title))
             db.execute("DELETE FROM holds WHERE source=?", (source,))
             db.executemany("UPDATE clips SET sent=1 WHERE id=?", [(k,) for k in keys])
             db.executemany(
@@ -437,6 +458,7 @@ def refresh_buttons(db, q, owner, saved):
                 if a not in ("yes", "no", "why")
             ]
             rows.extend(buttons[n : n + 2] for n in range(0, len(buttons), 2))
+    rows.extend(r for r in old if r and r[0].get("callback_data","").startswith("reel:"))
     if rows != old:
         api(
             "editMessageReplyMarkup",
@@ -522,6 +544,132 @@ def main():
         pipeline.worker(args.stage, db, sys.modules[__name__])
         return
     pipeline.supervise(str(Path(__file__).resolve()), db, sys.modules[__name__], owner)
+
+
+import datetime as dt
+import threading
+import shutil
+MSK = dt.timezone(dt.timedelta(hours=3))
+OUT = Path("social-review")
+
+
+def available(db):
+    n = db.execute("SELECT count(*) FROM reels").fetchone()[0]
+    if n and n % 10 == 0:
+        last = db.execute("SELECT state FROM reels ORDER BY msg DESC LIMIT 10").fetchall()
+        if any(s in ("new","liked") for s, in last):
+            return False
+    return True
+
+
+def choices(key, state, slot=None):
+    if slot:
+        label = "Заявка · " + dt.datetime.fromtimestamp(slot,MSK).strftime("%d.%m %H:%M МСК")
+        items = [(label,"info")]
+    elif state=="skip":
+        items = [("Пропущено","info")]
+    elif state=="liked":
+        items = [("Опубликовать · YouTube + Instagram","publish"),("Пропустить","skip")]
+    else:
+        items = [("❤️ Весь ролик","like"),("Пропустить ролик","skip")]
+    return [dict(text=t,callback_data=f"reel:{a}:{key}") for t,a in items]
+
+
+def book(db, now):
+    midnight=dt.datetime.fromtimestamp(now,MSK).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+    if db.execute("SELECT COUNT(*) FROM reels WHERE slot>=?", (midnight,)).fetchone()[0]>=3:
+        return None
+    return now
+
+
+def reel_action(db,q,owner):
+    msg=q.get("message",{})
+    m=re.fullmatch(r"reel:(like|skip|publish|info):(\d+)",q.get("data",""))
+    if not m or owner<=0 or q["from"]["id"]!=owner or msg["chat"]["id"]!=owner:
+        return "Недоступно"
+    action,k=m.groups()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT state,slot FROM reels WHERE id=? AND msg=?", (k,msg["message_id"])).fetchone()
+        if not row:
+            return "Видео не найдено"
+        state,slot=row
+        if state in ("new","liked"):
+            if action=="publish" and state=="liked":
+                slot=book(db,time.time())
+                if slot is None:
+                    return "Сегодня уже 3 ролика. Повтори завтра по Москве."
+                state="queued"
+            elif action=="like":
+                state="liked"
+            elif action=="skip":
+                state="skip"
+            db.execute("UPDATE reels SET state=?,slot=? WHERE id=?", (state,slot,k))
+    rows=[r for r in msg["reply_markup"]["inline_keyboard"] if not r[0]["callback_data"].startswith("reel:")]
+    rows.append(choices(k,state,slot))
+    if rows!=msg["reply_markup"]["inline_keyboard"]:
+        api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=msg["message_id"],reply_markup=dict(inline_keyboard=rows)))
+    return {"queued":"В очереди","liked":"Ролик понравился","skip":"Пропущено","submitted":"Передано в Zernio","check":"Проверь Zernio"}.get(state,"Обрабатывается")
+
+
+def publish_reel(k,title):
+    import mlbb_news
+    token=json.loads(mlbb_news.CONFIG.read_text())["zernio"]
+    def z(path,body=None):
+        response=requests.request("GET" if body is None else "POST","https://zernio.com/api/v1/"+path,
+            headers={"Authorization":"Bearer "+token},json=body,timeout=90,allow_redirects=False)
+        response.raise_for_status()
+        return response.json()
+    accounts=z("accounts/health")["accounts"]
+    targets=[]
+    for p in ("youtube","instagram"):
+        account,=[a for a in accounts if a["platform"]==p and a.get("canPost") is True
+                  and a.get("tokenValid") is not False and not a.get("needsReconnect")]
+        target=dict(platform=p,accountId=account["accountId"])
+        if p=="youtube":
+            target["platformSpecificData"]=dict(title=title[:95],visibility="public")
+        targets.append(target)
+    path=OUT/f"{k}.mp4"
+    media=z("media/presign",dict(filename=path.name,contentType="video/mp4",size=path.stat().st_size))
+    with path.open("rb") as f:
+        r=requests.put(media["uploadUrl"],data=f,headers={"Content-Type":"video/mp4"},timeout=150,allow_redirects=False)
+        if not 200<=r.status_code<300:
+            raise ValueError("upload")
+    data=z("posts",dict(content=title+" #MLBB #MobileLegends #Shorts",platforms=targets,
+        publishNow=True,externalId=f"mlbb-reel-{k}",mediaItems=[dict(type="video",url=media["publicUrl"])]))
+    post=data.get("post") or {}
+    if not post.get("_id") or post.get("status") in ("failed","partial","draft") or data.get("errors"):
+        raise ValueError("verify")
+    return post["_id"]
+
+
+def publisher(owner):
+    db=sqlite3.connect(DB,timeout=15)
+    while True:
+        try:
+            for k, in db.execute("SELECT id FROM reels WHERE state IN ('skip','submitted') AND cleaned=0").fetchall():
+                (OUT/f"{k}.mp4").unlink(missing_ok=True)
+                with db:
+                    db.execute("UPDATE reels SET cleaned=1 WHERE id=?", (k,))
+            with db:
+                row=db.execute("""UPDATE reels SET state='sending' WHERE id=(
+                    SELECT id FROM reels WHERE state='queued' AND slot<=? ORDER BY slot LIMIT 1)
+                    RETURNING id,title,msg,slot""",(time.time(),)).fetchone()
+            if row:
+                k,title,msg,slot=row
+                try:
+                    if dt.datetime.fromtimestamp(slot,MSK).date()!=dt.datetime.now(MSK).date():
+                        raise ValueError("expired")
+                    ref=publish_reel(k,title)
+                    state,note="submitted","Передано в Zernio · YouTube и Instagram"
+                except Exception:
+                    ref,state,note=None,"check","⚠️ Проверь Zernio. Отправка не подтверждена, автоматического повтора нет."
+                with db:
+                    db.execute("UPDATE reels SET state=?,ref=? WHERE id=?", (state,ref,k))
+                api("sendMessage",json=dict(chat_id=owner,text=note,reply_parameters=dict(message_id=msg)))
+        except Exception as e:
+            logging.warning("Video scheduler %s",type(e).__name__)
+        time.sleep(4)
 
 
 if __name__ == "__main__":
