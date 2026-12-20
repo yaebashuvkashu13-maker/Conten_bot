@@ -152,6 +152,8 @@ def feedback(db, update, owner):
 def poll(owner):
     import mlbb_news
     db = connect()
+    if pipeline.MLBB:
+        vk_start(owner)
     mlbb_news.start(owner, api)
     if pipeline.MLBB:
         with db:
@@ -171,6 +173,11 @@ def poll(owner):
                 },
             ):
                 guard.pulse()
+                msg=update.get("message",{})
+                if (pipeline.MLBB and owner>0 and msg.get("text")=="/vk" and
+                        msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id")):
+                    api("sendMessage",json=dict(chat_id=owner,text="Вход VK ID · ссылка действует 10 минут. Не пересылай её.",
+                        reply_markup=dict(inline_keyboard=[[dict(text="Подключить ВК",url=vk_link(owner))]])))
                 if mlbb_news.handle(update, owner, api):
                     with db:
                         db.execute("UPDATE cursor_state SET offset=?", (update["update_id"] + 1,))
@@ -696,6 +703,92 @@ def publisher(owner):
         except Exception as e:
             logging.warning("Video scheduler %s",type(e).__name__)
         time.sleep(4)
+
+
+import base64
+import hashlib
+import secrets
+from urllib.parse import urlencode, urlsplit, parse_qs
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+VK_APP="54982475"
+VK_RETURN="https://arvicontentbot.duckdns.org/vk/callback"
+vk_lock=threading.Lock()
+vk_sessions={}
+
+
+def vk_link(owner):
+    state=secrets.token_urlsafe(32)
+    verifier=secrets.token_urlsafe(48)
+    challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    with vk_lock:
+        vk_sessions.clear()
+        vk_sessions[state]=(time.monotonic()+600,verifier,owner)
+    return "https://id.vk.com/authorize?"+urlencode(dict(client_id=VK_APP,redirect_uri=VK_RETURN,
+        response_type="code",scope="video wall",state=state,code_challenge=challenge,code_challenge_method="S256"))
+
+
+def vk_result(params):
+    state=params.get("state","")
+    with vk_lock:
+        session=vk_sessions.pop(state,None)
+    if not session or session[0]<time.monotonic():
+        return 400,"Ссылка недействительна. Запроси /vk в боте."
+    _,verifier,owner=session
+    message="ВК не выдал доступ. Проверь разрешения приложения для видео и стены."
+    try:
+        if params.get("code") and params.get("device_id") and not params.get("error"):
+            token=requests.post("https://id.vk.com/oauth2/auth",timeout=15,allow_redirects=False,data=dict(
+                grant_type="authorization_code",client_id=VK_APP,redirect_uri=VK_RETURN,code=params["code"],
+                device_id=params["device_id"],state=state,code_verifier=verifier)).json()
+            if token.get("access_token") and token.get("state",state)==state:
+                def call(method,**kw):
+                    return requests.post("https://api.vk.com/method/"+method,timeout=12,allow_redirects=False,
+                        data=dict(access_token=token["access_token"],v="5.199",**kw)).json().get("response")
+                perms=call("account.getAppPermissions")
+                group=call("groups.getById",group_ids="234820335",fields="admin_level,is_admin")
+                groups=group.get("groups",[]) if isinstance(group,dict) else group or []
+                admin=any(g.get("id")==234820335 and (g.get("admin_level") or 0)>=2 for g in groups)
+                if admin and isinstance(perms,int) and perms & 8208 == 8208:
+                    path=Path("vk-session.tmp")
+                    with path.open("w") as f:
+                        os.fchmod(f.fileno(),0o600)
+                        json.dump(dict(access_token=token["access_token"],refresh_token=token.get("refresh_token"),
+                            device_id=params["device_id"],expires=time.time()+int(token.get("expires_in",0))),f)
+                    path.replace("vk-session.json")
+                    message="ВК · Права video и wall и управление сообществом подтверждены. Публикация пока выключена."
+                else:
+                    message="Вход выполнен. Права video и wall подтверждены — %s. Управление сообществом — %s." % (
+                        "да" if isinstance(perms,int) and perms & 8208 == 8208 else "нет","да" if admin else "нет")
+    except Exception:
+        message="Проверка ВК не завершилась. Запроси новую ссылку через /vk."
+    api("sendMessage",json=dict(chat_id=owner,text=message))
+    return 200,"Результат отправлен в Telegram. Можно закрыть страницу."
+
+
+class VKCallback(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+
+    def do_GET(self):
+        try:
+            url=urlsplit(self.path)
+            if url.path!="/vk/callback":
+                return self.send_error(404)
+            params=parse_qs(url.query,max_num_fields=20)
+            code,msg=vk_result({k:v[0] for k,v in params.items() if len(v)==1})
+        except Exception:
+            code,msg=400,"Ошибка подключения."
+        self.send_response(code)
+        self.send_header("Content-Type","text/plain; charset=utf-8")
+        self.send_header("Cache-Control","no-store")
+        self.end_headers()
+        self.wfile.write(msg.encode())
+
+
+def vk_start(owner):
+    server=HTTPServer(("127.0.0.1",18764),VKCallback)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
 
 
 if __name__ == "__main__":
