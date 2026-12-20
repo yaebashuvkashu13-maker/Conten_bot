@@ -1,0 +1,34 @@
+name: Check Apify access
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/check-apify.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify token without running an Actor
+        env:
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+        run: |
+          python3 -I - <<'PY'
+          import http.client, os, json
+          token = os.environ.get('APIFY_TOKEN', '').strip()
+          if not token:
+              raise SystemExit('Apify check missing')
+          try:
+              conn = http.client.HTTPSConnection('api.apify.com', timeout=20)
+              conn.request('GET', '/v2/users/me', headers={'Authorization': 'Bearer ' + token})
+              response = conn.getresponse()
+              if response.status != 200:
+                  raise SystemExit('Apify check HTTP %d' % response.status)
+              if not json.loads(response.read())['data'].get('id'):
+                  raise SystemExit('Apify check inconclusive')
+              print('Apify check OK')
+          except Exception:
+              raise SystemExit('Apify check unavailable') from None
+          PY
