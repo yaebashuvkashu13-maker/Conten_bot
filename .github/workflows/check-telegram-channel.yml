@@ -1,0 +1,52 @@
+name: Check Telegram channel
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/check-telegram-channel.yml]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Read publishing permission
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL: ${{ secrets.NEWS_CHANNEL }}
+        run: |
+          python3 -I - <<'PY'
+          import http.client, os, json, sys
+
+          def fail(message):
+              sys.exit("Channel check: " + message)
+
+          def read(method, **params):
+              try:
+                  conn = http.client.HTTPSConnection("api.telegram.org", timeout=12)
+                  conn.request("POST", "/bot" + token + "/" + method, json.dumps(params),
+                               {"Content-Type": "application/json"})
+                  response = conn.getresponse()
+                  data = json.load(response)
+                  if not data.get("ok"):
+                      fail(f"{method} failed HTTP {response.status}")
+                  return data["result"]
+              except Exception:
+                  fail(method + " unavailable")
+
+          token = os.environ.get("BOT_TOKEN", "").strip()
+          channel = os.environ.get("CHANNEL", "").strip()
+          if not token or not channel:
+              fail("missing configuration")
+          bot = read("getMe")
+          chat = read("getChat", chat_id=channel)
+          if chat.get("type") != "channel":
+              fail("wrong chat type")
+          member = read("getChatMember", chat_id=chat["id"], user_id=bot["id"])
+          if member.get("status") != "administrator":
+              fail("bot is not an administrator")
+          if not member.get("can_post_messages"):
+              fail("missing post permission")
+          print("Channel check: posting allowed")
+          PY
