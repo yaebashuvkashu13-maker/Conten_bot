@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: c215326511e0fb6964343c86165fd2fcfd704b22
+          ref: 2b6b3ce2766d61511f1239fb1e25b47d880c8bd7
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,7 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx c215326511e0fb6964343c86165fd2fcfd704b22 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 2b6b3ce2766d61511f1239fb1e25b47d880c8bd7 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -117,7 +117,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo c215326511e0fb6964343c86165fd2fcfd704b22 > "$base/release"
+          echo 2b6b3ce2766d61511f1239fb1e25b47d880c8bd7 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -144,4 +144,3 @@ jobs:
             if [[ "$result" == *error* || "$result" == *free_limit* || "$result" == *selected=0* ]]; then break; fi
             sleep 10
           done
-          remote "systemd-run --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory=/opt/metro-bot/app/scripts -p RuntimeMaxSec=600 -p MemoryMax=5G -p Environment=OMP_NUM_THREADS=2 -p Environment=OMP_THREAD_LIMIT=1 -p Environment=OPENBLAS_NUM_THREADS=1 /opt/metro-bot/vision/bin/python -u -c 'import mlbb_news as n; n.samples()'" 2>&1 | grep -E '^(Scan [0-9]+ |Pairs delivered|  File )' | cut -c1-95
