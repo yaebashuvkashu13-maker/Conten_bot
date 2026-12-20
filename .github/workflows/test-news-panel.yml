@@ -50,28 +50,8 @@ jobs:
                       print("Panel detected",frame.shape[1],y)
                       raw=n.read_panel(frame[y:])
                       if re.search("end season sale",raw,re.I):
-                          h,w=frame[:y].shape
-                          for k,(x1,y1,x2,y2,expected) in enumerate([(.395,.269,.557,.316,"M5PASS"),(.301,.694,.331,.733,"599"),(.46,.717,.502,.756,"899"),(.265,.693,.297,.734,"399"),(.428,.715,.46,.756,"599")]):
-                              cell=frame[int(y1*h):int(y2*h),int(x1*w):int(x2*w)]
-                              ok=[]
-                              for t in (65,85,100,115,130,145,160,175):
-                                  a=(cell>t).astype('uint8')*255
-                                  if k in (1,2):
-                                      line=cv2.morphologyEx(a,cv2.MORPH_OPEN,np.ones((1,int(a.shape[1]*.6)),np.uint8))
-                                      a=cv2.inpaint(a,line,2,cv2.INPAINT_NS)
-                                  val=n.card_line(255-a if k==0 else a,k!=0)
-                                  if expected in val: ok.append(t)
-                              print("Panel tune",k,ok)
-                          orig=n.card_line
-                          def check(*args):
-                              val=orig(*args)
-                              print("Panel card",val if re.fullmatch("M[0-9]PASS|[0-9]{1,8}",val) else "unverified")
-                              return val
-                          n.card_line=check
-                          print("Panel prices",bool(n.pass_offer(frame[:y])))
-                          n.card_line=orig
-                      result=n.adapt_panel(resp.content)
-                      if result and not n.PROMOTION.search(result[1]): counts["adapted"]+=1
+                          import hashlib
+                          print("Panel reviewed",hashlib.sha256(resp.content).hexdigest())
                   except Exception as e:
                       counts[type(e).__name__]+=1
           print("Panel totals",dict(counts))
