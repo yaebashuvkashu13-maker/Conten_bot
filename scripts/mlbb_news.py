@@ -82,7 +82,7 @@ def ingest(db, row):
         return 0
     title = " ".join(re.sub(r"https?://\S+|[#@]\S+", "", caption).split())[:650]
     if len(title) < 14 or not re.search(
-            r"skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|m[0-9] world|mpl|"
+            r"end season sale|m[0-9]+ pass|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|m[0-9] world|mpl|"
             r"нов|скин|геро|событи|патч|сезон|баланс|облик|турнир|утечк", title, re.I):
         return 0
     for old, in db.execute("SELECT title FROM news WHERE created>?", (time.time()-7*86400,)):
@@ -95,7 +95,7 @@ def ingest(db, row):
                           (code, created, title, photo)).rowcount
 
 
-def render(title, code):
+def translate(title):
     if not re.search("[а-яА-Я]", title):
         r = requests.get("https://translate.googleapis.com/translate_a/single",
             params=dict(client="gtx", sl="auto", tl="ru", dt="t", q=title), timeout=12)
@@ -103,6 +103,11 @@ def render(title, code):
         title = "".join(x[0] for x in r.json()[0] if x[0])
     if not re.search("[а-яА-Я]", title):
         raise ValueError("translation")
+    return title.strip()
+
+
+def render(title, code):
+    title = translate(title)
     label = "⚠️ Слухи MLBB" if re.search("утеч|слив|слух|инсайд|leak", title, re.I) else "⚡ Mobile Legends"
     return f"{label}\n\n{title[:800]}\n\nИсточник https://www.instagram.com/p/{code}/"
 
@@ -179,24 +184,145 @@ def clean_image(data):
     return encoded.tobytes(), "🧹 Проверь обработку"
 
 
-def fetch_picture(url):
+def panel_start(gray):
+    """Only consider a hard transition to a large white, printed panel."""
+    import numpy as np
+    h,w = gray.shape
+    if w<400 or h<.8*w:
+        return None
+    white = (gray>230).mean(axis=1)
+    for y in np.flatnonzero((white>.94) & (np.roll(white,1)<.70)):
+        if not .30*h<y<.82*h or y<.38*w:
+            continue
+        if white[y:y+4].min()<.9 or white[y-12:y].mean()>.55:
+            continue
+        if white[y:].mean()<.72 or gray[:y].std()<24:
+            continue
+        ink = (gray[y:]<110).mean(axis=1)>.05
+        if ink.mean()>.80 or np.count_nonzero(ink[1:] & ~ink[:-1])<2:
+            continue
+        return int(y)
+    return None
+
+
+def read_panel(gray):
+    import cv2, subprocess
+    if gray.shape[1]>1400:
+        scale = 1400/gray.shape[1]
+        gray = cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+    tsv = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","6","tsv"],
+        input=cv2.imencode(".png",gray)[1].tobytes(),capture_output=True,timeout=12,
+        check=True).stdout.decode(errors="replace")
+    words, scores, lines = [], [], set()
+    for line in tsv.splitlines()[1:]:
+        fields=line.split("\t",11)
+        if len(fields)!=12 or fields[0]!="5" or not fields[-1].strip():
+            continue
+        words.append(fields[-1])
+        scores.append(float(fields[10]))
+        lines.add(tuple(fields[1:5]))
+    if len(words)<6 or len(lines)<2 or sum(scores)/len(scores)<73:
+        raise ValueError("uncertain panel")
+    return " ".join(words)
+
+
+PROMOTION = re.compile(
+    r"\b(?:whatsapp|giveaway|top[ -]?up|order now|joki|order via|link (?:in|di) bio|"
+    r"minsu|mimin|ribu|komentar|like|follow|subscribe|promo code|beli di|dm|wa|"
+    r"подписывайтесь|лайк|промокод|закажи|заказать|покупайте|магазине)\b|"
+    r"https?://|www\.|\.com\b|@\w|\brp\.?\s*\d",re.I)
+
+
+def russian_panel(raw):
+    sentences = re.split(r"(?<=[.!?])\s+",raw)
+    clean = " ".join(s for s in sentences if not PROMOTION.search(s))
+    if len(clean)<14 or len(clean)>800:
+        raise ValueError("no usable news")
+    translated = translate(clean)
+    if PROMOTION.search(translated) or len(translated)>780 or len(re.findall("[А-Яа-яЁё]",translated))<10:
+        raise ValueError("check translation")
+    if re.findall(r"\d+",clean)!=re.findall(r"\d+",translated):
+        raise ValueError("numbers changed")
+    return translated
+
+
+def adapt_panel(data):
+    import cv2, numpy as np
+    frame = cv2.imdecode(np.frombuffer(data,np.uint8),cv2.IMREAD_COLOR)
+    gray = cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
+    cut = panel_start(gray)
+    if cut is None:
+        return None
+    raw = read_panel(gray[cut:])
+    offer = pass_offer(gray[:cut]) if re.search(r"end season sale",raw,re.I) else None
+    text = offer or russian_panel(raw)
+    return cv2.imencode(".jpg",frame[:cut-1],[cv2.IMWRITE_JPEG_QUALITY,97])[1].tobytes(),text
+
+
+def card_line(crop, digits=False):
+    import cv2, subprocess
+    crop=cv2.resize(crop,None,fx=3,fy=3,interpolation=cv2.INTER_CUBIC)
+    opt=[]
+    if digits:
+        crop=cv2.threshold(crop,95,255,cv2.THRESH_BINARY_INV)[1]
+        opt=["-c","tessedit_char_whitelist=0123456789"]
+    value=subprocess.run(["tesseract","stdin","stdout","--psm","7","-l","eng",*opt],
+        input=cv2.imencode(".png",cv2.copyMakeBorder(crop,12,12,12,12,cv2.BORDER_REPLICATE))[1].tobytes(),
+        capture_output=True,timeout=5,check=True).stdout.decode(errors="replace")
+    return re.sub("[^A-Z0-9]","",value.upper())
+
+
+def pass_offer(gray):
+    h,w=gray.shape
+    if abs(h/w-.559)>.01:
+        return None
+    # Positions of fully visible season cards. Ignore obscured cards.
+    def roi(left,top,right,bottom):
+        return gray[int(h*top):int(h*bottom),int(w*left):int(w*right)]
+    offers=[]
+    for header,prices in [((.21,.294,.357,.333),(.264,.694,.332,.733)),
+                          ((.395,.271,.557,.314),(.426,.715,.504,.756))]:
+        name=card_line(roi(*header))
+        if not re.fullmatch(r"M[1-9]PASS",name):
+            continue
+        price=card_line(roi(*prices),True)
+        if not re.fullmatch(r"[1-9]99[1-9]99",price):
+            continue
+        new,old=int(price[:3]),int(price[3:])
+        if new<old:
+            offers.append(f"💎 {name[:2]} Pass — {new} вместо {old} алмазов")
+    if len(offers)==2 and offers[0][:4]!=offers[1][:4]:
+        return "🔥 Распродажа в конце сезона\n\n"+"\n".join(offers)+"\n\nКакой пропуск выбрали бы вы?"
+    return None
+
+
+def fetch_picture(url, descriptions=None):
     with requests.get(url, timeout=(5,12), allow_redirects=False, stream=True) as resp:
         if resp.status_code!=200 or not resp.headers.get("Content-Type","").startswith("image/"):
             raise ValueError("image unavailable")
         data = resp.raw.read(10_000_001)
     if not data or len(data)>10_000_000:
         raise ValueError("image size")
+    if descriptions is not None:
+        try:
+            result = adapt_panel(data)
+            if result:
+                data, text = result
+                descriptions.append(text)
+                return data, "🇷🇺 Текст перенесён в описание"
+        except Exception:
+            return data, "⚠️ Проверь текст на фото"
     try:
         return clean_image(data)
     except Exception:
         return data, "⚠️ Без проверки"
 
 
-def preview_pictures(urls, owner, api):
+def preview_pictures(urls, owner, api, descriptions=None):
     files = []
     for url in urls:
         try:
-            files.append(fetch_picture(url))
+            files.append(fetch_picture(url, descriptions if not files else None))
         except Exception:
             logging.warning("News photo unavailable")
     ids = []
@@ -258,10 +384,10 @@ def previews(db, owner, api, channel):
         "SELECT count(*) FROM news WHERE state='review' AND target=?", (channel,)).fetchone()[0]
     if slots <= 0:
         return
-    for code, title, photo in db.execute(
-            "SELECT code,title,photo FROM news WHERE state='ready' ORDER BY created DESC").fetchall():
+    for code, title, photo, saved in db.execute(
+            "SELECT code,title,photo,text FROM news WHERE state='ready' ORDER BY created DESC").fetchall():
         try:
-            body = render(title, code)
+            body = saved or render(title, code)
         except Exception:
             logging.warning("News translation failed")
             continue
@@ -269,12 +395,20 @@ def previews(db, owner, api, channel):
         ids, _ = gallery(db,code)
         if urls and not ids:
             try:
-                ids = preview_pictures(urls, owner, api)
+                descriptions = []
+                ids = preview_pictures(urls, owner, api, descriptions)
+                if descriptions:
+                    text = descriptions[0]
+                    if not text.startswith("🔥"):
+                        label = "⚠️ Слухи MLBB" if re.search("утеч|слив|слух|инсайд|leak|bocoran",title+" "+text,re.I) else "⚡ Mobile Legends"
+                        text = label+"\n\n"+text
+                    body = text+f"\n\nИсточник https://www.instagram.com/p/{code}/"
             except Exception:
                 logging.warning("News album preview failed")
                 continue
             if ids:
                 with db:
+                    db.execute("UPDATE news SET text=? WHERE code=?", (body,code))
                     db.execute("INSERT OR REPLACE INTO gallery VALUES(?,?,?)",
                                (code,json.dumps(ids),(1<<min(10,len(ids)))-1))
         if len(ids)<len(urls):
@@ -589,6 +723,7 @@ def start(owner, api):
         if owner > 0:
             threading.Thread(target=publisher, args=(owner, api), daemon=True).start()
         threading.Thread(target=loop, args=(owner, api), daemon=True).start()
+
 
 
 
