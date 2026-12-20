@@ -1,0 +1,65 @@
+name: Panel archive check
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/test-news-panel.yml]
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.actor == github.repository_owner && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 19c6f8d0ff2a8807324b93878d456a5a3ad7b224
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-requests python3-opencv tesseract-ocr-eng tesseract-ocr
+      - name: Replay bot processing on archived samples
+        env:
+          TOKEN: ${{ secrets.APIFY_TOKEN }}
+          OMP_THREAD_LIMIT: 1
+        run: |
+          /usr/bin/python3 -I - <<'PY'
+          import sys, os, requests, collections
+          sys.excepthook=lambda k,v,t: print("Sample error",k.__name__)
+          sys.path.insert(0,"scripts")
+          import mlbb_news as n
+          def get(path):
+              r=requests.get("https://api.apify.com/v2/"+path,headers={"Authorization":"Bearer "+os.environ["TOKEN"]},timeout=30,allow_redirects=False)
+              r.raise_for_status()
+              return r.json()
+          runs=get("acts/apify~instagram-post-scraper/runs?desc=1&limit=10&status=SUCCEEDED")["data"]["items"]
+          run=next(r for r in runs if r["startedAt"].startswith("2026-12-20T15:"))
+          rows=get("datasets/"+run["defaultDatasetId"]+"/items?limit=50")
+          assert len(rows)==14
+          import cv2, numpy as np,re
+          counts=collections.Counter()
+          for row in rows:
+              for url in n.image_urls(row)[:2]:
+                  try:
+                      resp=requests.get(url,timeout=10,allow_redirects=False)
+                      if not resp.ok: continue
+                      frame=cv2.imdecode(np.frombuffer(resp.content,np.uint8),0)
+                      y=n.panel_start(frame)
+                      if not y: counts["plain"]+=1; continue
+                      print("Panel detected",frame.shape[1],y)
+                      raw=n.read_panel(frame[y:])
+                      if re.search("end season sale",raw,re.I):
+                          orig=n.card_line
+                          def check(*args):
+                              val=orig(*args)
+                              print("Panel card",val if re.fullmatch("M[0-9]PASS|[0-9]{1,8}",val) else "unverified")
+                              return val
+                          n.card_line=check
+                          print("Panel prices",bool(n.pass_offer(frame[:y])))
+                          n.card_line=orig
+                      result=n.adapt_panel(resp.content)
+                      if result and not n.PROMOTION.search(result[1]): counts["adapted"]+=1
+                  except Exception as e:
+                      counts[type(e).__name__]+=1
+          print("Panel totals",dict(counts))
+          PY
