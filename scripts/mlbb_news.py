@@ -167,7 +167,7 @@ def upgrade_buttons(db, owner, api, channel):
 def ask_edit(db, msg, owner, api):
     post = msg["message_id"]
     result = api("sendMessage", json=dict(chat_id=owner, reply_parameters={"message_id": post},
-        text="Ответь на это сообщение новым описанием. Ссылку на источник добавлю сам. "
+        text="Ответь на это сообщение новым описанием. Ссылка на источник останется только в предпросмотре. "
              "Для отмены ответь /cancel.",
         reply_markup=dict(force_reply=True, input_field_placeholder="Новое описание")))
     db.execute("""INSERT INTO edits(post,prompt,photo) VALUES(?,?,?)
@@ -229,7 +229,7 @@ def decide(db, q, owner, api, channel):
     action, code, version = match.groups()
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT state,created FROM news WHERE code=? AND msg=? AND target=?",
+        row = db.execute("SELECT state,created,text FROM news WHERE code=? AND msg=? AND target=?",
                          (code, msg.get("message_id"), channel)).fetchone()
         if not row or row[0] != "review":
             return "Уже обработано или устарело"
@@ -243,14 +243,22 @@ def decide(db, q, owner, api, channel):
                 return "Проверь обновлённый пост"
         if action == "yes" and used(db) >= LIMIT:
             return "Сегодня уже 5 публикаций"
+        if action == "yes":
+            footer = f"\n\nИсточник https://www.instagram.com/p/{code}/"
+            body = (row[2] or "").removesuffix(footer).rstrip()
+            if not body or not row[2].endswith(footer):
+                return "Проверь описание и сохрани его заново"
         db.execute("UPDATE news SET state=?,sent_day=? WHERE code=?",
                    ("sending" if action=="yes" else action, day() if action=="yes" else None, code))
     status = "Отклонено" if action == "no" else "Устарело"
     if action == "yes":
         # Persist reservation before the network call. Never retry ambiguous delivery.
         try:
-            api("copyMessage", json=dict(chat_id=channel, from_chat_id=owner,
-                message_id=msg["message_id"], reply_markup={"inline_keyboard":[]}))
+            if msg.get("photo"):
+                api("copyMessage", json=dict(chat_id=channel, from_chat_id=owner,
+                    message_id=msg["message_id"], caption=body))
+            else:
+                api("sendMessage", json=dict(chat_id=channel, text=body))
         except Exception:
             status = "Проверь канал · отправка не подтверждена"
         else:
