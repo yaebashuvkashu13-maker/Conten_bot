@@ -146,3 +146,4 @@ jobs:
             sleep 10
           done
           remote 'if test -s /var/lib/metro-bot/vk-session.json; then echo VK-session-present; else echo VK-session-absent; fi'
+          remote 'df -h /var; free -m; grep PRETTY_NAME /etc/os-release; command -v chromium || true; nproc; id -u; command -v Xvfb || true'
