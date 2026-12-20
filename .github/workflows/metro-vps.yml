@@ -48,6 +48,7 @@ jobs:
           remote 'bash -se' <<'PROVISION'
           set -eu
           cd /var/lib/arvi-clips
+          ps -u arvi-clips -o comm,etime | head -15; if ! flock -n session.lock true; then echo Busy; exit 0; fi
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 flock -n session.lock /opt/arvi-clips/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
           from urllib.parse import urlsplit
