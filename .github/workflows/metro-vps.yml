@@ -145,15 +145,4 @@ jobs:
             if [[ "$result" == *error* || "$result" == *free_limit* || "$result" == *selected=0* ]]; then break; fi
             sleep 10
           done
-          remote 'bash -se' <<'WEB'
-          cd /etc/caddy
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18764/vk/callback)" = 400
-          sed 's@respond /vk/callback .*@reverse_proxy /vk/callback 127.0.0.1:18764@;s@respond 404@respond 404@' Caddyfile >metro-next
-          sed -i 's@reverse_proxy /vk/callback 127.0.0.1:18764@handle /vk/callback {\n        reverse_proxy 127.0.0.1:18764\n    }@;s@    respond 404@    handle {\n        respond 404\n    }@;s@    respond / @    respond / @' metro-next
-          sed -i '/^    respond \/ "/s@respond / \(.*\)@handle / {\n        respond \1\n    }@' metro-next
-          caddy validate --config metro-next --adapter caddyfile
-          install -m644 metro-next Caddyfile
-          systemctl reload caddy
-          WEB
-          test "$(curl -sS -o /dev/null -w '%{http_code}' https://arvicontentbot.duckdns.org/vk/callback)" = 400
-          echo "VK callback rejects missing state"
+          remote 'if test -s /var/lib/metro-bot/vk-session.json; then echo VK-session-present; else echo VK-session-absent; fi'
