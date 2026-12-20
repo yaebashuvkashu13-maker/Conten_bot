@@ -44,6 +44,22 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
+          remote 'bash -se' <<'MODELS'
+          cd /opt/metro-bot
+          test -x vision/bin/python || python3 -m venv vision
+          vision/bin/pip install -q rapidocr-onnxruntime==1.4.4 opencv-python-headless onnxruntime
+          if ! test -s vision/lama.onnx; then
+            curl -fsSL --retry 2 --max-time 300 https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx -o vision/model.part
+            echo '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6  vision/model.part' | sha256sum -c -
+            mv vision/model.part vision/lama.onnx
+          fi
+          vision/bin/python - <<'PY'
+          from rapidocr_onnxruntime import RapidOCR
+          import onnxruntime as rt
+          RapidOCR()
+          print([(x.name,x.shape,x.type) for x in rt.InferenceSession("vision/lama.onnx").get_inputs()])
+          PY
+          MODELS
           if ! remote "test -f /opt/metro-bot/release && grep -qx 80643b2a028a61518aa6f2e977eb0f9ba3aa4699 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
@@ -84,6 +100,22 @@ jobs:
             systemctl daemon-reload
             systemctl restart metro
           }
+          remote 'bash -se' <<'MODELS'
+          cd /opt/metro-bot
+          test -x vision/bin/python || python3 -m venv vision
+          vision/bin/pip install -q rapidocr-onnxruntime==1.4.4 opencv-python-headless onnxruntime
+          if ! test -s vision/lama.onnx; then
+            curl -fsSL --retry 2 --max-time 300 https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx -o vision/model.part
+            echo '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6  vision/model.part' | sha256sum -c -
+            mv vision/model.part vision/lama.onnx
+          fi
+          vision/bin/python - <<'PY'
+          from rapidocr_onnxruntime import RapidOCR
+          import onnxruntime as rt
+          RapidOCR()
+          print([(x.name,x.shape,x.type) for x in rt.InferenceSession("vision/lama.onnx").get_inputs()])
+          PY
+          MODELS
           if test -f /etc/metro-news.json; then cp -p /etc/metro-news.json previous.news; fi
           trap rollback ERR
           systemctl stop metro
