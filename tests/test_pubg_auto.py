@@ -269,6 +269,12 @@ class AutoTest(unittest.TestCase):
             scene = src.with_name("scene.mp4")
             self.assertTrue(metro_mix.render(src, scene, 0, 12.5))
             target = src.with_name("out.mp4")
+            for n in (1, 2):
+                self.assertAlmostEqual(
+                    metro_mix.join([scene] * n, target, flexible=True),
+                    12.5 * n,
+                    delta=0.2,
+                )
             self.assertAlmostEqual(metro_mix.join([scene] * 3, target), 37.5, delta=0.2)
             self.assertTrue(metro_mix.render(src, scene, 0, 24))
             self.assertAlmostEqual(metro_mix.join([scene] * 3, target), 72, delta=0.2)
@@ -700,3 +706,91 @@ class PipelineTest(unittest.TestCase):
         with patch.object(bot, "join", self.merge), patch.object(bot, "api") as api:
             self.assertTrue(bot.deliver(self.db, 42))
             self.assertIn(key + "a?", api.call_args.kwargs["data"]["caption"])
+
+
+class MlbbTests(unittest.TestCase):
+    def test_pool_and_streaks(self):
+        import mlbb_mode as m
+
+        for title in (
+            "MLBB Franco gameplay",
+            "MLBB Johnson Savage",
+            "MLBB Angela",
+            "MLBB tank Argus",
+            "MLBB Argus Miya",
+            "MLBB Fanny vs Johnson",
+        ):
+            self.assertIsNone(m.hero(title))
+        for name in m.POOL:
+            self.assertEqual(m.hero(name + " Savage Mobile Legends"), name)
+        self.assertFalse(m.eligible(dict(title="Fanny MLBB", duration=60)))
+        for text in (
+            "Enemy Triple kill",
+            "Legendary",
+            "Double Kill",
+            "Enemy Savage",
+            "Ultra Kill",
+            "Вражеский маньяк",
+        ):
+            self.assertEqual(m.streak(text), 0)
+        self.assertEqual(
+            list(m.fights([(12, 3), (15, 4), (18, 5), (48, 3)])), [(18, 5), (48, 3)]
+        )
+
+    def test_ml_delivery(self):
+        with (
+            patch.object(bot.pipeline, "MLBB", True),
+            patch.object(bot, "DB", ":memory:"),
+            patch.object(bot, "api") as api,
+            patch.object(bot, "join", return_value=14),
+            patch.object(Path, "open", create=True),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(Path, "unlink"),
+        ):
+            d = bot.connect()
+            self.addCleanup(d.close)
+            for i in [1, 2, 3]:
+                key = str(i)
+                d.execute(
+                    "INSERT INTO jobs(id,state,platform) VALUES(?,'done','YouTube')",
+                    (key,),
+                )
+                d.execute("INSERT INTO ml_heroes VALUES(?,'Ling')", (key,))
+                for j in range(i):
+                    d.execute(
+                        "INSERT INTO pending VALUES(?,?,0,14,'[0,0,0,0]')",
+                        (key, f"{i}-{j}.mp4"),
+                    )
+                self.assertTrue(bot.deliver(d, 123))
+                data = api.call_args.kwargs["data"]
+                self.assertIn("Ling", data["caption"])
+                self.assertEqual(
+                    len(json.loads(data["reply_markup"])["inline_keyboard"]), i
+                )
+            self.assertEqual(
+                d.execute("SELECT count(*) FROM clips WHERE sent").fetchone()[0], 6
+            )
+
+    @unittest.skipUnless(os.getenv("METRO_RENDER_TEST") == "1", "Real OCR and FFmpeg")
+    def test_ml_video(self):
+        import mlbb_mode as m
+        import cv2
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "ml.mp4"
+            writer = cv2.VideoWriter(
+                str(src), cv2.VideoWriter_fourcc(*"mp4v"), 4, (960, 540)
+            )
+            for i in range(80):
+                f = np.zeros((540, 960, 3), np.uint8)
+                if 48 <= i < 56:
+                    f[45:140, 280:680] = (120, 50, 5)
+                    cv2.putText(
+                        f, "TRIPLE KILL", (350, 110), 0, 1.3, (255, 255, 255), 3
+                    )
+                writer.write(f)
+            writer.release()
+            self.assertEqual(
+                [x[1] for x in m.fights(m.banners(src, 0, 20, lambda: None))], [3]
+            )
