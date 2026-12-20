@@ -18,7 +18,8 @@ class Review(unittest.TestCase):
         self.row = dict(timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
                         shortCode="abcd",caption="Новый скин для героя вышел сегодня")
         self.assertEqual(n.ingest(self.db, self.row), 1)
-        n.previews(self.db, 7, self.api, self.target)
+        with patch.object(n.time, "sleep"):
+            n.previews(self.db, 7, self.api, self.target)
         self.assertEqual(self.api.call_args.kwargs["json"]["chat_id"], 7)
         self.api.reset_mock()
 
@@ -69,3 +70,55 @@ class Review(unittest.TestCase):
             n.collect({"sources":[]}, self.db)
             self.assertEqual(n.collect({}, self.db),"already")
             self.assertEqual(api.call_count,5)
+
+    def prompt(self, photo=False):
+        self.api.return_value = {"message_id": 99}
+        self.q["data"] = "news:edit:abcd"
+        if photo:
+            self.q["message"]["photo"] = [{}]
+        self.decide()
+        self.assertTrue(self.api.call_args.kwargs["json"]["reply_markup"]["force_reply"])
+        self.api.reset_mock()
+
+    def reply(self, text, user=7):
+        msg = {"reply_to_message":{"message_id":99},"text":text,"from":{"id":user},"chat":{"id":7}}
+        return n.edit_reply(self.db, msg, 7, self.api, self.target)
+
+    def test_caption(self):
+        self.prompt(True)
+        self.assertFalse(self.reply("нет", 42))
+        self.assertTrue(self.reply("Новый облик"))
+        args = self.api.call_args_list[0]
+        self.assertEqual(args.args[0], "editMessageCaption")
+        body = args.kwargs["json"]["caption"]
+        self.assertEqual(body,"Новый облик\n\nИсточник https://www.instagram.com/p/abcd/")
+        self.assertFalse(self.reply("ещё"))
+        self.assertEqual(n.used(self.db), 0)
+        self.q["data"]="news:yes:abcd"
+        self.assertIn("Проверь", self.decide())
+        self.q["data"]=args.kwargs["json"]["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
+        self.decide()
+        self.assertEqual(n.used(self.db), 1)
+
+    def test_text(self):
+        n.upgrade_buttons(self.db, 7, self.api, self.target)
+        self.assertEqual(self.api.call_args.args[0], "editMessageReplyMarkup")
+        self.prompt()
+        self.reply("Правка")
+        self.assertEqual(self.api.call_args_list[0].args[0],"editMessageText")
+        self.assertEqual(n.used(self.db),0)
+
+    def test_cancel(self):
+        self.prompt(True)
+        self.reply("🙂"*520)
+        self.reply("/cancel")
+        self.assertFalse(self.reply("новость"))
+        self.assertTrue(all(c.args[0]=="sendMessage" for c in self.api.call_args_list))
+
+    def test_rejected_post(self):
+        self.prompt()
+        self.q["data"]="news:no:abcd"
+        self.decide()
+        self.api.reset_mock()
+        self.reply("Правка")
+        self.assertEqual(self.api.call_args.args[0],"sendMessage")
