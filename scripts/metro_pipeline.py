@@ -76,6 +76,13 @@ def init(db):
     CREATE TABLE IF NOT EXISTS holds(source TEXT PRIMARY KEY,reason TEXT);
     INSERT OR IGNORE INTO feeds(url,platform) VALUES('search','YouTube');
     """)
+    if MLBB:
+        # Legacy dates carried no author identity. Revalidate unsent sources once.
+        with db:
+            if db.execute("INSERT OR IGNORE INTO ml_state VALUES('channel_review_v1',1)").rowcount:
+                db.execute("""DELETE FROM ml_dates WHERE id IN
+                    (SELECT id FROM jobs WHERE platform='YouTube' AND
+                    (state='ready' OR id IN (SELECT source FROM pending)))""")
     if os.getenv("VK_VIDEO_TOKEN"):
         with db:
             db.execute(
@@ -482,6 +489,8 @@ def download(db, bot):
                     if error or incomplete:
                         return error
                     if MLBB:
+                        if mlbb_mode.blocked(info):
+                            return "MLBB channel blocked"
                         if not mlbb_mode.recent(info):
                             return "MLBB upload date"
                         expected = db.execute(
