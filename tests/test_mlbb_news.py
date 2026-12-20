@@ -149,8 +149,7 @@ class Review(unittest.TestCase):
         self.assertEqual(sent["photo"], "pic")
 
     def test_text(self):
-        n.upgrade_buttons(self.db, 7, self.api, self.target)
-        self.assertEqual(self.api.call_args.args[0], "editMessageReplyMarkup")
+
         self.prompt()
         self.reply("Правка")
         self.assertEqual(self.api.call_args_list[0].args[0],"editMessageText")
@@ -178,3 +177,77 @@ class Review(unittest.TestCase):
         self.reply("Правка")
         self.assertEqual(self.api.call_args.args[0],"sendMessage")
 
+
+
+    def gallery(self, count=3):
+        with self.db:
+            self.db.execute("INSERT INTO gallery VALUES(?,?,?)",
+                ("abcd", n.json.dumps([f"photo{i}" for i in range(count)]), (1<<count)-1))
+
+    def click(self, row, col):
+        rev=self.db.execute("SELECT version FROM edits WHERE post=8").fetchone()
+        kb=n.buttons(self.db,"abcd",rev[0] if rev else 0)
+        self.q["data"]=kb["inline_keyboard"][row][col]["callback_data"]
+        return self.decide()
+
+    def test_album(self):
+        self.gallery()
+        self.click(0,2)
+        self.assertIn("Проверь", n.decide(self.db,dict(self.q,data="news:yes:abcd"),7,self.api,self.target))
+        self.prompt()
+        self.reply("Правка")
+        self.click(-1,0)
+        self.publish()
+        sent=self.api.call_args_list[0]
+        self.assertEqual(sent.args[0],"sendMediaGroup")
+        self.assertEqual(sent.kwargs["json"]["media"],[
+            {"type":"photo","media":"photo0","caption":"Правка"},
+            {"type":"photo","media":"photo1"}])
+
+    def test_restore(self):
+        self.gallery(2)
+        self.click(0,0)
+        self.click(0,1)
+        self.click(0,1)
+        self.click(-1,0)
+        self.publish()
+        sent=self.api.call_args_list[0]
+        self.assertEqual(sent.args[0],"sendPhoto")
+        self.assertEqual(sent.kwargs["json"]["photo"],"photo1")
+
+    def test_remove_all(self):
+        self.gallery(1)
+        self.click(0,0)
+        self.click(-1,0)
+        self.publish()
+        self.assertEqual(self.api.call_args_list[0].args[0],"sendMessage")
+
+    def test_album_preview(self):
+        urls=["https://site.cdninstagram.com/"+str(i) for i in range(3)]
+        self.assertEqual(n.image_urls(dict(images=urls+urls+["https://bad.org/img"])),urls)
+        self.api.return_value=[{"photo":[{"file_id":str(i)}]} for i in range(3)]
+        with patch.object(n,"fetch_picture",return_value=(b"img","")):
+            self.assertEqual(n.preview_pictures(urls,7,self.api),["0","1","2"])
+        self.assertEqual(self.api.call_args.kwargs["data"]["chat_id"],7)
+
+    def test_labels(self):
+        bottom,boxes=n.mark_regions([("MLDATE",953,497,123,21),("MLDATE",765,944,107,18)],1408,1760)
+        self.assertEqual(len(boxes),2)
+        self.assertEqual(bottom,1760)
+        bottom,boxes=n.mark_regions([("OTEP",741,549,52,16),("GAMING",800,549,90,16),
+            ("STAY",96,1543,50,18),("CONNECTED",151,1543,137,18)],1600,1600)
+        self.assertEqual(len(boxes),1)
+        self.assertLess(bottom,1543)
+        self.assertEqual(n.mark_regions([("EVENT",1,2,70,20),("SHOP",80,2,50,20)],1600,1600),(1600,[]))
+
+    def test_existing(self):
+        with self.db:
+            self.db.execute("UPDATE news SET photo='https://old.cdninstagram.com/photo'")
+        self.api.return_value={"photo":[{"file_id":"previous"}]}
+        n.upgrade_buttons(self.db,7,self.api,self.target)
+        self.assertEqual(n.gallery(self.db,"abcd"),(["previous"],1))
+        self.q["message"]["photo"]=[{"file_id":"previous"}]
+        self.click(0,0)
+        self.click(-1,0)
+        self.publish()
+        self.assertEqual(self.api.call_args_list[0].args[0],"sendMessage")
