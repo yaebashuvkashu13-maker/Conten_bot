@@ -785,6 +785,8 @@ def cleanup(db):
 
 
 def send_next(db, bot):
+    if os.environ.get("VIDEO_DELIVERY_PAUSED") == "1":
+        return 15, "отправка видео приостановлена"
     cleanup(db)
     if MLBB:
         sent = bot.deliver(db, int(os.environ["OWNER_ID"]))
