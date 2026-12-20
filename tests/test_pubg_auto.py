@@ -737,6 +737,15 @@ class MlbbTests(unittest.TestCase):
             list(m.fights([(12, 3), (15, 4), (18, 5), (48, 3)])), [(18, 5), (48, 3)]
         )
 
+    def test_channel_exclusion(self):
+        import mlbb_mode as m
+        for data in [dict(uploader_id="@GameplayProPlayer"),
+                     dict(uploader_url="https://youtube.com/@gameplayproplayer?si=123"),
+                     dict(channel="Gameplay Pro Player")]:
+            self.assertTrue(m.blocked(data))
+            self.assertFalse(m.verify_date(None,"a",dict(data,id="a",upload_date="20260101")))
+        self.assertFalse(m.blocked(dict(uploader_id="@gameplayproplayer2")))
+
     def test_ml_dates(self):
         import mlbb_mode as m
 
@@ -756,7 +765,7 @@ class MlbbTests(unittest.TestCase):
             self.assertIsNone(bot.pipeline.next_recording(d, 10))
             with patch.object(m, "YoutubeDL") as yt:
                 yt.return_value.__enter__.return_value.extract_info.return_value = dict(
-                    id="a", upload_date="20260101"
+                    id="a", upload_date="20260101", uploader_id="@other"
                 )
                 self.assertTrue(m.recheck(d, None, 10))
             self.assertEqual(bot.pipeline.next_recording(d, 11)[0], "a")
