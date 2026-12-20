@@ -16,18 +16,21 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 1fe07100565bc93508032fce8c489d78c284b7d7
+          ref: dbdbb678929ad8b4d46284db8f07712e8c805e37
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y sshpass
-          git archive HEAD archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json scripts config deploy/metro.sh deploy/metro.service tests/test_pubg_auto.py > "$RUNNER_TEMP/metro.tar"
+          git archive HEAD archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json scripts config deploy/metro.sh deploy/metro.service tests/test_pubg_auto.py tests/test_mlbb_news.py > "$RUNNER_TEMP/metro.tar"
       - name: Verify server and install
         shell: bash
         env:
           HOST: ${{ secrets.SERVER_HOST }}
           LOGIN: ${{ secrets.SERVER_USER }}
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          NEWS_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          NEWS_CHANNEL: ${{ secrets.NEWS_CHANNEL }}
+          NEWS_SOURCES: ${{ secrets.NEWS_SOURCES }}
           PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
         run: |
           set -euo pipefail
@@ -41,16 +44,28 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 1fe07100565bc93508032fce8c489d78c284b7d7 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx dbdbb678929ad8b4d46284db8f07712e8c805e37 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
+          python3 -I - <<'PY' | remote "umask 077; cat > $dir/news.json"
+          import json, os, re
+          sources = re.split(r"[,;\s]+", os.environ["NEWS_SOURCES"].strip())
+          channel = os.environ["NEWS_CHANNEL"].strip()
+          token = os.environ["NEWS_TOKEN"].strip()
+          if not (token and re.fullmatch(r"@[a-zA-Z0-9_]{5,32}",channel)
+                  and len(set(sources)) == len(sources) == 10
+                  and all(re.fullmatch(r"[a-zA-Z0-9_.]{1,30}",s) for s in sources)):
+              raise SystemExit("Check news configuration")
+          print(json.dumps(dict(token=token, channel=channel, sources=sources)))
+          PY
           remote "cd $dir && bash -s" <<'UPGRADE'
           set -eu
           base=/opt/metro-bot
           app=$base/app/scripts
           unit=/etc/systemd/system/metro.service
           "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
+          "$base/venv/bin/python" -m unittest discover -s tests -p test_mlbb_news.py
           if ! tesseract --list-langs 2>/dev/null | grep -qx rus; then
             apt-get update -qq
             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus
@@ -58,16 +73,18 @@ jobs:
           tesseract --list-langs | grep -qx eng
           tesseract --list-langs | grep -qx rus
           systemd-analyze verify deploy/metro.service
-          files="mlbb_mode.py mlbb_kill_banner.py metro_hud.py metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
+          files="mlbb_news.py mlbb_mode.py mlbb_kill_banner.py metro_hud.py metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
           mkdir previous
           for f in $files; do if test -f "$app/$f"; then cp "$app/$f" previous/; fi; done
           cp "$unit" previous.service
           rollback() {
+            if test -f previous.news; then cp -p previous.news /etc/metro-news.json; else unlink /etc/metro-news.json || true; fi
             install -m644 previous/*.py "$app/"
             install -m644 previous.service "$unit"
             systemctl daemon-reload
             systemctl restart metro
           }
+          if test -f /etc/metro-news.json; then cp -p /etc/metro-news.json previous.news; fi
           trap rollback ERR
           systemctl stop metro
           "$base/venv/bin/python" - <<'PY'
@@ -78,6 +95,8 @@ jobs:
           install -d -o root -g metro-bot -m750 "$base/app/history-input"
           install -m640 -g metro-bot archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json "$base/app/history-input/"
           for f in $files; do install -m644 "scripts/$f" "$app/"; done
+          install -o root -g metro-bot -m640 news.json /etc/metro-news.json
+          unlink news.json
           install -m644 deploy/metro.service "$unit"
           systemctl daemon-reload
           systemctl restart metro
@@ -86,6 +105,7 @@ jobs:
           systemctl show metro -p WatchdogUSec -p NRestarts
           invocation=$(systemctl show metro -p InvocationID --value)
           journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'Metro worker started'
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News moderation started'
           pid=$(systemctl show metro -p MainPID --value)
           test "$(ps --ppid "$pid" -o comm= | grep -c '^python')" -eq 4
           "$base/venv/bin/python" - <<'PY'
@@ -93,7 +113,7 @@ jobs:
           db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           PY
-          echo 1fe07100565bc93508032fce8c489d78c284b7d7 > "$base/release"
+          echo dbdbb678929ad8b4d46284db8f07712e8c805e37 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -103,3 +123,17 @@ jobs:
           UPGRADE
           fi
           remote 'systemctl is-active metro && systemctl show metro -p NRestarts -p SubState'
+          for attempt in {1..26}; do
+            result=$(remote 'cd /var/lib/metro-bot && python3 -' <<'PY'
+          import sqlite3
+          db=sqlite3.connect("file:news.sqlite3?mode=ro",uri=True)
+          row=db.execute("select status from runs order by day desc limit 1").fetchone()
+          if row:
+              print("News:",row[0],"reviews:",db.execute("select count(*) from news where state='review'").fetchone()[0])
+          PY
+          )
+            echo "$result"
+            if [[ "$result" == *received=* && "$result" != *"reviews: 0" ]]; then break; fi
+            if [[ "$result" == *error* || "$result" == *free_limit* || "$result" == *selected=0* ]]; then break; fi
+            sleep 10
+          done
