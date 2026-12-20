@@ -826,9 +826,13 @@ def worker(role, db, bot):
         "analysis": analyze,
         "delivery": send_next,
     }
+    next_cleanup = 0
     while True:
         guard.progress(role)
         try:
+            if role == "delivery" and time.monotonic() >= next_cleanup:
+                next_cleanup = time.monotonic() + 3600
+                sweep_finished(db)
             delay, message = functions[role](db, bot)
         except Exception as exc:
             logging.warning("Stage %s failed %s", role, type(exc).__name__)
@@ -836,6 +840,16 @@ def worker(role, db, bot):
         note(db, role, message)
         guard.progress(role)
         time.sleep(delay)
+
+
+def sweep_finished(db):
+    for p in CACHE.glob("*.media"):
+        if p.is_symlink() or not p.is_file():
+            continue
+        if db.execute("""SELECT 1 FROM jobs WHERE id=? AND state IN ('done','failed')
+                      AND platform!='Архив' AND id NOT IN (SELECT source FROM holds)
+                      AND id NOT IN (SELECT source FROM pending)""", (p.stem,)).fetchone():
+            p.unlink(missing_ok=True)
 
 
 def supervise(script, db, bot, owner):
@@ -847,12 +861,7 @@ def supervise(script, db, bot, owner):
     db.execute("PRAGMA journal_mode=WAL")
     if not MLBB:
         load_batches(db)
-    # Reclaim only files created by this pipeline after a crash.
-    for p in CACHE.glob("*.media"):
-        if db.execute(
-            "SELECT 1 FROM jobs WHERE id=? AND state IN ('done','failed')", (p.stem,)
-        ).fetchone():
-            p.unlink()
+    sweep_finished(db)
     guard.pulse()
     threading.Thread(target=bot.poll, args=(owner,), daemon=True).start()
     children = {}
