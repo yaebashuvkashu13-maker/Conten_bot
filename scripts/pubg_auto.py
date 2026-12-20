@@ -742,9 +742,15 @@ def vk_result(params):
                 grant_type="authorization_code",client_id=VK_APP,redirect_uri=VK_RETURN,code=params["code"],
                 device_id=params["device_id"],state=state,code_verifier=verifier)).json()
             if token.get("access_token") and token.get("state",state)==state:
+                errors={}
                 def call(method,**kw):
-                    return requests.post("https://api.vk.com/method/"+method,timeout=12,allow_redirects=False,
-                        data=dict(access_token=token["access_token"],v="5.199",**kw)).json().get("response")
+                    result=requests.post("https://api.vk.com/method/"+method,timeout=12,allow_redirects=False,
+                        data=dict(access_token=token["access_token"],v="5.199",**kw)).json()
+                    code=(result.get("error") or {}).get("error_code")
+                    if type(code) is int:
+                        errors[method]=code
+                        return None
+                    return result.get("response")
                 perms=call("account.getAppPermissions")
                 group=call("groups.getById",group_ids="234820335",fields="admin_level,is_admin")
                 groups=group.get("groups",[]) if isinstance(group,dict) else group or []
@@ -758,8 +764,22 @@ def vk_result(params):
                     path.replace("vk-session.json")
                     message="ВК · Права video и wall и управление сообществом подтверждены. Публикация пока выключена."
                 else:
-                    message="Вход выполнен. Права video и wall подтверждены — %s. Управление сообществом — %s." % (
-                        "да" if isinstance(perms,int) and perms & 8208 == 8208 else "нет","да" if admin else "нет")
+                    def permission(bit):
+                        if type(perms) is not int:
+                            return "не удалось проверить"
+                        return "да" if perms & bit else "нет"
+                    role="не удалось проверить"
+                    for g in groups:
+                        if g.get("id")==234820335 and not admin:
+                            if type(g.get("admin_level")) is int or g.get("is_admin")==0:
+                                role="нет"
+                    if admin:
+                        role="да"
+                    message=(f"Вход выполнен. Публикация ВК выключена.\n"
+                             f"Видео — {permission(16)}. Стена — {permission(8192)}.\n"
+                             f"Редактор или администратор клуба 234820335 — {role}.")
+                    for method,code in errors.items():
+                        message+=f"\n{method} — ошибка ВК {code}."
     except Exception:
         message="Проверка ВК не завершилась. Запроси новую ссылку через /vk."
     api("sendMessage",json=dict(chat_id=owner,text=message))
