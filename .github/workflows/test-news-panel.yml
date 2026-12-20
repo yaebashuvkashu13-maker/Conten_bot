@@ -17,13 +17,14 @@ jobs:
           ref: 19c6f8d0ff2a8807324b93878d456a5a3ad7b224
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y python3-requests python3-opencv tesseract-ocr-eng tesseract-ocr
+          sudo apt-get install -y tesseract-ocr-eng tesseract-ocr
+          python3 -m pip install requests opencv-python-headless
       - name: Replay bot processing on archived samples
         env:
           TOKEN: ${{ secrets.APIFY_TOKEN }}
           OMP_THREAD_LIMIT: 1
         run: |
-          /usr/bin/python3 -I - <<'PY'
+          python3 -I - <<'PY'
           import sys, os, requests, collections
           sys.excepthook=lambda k,v,t: print("Sample error",k.__name__)
           sys.path.insert(0,"scripts")
@@ -49,6 +50,18 @@ jobs:
                       print("Panel detected",frame.shape[1],y)
                       raw=n.read_panel(frame[y:])
                       if re.search("end season sale",raw,re.I):
+                          h,w=frame[:y].shape
+                          for k,(x1,y1,x2,y2,expected) in enumerate([(.395,.269,.557,.316,"M5PASS"),(.301,.694,.331,.733,"599"),(.46,.717,.502,.756,"899"),(.265,.693,.297,.734,"399"),(.428,.715,.46,.756,"599")]):
+                              cell=frame[int(y1*h):int(y2*h),int(x1*w):int(x2*w)]
+                              ok=[]
+                              for t in (65,85,100,115,130,145,160,175):
+                                  a=(cell>t).astype('uint8')*255
+                                  if k in (1,2):
+                                      line=cv2.morphologyEx(a,cv2.MORPH_OPEN,np.ones((1,int(a.shape[1]*.6)),np.uint8))
+                                      a=cv2.inpaint(a,line,2,cv2.INPAINT_NS)
+                                  val=n.card_line(255-a if k==0 else a,k!=0)
+                                  if expected in val: ok.append(t)
+                              print("Panel tune",k,ok)
                           orig=n.card_line
                           def check(*args):
                               val=orig(*args)
