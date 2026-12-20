@@ -29,6 +29,8 @@ def connect():
             state TEXT DEFAULT 'ready', msg INTEGER UNIQUE, sent_day TEXT, target TEXT);
         CREATE TABLE IF NOT EXISTS edits(
             post INTEGER PRIMARY KEY, prompt INTEGER UNIQUE, photo INTEGER, version INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS schedule(
+            code TEXT PRIMARY KEY, slot INTEGER UNIQUE NOT NULL, body TEXT NOT NULL, file_id TEXT);
         CREATE TABLE IF NOT EXISTS runs(day TEXT PRIMARY KEY, status TEXT);
     """)
     return db
@@ -109,7 +111,7 @@ def used(db):
 
 
 def previews(db, owner, api, channel):
-    slots = LIMIT - used(db) - db.execute(
+    slots = LIMIT - db.execute("SELECT count(*) FROM schedule").fetchone()[0] - db.execute(
         "SELECT count(*) FROM news WHERE state='review' AND target=?", (channel,)).fetchone()[0]
     if slots <= 0:
         return
@@ -220,8 +222,113 @@ def edit_reply(db, msg, owner, api, channel):
     return notify("✅ Описание обновлено. Проверь пост выше и нажми «Опубликовать».")
 
 
+HOURS = (9, 12, 15, 18, 21)
+
+
+def slot_label(slot):
+    return dt.datetime.fromtimestamp(slot, MSK).strftime("🕒 %d.%m в %H:%M МСК")
+
+
+def next_slot(db, now):
+    # Caller holds BEGIN IMMEDIATE. Count both legacy sends and reservations.
+    date = dt.datetime.fromtimestamp(now, MSK).date()
+    while True:
+        midnight = int(dt.datetime.combine(date, dt.time(), MSK).timestamp())
+        occupied = {r[0] for r in db.execute(
+            "SELECT slot FROM schedule WHERE slot>=? AND slot<?", (midnight, midnight+86400))}
+        sent = db.execute("SELECT count(*) FROM news WHERE sent_day=?", (date.isoformat(),)).fetchone()[0]
+        if sent + len(occupied) < LIMIT:
+            for hour in HOURS:
+                slot = midnight + hour * 3600
+                if slot > now and slot not in occupied:
+                    return slot
+        date += dt.timedelta(days=1)
+
+
+def mark(api, owner, post, status, slot=None):
+    rows = [[dict(text=status, callback_data="news:done")]]
+    if slot:
+        rows.append([dict(text="↩️ Снять с очереди", callback_data=f"news:undo:{slot}")])
+    try:
+        api("editMessageReplyMarkup", json=dict(chat_id=owner, message_id=post,
+            reply_markup={"inline_keyboard":rows}))
+    except Exception:
+        logging.warning("News status keyboard unavailable")
+
+
+def unschedule(db, owner, api, channel, post, slot):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT n.code FROM news n JOIN schedule s ON s.code=n.code
+            WHERE n.state='queued' AND n.msg=? AND n.target=? AND s.slot=?""",
+            (post, channel, slot)).fetchone()
+        if not row:
+            return "Запись уже обработана"
+        code = row[0]
+        db.execute("DELETE FROM schedule WHERE code=?", (code,))
+        db.execute("UPDATE news SET state='review' WHERE code=?", (code,))
+        db.execute("""INSERT INTO edits(post,version) VALUES(?,?)
+            ON CONFLICT(post) DO UPDATE SET version=excluded.version,prompt=NULL""", (post,slot))
+    api("editMessageReplyMarkup", json=dict(chat_id=owner, message_id=post,
+        reply_markup=keyboard(code,slot)))
+    return "Снято с очереди"
+
+
+def dispatch(db, owner, api, channel, now):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        item = db.execute("""SELECT s.code,s.slot,s.body,s.file_id,n.msg FROM schedule s
+            JOIN news n ON n.code=s.code WHERE n.state='queued' AND n.target=? AND s.slot<=?
+            ORDER BY slot LIMIT 1""", (channel, now)).fetchone()
+        if not item:
+            return
+        code, slot, body, file_id, post = item
+        today = dt.datetime.fromtimestamp(now, MSK).date().isoformat()
+        sent = db.execute("SELECT count(*) FROM news WHERE sent_day=?", (today,)).fetchone()[0]
+        if now-slot >= 300 or sent >= LIMIT:
+            db.execute("DELETE FROM schedule WHERE code=?", (code,))
+            later = next_slot(db, now)
+            db.execute("INSERT INTO schedule VALUES(?,?,?,?)", (code,later,body,file_id))
+        else:
+            later = None
+            # Reserve before network I/O. Never repeat an ambiguous Telegram send.
+            db.execute("DELETE FROM schedule WHERE code=?", (code,))
+            db.execute("UPDATE news SET state='sending',sent_day=? WHERE code=?", (today,code))
+    if later:
+        mark(api, owner, post, slot_label(later), later)
+        return
+    try:
+        if file_id:
+            api("sendPhoto", json=dict(chat_id=channel, photo=file_id, caption=body))
+        else:
+            api("sendMessage", json=dict(chat_id=channel, text=body))
+    except Exception:
+        mark(api, owner, post, "⚠️ Проверь канал · отправка не подтверждена")
+        api("sendMessage", json=dict(chat_id=owner, text="Проверь канал. Отправка не подтверждена.",
+            reply_parameters={"message_id": post}))
+        return
+    with db:
+        db.execute("UPDATE news SET state='sent' WHERE code=?", (code,))
+    mark(api, owner, post, "✅ Опубликовано")
+
+
+def publisher(owner, api):
+    db = connect()
+    channel = json.loads(CONFIG.read_text())["channel"]
+    logging.info("News scheduler started")
+    while True:
+        try:
+            dispatch(db, owner, api, channel, time.time())
+        except Exception as exc:
+            logging.warning("News scheduler: %s", type(exc).__name__)
+        time.sleep(5)
+
+
 def decide(db, q, owner, api, channel):
     msg = q.get("message", {})
+    undo = re.fullmatch(r"news:undo:([0-9]{10})", q.get("data", ""))
+    if undo and owner > 0 and msg.get("chat", {}).get("id") == q.get("from", {}).get("id") == owner:
+        return unschedule(db, owner, api, channel, msg.get("message_id"), int(undo[1]))
     match = re.fullmatch(r"news:(yes|no|edit):([\w-]{4,40})(?::([0-9]{1,12}))?", q.get("data", ""))
     if (not match or q.get("from", {}).get("id") != owner or
             msg.get("chat", {}).get("id") != owner or owner <= 0):
@@ -241,32 +348,19 @@ def decide(db, q, owner, api, channel):
             current = db.execute("SELECT version FROM edits WHERE post=?", (msg["message_id"],)).fetchone()
             if int(version or 0) != (current[0] if current else 0):
                 return "Проверь обновлённый пост"
-        if action == "yes" and used(db) >= LIMIT:
-            return "Сегодня уже 5 публикаций"
+        slot = None
         if action == "yes":
             footer = f"\n\nИсточник https://www.instagram.com/p/{code}/"
             body = (row[2] or "").removesuffix(footer).rstrip()
             if not body or not row[2].endswith(footer):
                 return "Проверь описание и сохрани его заново"
-        db.execute("UPDATE news SET state=?,sent_day=? WHERE code=?",
-                   ("sending" if action=="yes" else action, day() if action=="yes" else None, code))
-    status = "Отклонено" if action == "no" else "Устарело"
-    if action == "yes":
-        # Persist reservation before the network call. Never retry ambiguous delivery.
-        try:
-            if msg.get("photo"):
-                api("copyMessage", json=dict(chat_id=channel, from_chat_id=owner,
-                    message_id=msg["message_id"], caption=body))
-            else:
-                api("sendMessage", json=dict(chat_id=channel, text=body))
-        except Exception:
-            status = "Проверь канал · отправка не подтверждена"
-        else:
-            with db:
-                db.execute("UPDATE news SET state='sent' WHERE code=?", (code,))
-            status = "✅ Опубликовано"
-    api("editMessageReplyMarkup", json=dict(chat_id=owner, message_id=msg["message_id"],
-        reply_markup={"inline_keyboard":[[dict(text=status, callback_data="news:done")]]}))
+            slot = next_slot(db, time.time())
+            file_id = msg["photo"][-1]["file_id"] if msg.get("photo") else None
+            db.execute("INSERT INTO schedule VALUES(?,?,?,?)", (code, slot, body, file_id))
+            db.execute("UPDATE edits SET prompt=NULL WHERE post=?", (msg["message_id"],))
+        db.execute("UPDATE news SET state=? WHERE code=?", ("queued" if slot else action, code))
+    status = slot_label(slot) if slot else ("Отклонено" if action == "no" else "Устарело")
+    mark(api, owner, msg["message_id"], status, slot)
     return status
 
 
@@ -302,7 +396,7 @@ def loop(owner, api):
     while True:
         try:
             with db:
-                db.execute("DELETE FROM news WHERE created<?", (time.time()-7*86400,))
+                db.execute("DELETE FROM news WHERE state!='queued' AND created<? AND (sent_day IS NULL OR sent_day<date('now','-1 day'))", (time.time()-7*86400,))
                 db.execute("DELETE FROM edits WHERE NOT EXISTS (SELECT 1 FROM news WHERE msg=post)")
                 db.execute("UPDATE news SET state='expired' WHERE created<? AND state IN ('review','ready')",
                            (time.time()-36*3600,))
@@ -323,5 +417,8 @@ def loop(owner, api):
 
 def start(owner, api):
     if CONFIG.exists():
+        if owner > 0:
+            threading.Thread(target=publisher, args=(owner, api), daemon=True).start()
         threading.Thread(target=loop, args=(owner, api), daemon=True).start()
+
 
