@@ -29,6 +29,7 @@ def connect():
             state TEXT DEFAULT 'ready', msg INTEGER UNIQUE, sent_day TEXT, target TEXT);
         CREATE TABLE IF NOT EXISTS edits(
             post INTEGER PRIMARY KEY, prompt INTEGER UNIQUE, photo INTEGER, version INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS missed(code TEXT, slide INTEGER, PRIMARY KEY(code,slide));
         CREATE TABLE IF NOT EXISTS gallery(
             code TEXT PRIMARY KEY, ids TEXT NOT NULL, mask INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS schedule(
@@ -308,26 +309,36 @@ def download_picture(url):
 
 def fetch_picture(url, descriptions=None):
     data=download_picture(url)
+    originals.data=data
+    note=""
     if descriptions is not None:
         try:
             result = adapt_panel(data)
             if result:
                 data, text = result
                 descriptions.append(text)
-                return data, "🇷🇺 Текст перенесён в описание"
+                note="🇷🇺 Текст перенесён в описание · "
         except Exception:
-            return data, "⚠️ Проверь текст на фото"
+            note="⚠️ Проверь текст на фото · "
     try:
-        return clean_image(data)
+        if Path("enable-neural").is_file():
+            result,flag=neural(data)
+        else:
+            result,flag=clean_image(data)
+        return result,note+flag
     except Exception:
         return data, "⚠️ Без проверки"
 
 
 def preview_pictures(urls, owner, api, descriptions=None):
     files = []
+    raw=[]
     for url in urls:
         try:
+            originals.data=None
             files.append(fetch_picture(url, descriptions if not files else None))
+            raw.append(originals.data)
+            originals.data=None
         except Exception:
             logging.warning("News photo unavailable")
     ids = []
@@ -344,6 +355,10 @@ def preview_pictures(urls, owner, api, descriptions=None):
         else:
             messages = api("sendMediaGroup",data=dict(chat_id=owner,media=json.dumps(media)),files=uploads)
         ids.extend(m["photo"][-1]["file_id"] for m in messages)
+    for fid,photo in zip(ids,raw):
+        if photo:
+            PHOTO_DIR.mkdir(exist_ok=True,mode=0o700)
+            photo_path(fid).write_bytes(photo)
     return ids
 
 
@@ -365,6 +380,9 @@ def buttons(db, code, version=0):
         markup["inline_keyboard"][:0] = [keys[i:i+5] for i in range(0,len(keys),5)]
         count = len(selected(ids,mask))
         markup["inline_keyboard"][-1][0]["text"] = f"Опубликовать · {count} фото" if count else "Опубликовать без фото"
+        show=[dict(text=f"🖼 Оригинал {i+1}",callback_data=f"photo:show:{i}:{code}:{version}")
+              for i,fid in enumerate(ids) if photo_path(fid).is_file()]
+        markup["inline_keyboard"][0:0]=[show[i:i+3] for i in range(0,len(show),3)]
     return markup
 
 
@@ -675,7 +693,7 @@ def decide(db, q, owner, api, channel):
 def handle(update, owner, api):
     q = update.get("callback_query", {})
     msg = update.get("message", {})
-    if not q.get("data", "").startswith("news:") and not msg.get("reply_to_message"):
+    if not q.get("data", "").startswith(("news:","photo:")) and not msg.get("reply_to_message"):
         return False
     if not CONFIG.exists():
         return False
@@ -685,7 +703,7 @@ def handle(update, owner, api):
         try:
             if msg:
                 return edit_reply(db, msg, owner, api, channel)
-            status = decide(db, q, owner, api, channel)
+            status = (photo_control if q.get("data","").startswith("photo:") else decide)(db,q,owner,api,channel)
         finally:
             db.close()
         api("answerCallbackQuery", json=dict(callback_query_id=q["id"], text=status))
@@ -710,6 +728,16 @@ def prune_news(db):
                    AND code NOT IN (SELECT code FROM schedule)""")
         db.execute("""DELETE FROM edits WHERE NOT EXISTS (SELECT 1 FROM news n
                    WHERE n.msg=edits.post AND n.state NOT IN ('sent','no','expired'))""")
+
+
+    if PHOTO_DIR.is_dir():
+        keep={photo_path(fid) for (ids,) in db.execute("SELECT ids FROM gallery") for fid in json.loads(ids)}
+        for path in PHOTO_DIR.iterdir():
+            if path not in keep and re.fullmatch("[0-9a-f]{64}",path.name) and path.stat().st_mtime<time.time()-3600:
+                path.unlink(missing_ok=True)
+
+
+originals=threading.local()
 
 
 def loop(owner, api):
@@ -748,6 +776,7 @@ def start(owner, api):
 
 
 def vision(data, sources=()):
+    import subprocess
     import cv2, numpy as np, onnxruntime as rt
     from rapidocr import RapidOCR
     if not hasattr(vision,"ocr"):
@@ -771,7 +800,10 @@ def vision(data, sources=()):
         return bottom,boxes+extra
     bottom,boxes=locate(image)
     # Complement the neural detector with sparse text on bright backgrounds.
-    y2,more=sparse(image)
+    try:
+        y2,more=sparse(image)
+    except (OSError, subprocess.SubprocessError):
+        y2,more=image.shape[0],[]
     bottom=min(bottom,y2)
     mask=np.zeros((h,w),np.uint8)
     for l,t,r,b in boxes+more:
@@ -802,7 +834,10 @@ def vision(data, sources=()):
             roi[m>0]=restored[m>0]
     image=image[:bottom]
     y,boxes=locate(image)
-    y2,more=sparse(image)
+    try:
+        y2,more=sparse(image)
+    except (OSError, subprocess.SubprocessError):
+        y2,more=image.shape[0],[]
     if boxes or more or min(y,y2)<bottom:
         return data,"Осталась метка"
     return cv2.imencode(".jpg",image,[cv2.IMWRITE_JPEG_QUALITY,96])[1].tobytes(),"Обработано"
@@ -842,3 +877,98 @@ def samples():
         if count>=3 or checked>=40:
             break
     print("Pairs delivered",count)
+
+PHOTO_DIR=Path("news-originals")
+VISION="/opt/metro-bot/vision/bin/python"
+photo_lock=threading.Lock()
+
+
+def neural(data):
+    import subprocess
+    with photo_lock:
+        r=subprocess.run([VISION,str(Path(__file__).resolve()),"scan"],input=data,
+                          capture_output=True,timeout=85,check=True)
+    label,sep,result=r.stdout.partition(b"\n")
+    if not sep or not result.startswith(b"\xff\xd8"):
+        raise ValueError("invalid result")
+    return result,label.decode()
+
+
+def photo_path(fid):
+    import hashlib
+    return PHOTO_DIR/hashlib.sha256(fid.encode()).hexdigest()
+
+
+def photo_control(db,q,owner,api,channel):
+    m=re.fullmatch(r"photo:(show|retry|miss|remove):(\d{1,2}):([\w-]{4,40}):(\d+)",q["data"])
+    if not m or owner<=0 or q["from"]["id"]!=owner or q["message"]["chat"]["id"]!=owner:
+        return "Нет доступа"
+    op,i,code,v=m.groups()
+    i=int(i)
+    row=db.execute("""SELECT n.msg,coalesce(e.version,0) FROM news n LEFT JOIN edits e ON e.post=n.msg
+        WHERE code=? AND state='review' AND target=?""",(code,channel)).fetchone()
+    ids,mask=gallery(db,code)
+    if not row or row[1]!=int(v) or i>=len(ids):
+        return "Открой актуальную версию"
+    if op=="remove":
+        if not mask&(1<<i):
+            return "Уже исключено"
+        with db:
+            return toggle(db,owner,api,row[0],code,i,int(v))
+    path=photo_path(ids[i])
+    if not path.is_file():
+        return "Оригинал недоступен"
+    if op=="miss":
+        with db:
+            db.execute("INSERT OR IGNORE INTO missed VALUES(?,?)",(code,i))
+        return "Замечание сохранено"
+    if op=="show":
+        keys=[[dict(text=t,callback_data=f"photo:{a}:{i}:{code}:{v}")] for a,t in
+            (("retry","🧹 Повторить очистку"),("miss","🎯 Пропущен водяной знак"),("remove","❌ Удалить картинку"))]
+        api("sendPhoto",data=dict(chat_id=owner,caption=f"Оригинал №{i+1}",reply_markup=json.dumps(dict(inline_keyboard=keys))),
+            files={"photo":("original.jpg",path.read_bytes(),"image/jpeg")})
+        return "Оригинал"
+    def retry():
+        try:
+            data=path.read_bytes()
+            if i==0:
+                try:
+                    panel=adapt_panel(data)
+                    if panel:
+                        data=panel[0]
+                except Exception:
+                    pass
+            result,label=neural(data)
+            if result==data:
+                api("sendMessage",json=dict(chat_id=owner,text=f"№{i+1} · {label}. Фото оставлено без изменений."))
+                return
+            photo=api("sendPhoto",data=dict(chat_id=owner,caption=f"Новый вариант №{i+1}"),
+                      files={"photo":("result.jpg",result,"image/jpeg")})
+            fid=photo["photo"][-1]["file_id"]
+            conn=connect()
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    current,selected_mask=gallery(conn,code)
+                    if current!=ids or not conn.execute("""SELECT 1 FROM news n LEFT JOIN edits e ON e.post=n.msg
+                        WHERE code=? AND state='review' AND coalesce(e.version,0)=?""",(code,int(v))).fetchone():
+                        raise ValueError("stale")
+                    photo_path(fid).write_bytes(path.read_bytes())
+                    current[i]=fid
+                    conn.execute("UPDATE gallery SET ids=? WHERE code=?",(json.dumps(current),code))
+            finally:
+                conn.close()
+            api("sendMessage",json=dict(chat_id=owner,text=f"Фото №{i+1} заменено в черновике."))
+        except Exception:
+            api("sendMessage",json=dict(chat_id=owner,text="Проверь черновик. Замену подтвердить не удалось."))
+    threading.Thread(target=retry,daemon=True).start()
+    return "Повторная обработка началась"
+
+
+if __name__=="__main__":
+    import sys,contextlib
+    if sys.argv[1:]==["scan"]:
+        with contextlib.redirect_stdout(sys.stderr):
+            raw=sys.stdin.buffer.read()
+            output,flag=vision(raw,json.loads(CONFIG.read_text())["sources"])
+        sys.stdout.buffer.write(flag.encode()+b"\n"+output)
