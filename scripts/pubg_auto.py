@@ -148,7 +148,9 @@ def feedback(db, update, owner):
 
 
 def poll(owner):
+    import mlbb_news
     db = connect()
+    mlbb_news.start(owner, api)
     next_allowed = 0
     while True:
         try:
@@ -163,6 +165,10 @@ def poll(owner):
                 },
             ):
                 guard.pulse()
+                if mlbb_news.handle(update, owner, api):
+                    with db:
+                        db.execute("UPDATE cursor_state SET offset=?", (update["update_id"] + 1,))
+                    continue
                 pipeline.control(db, sys.modules[__name__], update, owner)
                 ok = feedback(db, update, owner)
                 if guard.request(update, owner) and time.monotonic() >= next_allowed:
