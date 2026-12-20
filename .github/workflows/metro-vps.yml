@@ -45,104 +45,238 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 24f8a1f4efc07528cf7be36c00f4a984dd1e1372 /opt/metro-bot/release"; then
-          dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
-          [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
-          remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
-          python3 -I - <<'PY' | remote "umask 077; cat > $dir/news.json"
-          import json, os, re
-          sources = re.split(r"[,;\s]+", os.environ["NEWS_SOURCES"].strip())
-          channel = os.environ["NEWS_CHANNEL"].strip()
-          token = os.environ["NEWS_TOKEN"].strip()
-          if not (os.environ["ZERNIO"].strip() and token and re.fullmatch(r"@[a-zA-Z0-9_]{5,32}",channel)
-                  and len(set(sources)) == len(sources) == 10
-                  and all(re.fullmatch(r"[a-zA-Z0-9_.]{1,30}",s) for s in sources)):
-              raise SystemExit("Check news configuration")
-          print(json.dumps(dict(zernio=os.environ["ZERNIO"].strip(),token=token, channel=channel, sources=sources)))
-          PY
-          remote "cd $dir && bash -s" <<'UPGRADE'
+          remote 'bash -se' <<'PROVISION'
           set -eu
-          base=/opt/metro-bot
-          app=$base/app/scripts
-          unit=/etc/systemd/system/metro.service
-          "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
-          "$base/venv/bin/python" -m unittest discover -s tests -p test_mlbb_news.py
-          if ! tesseract --list-langs 2>/dev/null | grep -qx rus; then
-            apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus
-          fi
-          tesseract --list-langs | grep -qx eng
-          tesseract --list-langs | grep -qx rus
-          systemd-analyze verify deploy/metro.service
-          files="mlbb_news.py mlbb_mode.py mlbb_kill_banner.py metro_hud.py metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
-          mkdir previous
-          for f in $files; do if test -f "$app/$f"; then cp "$app/$f" previous/; fi; done
-          cp "$unit" previous.service
-          rollback() {
-            if test -f previous.news; then cp -p previous.news /etc/metro-news.json; else unlink /etc/metro-news.json || true; fi
-            install -m644 previous/*.py "$app/"
-            install -m644 previous.service "$unit"
-            systemctl daemon-reload
-            systemctl restart metro
+          cd /opt/arvi-clips
+          bin/pip install -q 'aiohttp>=3.13,<4'
+          curl -fsSL https://registry.npmjs.org/@novnc/novnc/-/novnc-1.7.0.tgz -o nv.tgz
+          echo '32689f18d6abe96bc6530828a6bd0b9ae33bda07c083a6575ed255b5a8f2e903  nv.tgz' | sha256sum -c -
+          mkdir -p novnc
+          tar xzf nv.tgz --strip-components=1 -C novnc --no-same-owner
+          cat >gate.py <<'END'
+          import asyncio as a, os, pwd, secrets, signal, socket, struct, time
+          from aiohttp import web, WSMsgType
+          from pathlib import Path
+          
+          origin='https://arvicontentbot.duckdns.org'
+          ticket=''
+          deadline=0
+          busy=False
+          owner=pwd.getpwnam('metro-bot').pw_uid
+          
+          async def issue(reader,writer):
+              global ticket,deadline
+              try:
+                  cred=writer.get_extra_info('socket').getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12)
+                  if struct.unpack('3i',cred)[1]!=owner: return
+                  if busy:
+                      writer.write(b'busy\n')
+                  else:
+                      ticket=secrets.token_urlsafe(32)
+                      deadline=time.monotonic()+900
+                      writer.write(ticket.encode()+b'\n')
+                  await writer.drain()
+              finally:
+                  writer.close()
+          
+          async def relay(ws):
+              proc=await a.create_subprocess_exec('/usr/local/bin/arvi-vk-login',
+                  stdin=a.subprocess.PIPE,stdout=a.subprocess.PIPE,stderr=a.subprocess.DEVNULL,start_new_session=True)
+              writer=None
+              tasks=[]
+              try:
+                  async with a.timeout(15):
+                      await proc.stdout.readline()
+                      password=(await proc.stdout.readline()).strip()
+                      if len(password)!=8: return
+                      reader,writer=await a.open_connection('127.0.0.1',5947)
+                      await ws.send_str(password.decode())
+                  async def receive():
+                      async for msg in ws:
+                          if msg.type!=WSMsgType.BINARY: break
+                          writer.write(msg.data)
+                          await writer.drain()
+                  async def send():
+                      while data:=await reader.read(65536):
+                          await ws.send_bytes(data)
+                  tasks=[a.create_task(f()) for f in (receive,send,proc.wait)]
+                  await a.wait(tasks,return_when=a.FIRST_COMPLETED)
+              finally:
+                  if writer: writer.close()
+                  for t in tasks: t.cancel()
+                  await a.gather(*tasks,return_exceptions=True)
+                  if not ws.closed: await ws.close()
+                  if proc.returncode is None:
+                      proc.stdin.write(b'\n')
+                      proc.stdin.close()
+                      try: await a.wait_for(proc.wait(),10)
+                      except TimeoutError:
+                          try: os.killpg(proc.pid,signal.SIGKILL)
+                          except ProcessLookupError: pass
+                          await proc.wait()
+          
+          async def connect(req):
+              global ticket,busy
+              if req.headers.get('Origin')!=origin: raise web.HTTPForbidden()
+              ws=web.WebSocketResponse(heartbeat=25,compress=False,max_msg_size=1048576)
+              await ws.prepare(req)
+              try:
+                  msg=await ws.receive(timeout=6)
+                  remaining=deadline-time.monotonic()
+                  if (busy or remaining<=0 or not ticket or msg.type!=WSMsgType.TEXT or
+                      not secrets.compare_digest(msg.data.encode(),ticket.encode())):
+                      await ws.close(code=4003)
+                      return ws
+                  ticket=''
+                  busy=True
+                  try:
+                      async with a.timeout(remaining): await relay(ws)
+                  finally: busy=False
+              except (TimeoutError,ConnectionError):
+                  await ws.close()
+              return ws
+          
+          async def main():
+              path='/run/arvi-login/issue'
+              server=await a.start_unix_server(issue,path)
+              os.chmod(path,0o666)
+              app=web.Application()
+              app.router.add_get('/desk/ws',connect)
+              app.router.add_get('/desk/',lambda r:web.FileResponse('/opt/arvi-clips/index.html'))
+              app.router.add_static('/desk/lib/','/opt/arvi-clips/novnc')
+              runner=web.AppRunner(app,access_log=None)
+              await runner.setup()
+              await web.TCPSite(runner,'127.0.0.1',18765).start()
+              await server.serve_forever()
+          
+          a.run(main())
+          END
+          cat >index.html <<'END'
+          <!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>Вход в VK · ArVi</title>
+          <style>
+          *{box-sizing:border-box}body{margin:0;background:#101721;color:white;font:16px system-ui;display:flex;flex-direction:column;height:100dvh}
+          main{margin:auto;padding:20px;max-width:440px;line-height:1.55}button{background:#1671e9;color:white;font:inherit;border:0;border-radius:12px;padding:12px}
+          #screen{flex:1;min-height:0}nav{padding:5px;text-align:center}nav button{font-size:14px;padding:9px}
+          input{position:absolute;opacity:0;width:1px;left:1px;top:1px}
+          </style>
+          <main id="box"><h2>Вход в VK</h2><p id="status">Поверни телефон горизонтально. Войди в VK в окне сервера. Сеанс VK сохранится в браузере сервера. Затем нажми «Завершить». Не обновляй страницу.</p><button id="go" hidden>Открыть браузер</button></main>
+          <nav hidden><button id="kbd">Клавиатура</button> <button id="enter">Enter</button> <button id="end">Завершить</button></nav>
+          <div id="screen" hidden></div><input id="keys" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <script type="module">
+          const token=location.hash.slice(1);
+          history.replaceState(null,'','/desk/');
+          const $=s=>document.querySelector(s),go=$('#go'),keys=$('#keys'),screen=$('#screen');
+          const say=t=>$('#status').textContent=t;
+          if(!/^[a-zA-Z0-9_-]{43}$/.test(token))say('Запроси новую ссылку командой /vk в Telegram.');
+          else {
+          const {default:RFB}=await import('./lib/core/rfb.js');
+          go.hidden=false;
+          go.onclick=()=>{
+           go.hidden=true;say('Запускаю браузер…');
+           const ws=new WebSocket('wss://'+location.host+'/desk/ws');
+           let rfb,done=false;
+           ws.onopen=()=>ws.send(token);
+           function finish(){
+             keys.blur();screen.hidden=true;$('#box').hidden=false;$('nav').hidden=true;
+             say(done?'Доступ закрыт. Можно вернуться в Telegram.':'Сеанс завершён или ссылка недействительна. Для повторного входа отправь /vk.');
+           }
+           ws.onclose=finish;
+           ws.onmessage=e=>{
+             if(typeof e.data!=='string')return;
+             screen.hidden=false;$('nav').hidden=false;$('#box').hidden=true;
+             rfb=new RFB(screen,ws,{credentials:{password:e.data}});
+             rfb.scaleViewport=true;
+             rfb.addEventListener('disconnect',finish);
+             $('#end').onclick=()=>{done=true;rfb.disconnect();finish()};
+             $('#kbd').onclick=()=>{keys.value=' ';keys.focus()};
+             $('#enter').onclick=()=>rfb.sendKey(0xff0d,'Enter');
+             keys.oninput=()=>{
+               if(!keys.value)rfb.sendKey(0xff08,'Backspace');
+               for(const ch of keys.value.slice(1)){
+                 const c=ch.codePointAt(0);rfb.sendKey(c<256?c:0x1000000+c);
+               }
+               keys.value=' ';
+             };
+           };
+          };
           }
-          if test -f /etc/metro-news.json; then cp -p /etc/metro-news.json previous.news; fi
-          trap rollback ERR
-          systemctl stop metro
-          "$base/venv/bin/python" - <<'PY'
-          import sqlite3
-          with sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True) as db:
-              db.backup(sqlite3.connect("previous/state.sqlite3"))
-          PY
-          install -d -o root -g metro-bot -m750 "$base/app/history-input"
-          install -m640 -g metro-bot archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json "$base/app/history-input/"
-          for f in $files; do install -m644 "scripts/$f" "$app/"; done
-          install -o root -g metro-bot -m640 news.json /etc/metro-news.json
-          unlink news.json
-          install -m644 deploy/metro.service "$unit"
+          </script></html>
+          END
+          cat >unit <<'END'
+          [Unit]
+          Description=ArVi temporary VK login
+          After=network.target
+          [Service]
+          User=arvi-clips
+          WorkingDirectory=/var/lib/arvi-clips
+          RuntimeDirectory=arvi-login
+          RuntimeDirectoryMode=0711
+          ExecStart=/opt/arvi-clips/bin/python /opt/arvi-clips/gate.py
+          Restart=on-failure
+          PrivateTmp=true
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          ReadWritePaths=/var/lib/arvi-clips
+          UMask=0077
+          [Install]
+          WantedBy=multi-user.target
+          END
+          install -m644 unit /etc/systemd/system/arvi-login.service
           systemctl daemon-reload
-          systemctl restart metro
-          sleep 18
-          systemctl is-active --quiet metro
-          systemctl show metro -p WatchdogUSec -p NRestarts
-          invocation=$(systemctl show metro -p InvocationID --value)
-          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'Metro worker started'
-          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News moderation started'
-          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News editor updated=' || true
-          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News scheduler started'
-          pid=$(systemctl show metro -p MainPID --value)
-          test "$(ps --ppid "$pid" -o comm= | grep -c '^python')" -eq 4
-          "$base/venv/bin/python" - <<'PY'
-          import sqlite3
-          db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
-          assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
-          print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
-          PY
-          echo 24f8a1f4efc07528cf7be36c00f4a984dd1e1372 > "$base/release"
-          trap - ERR
-          if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
-            echo "Probe button failed"
-            exit 1
+          systemctl enable arvi-login
+          systemctl restart arvi-login
+          cd /etc/caddy
+          if ! grep -q 'handle /desk/' Caddyfile; then
+          grep -q 'handle /vk/callback' Caddyfile
+          sed '/handle \/vk\/callback/i\    handle /desk/* {\n        header Cache-Control "no-store"\n        header Referrer-Policy "no-referrer"\n        header X-Frame-Options "DENY"\n        reverse_proxy 127.0.0.1:18765\n    }' Caddyfile >metro-next
+          caddy validate --config metro-next --adapter caddyfile
+          install -m644 metro-next Caddyfile
+          systemctl reload caddy
           fi
-          echo "Probe button accepted"
-          UPGRADE
-          fi
-          remote 'systemctl is-active metro && systemctl show metro -p NRestarts -p SubState'
-          remote 'cd /var/lib/metro-bot && df -h . && free -m && du -sh *cache *queue news.sqlite3; du -sh . 2>/dev/null || true'
-          for attempt in 1; do
-            result=$(remote 'cd /var/lib/metro-bot && python3 -' <<'PY'
-          import sqlite3
-          db=sqlite3.connect("file:news.sqlite3?mode=ro",uri=True)
-          video=sqlite3.connect("file:mlbb-only.sqlite3?mode=ro",uri=True)
-          print("Videos",video.execute("select state,count(*) from jobs group by state").fetchall(),"pending",video.execute("select count(*) from pending").fetchone()[0],"reviews",video.execute("select count(*) from reels").fetchone()[0])
-          print("Channel filter",video.execute("SELECT value FROM ml_state WHERE name='channel_review_v1'").fetchone(),"blocked",video.execute("SELECT count(*) FROM jobs WHERE error='channel blocked'").fetchone()[0])
-          row=db.execute("select status from runs order by day desc limit 1").fetchone()
-          if row:
-              print("News:",row[0],"reviews:",db.execute("select count(*) from news where state='review'").fetchone()[0])
+          sleep 2
+          set -eu
+          cd /var/lib/arvi-clips
+          systemctl is-active arvi-login
+          test "$(curl -s -o /dev/null -w '%{http_code}' https://arvicontentbot.duckdns.org/desk/ws)" = 403
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          import subprocess
+          from playwright.sync_api import sync_playwright
+          import os
+          with sync_playwright() as p:
+              browser=p.firefox.launch()
+              tab=browser.new_page()
+              tab.on("pageerror",lambda e: print("JS error",e.name))
+              url="https://arvicontentbot.duckdns.org/desk/"
+              tab.goto(url)
+              assert tab.locator("#go").is_hidden()
+              print("Landing page OK")
+              browser.close()
           PY
-          )
-            echo "$result"
-            if [[ "$result" == *received=* && "$result" != *"reviews: 0" ]]; then break; fi
-            if [[ "$result" == *error* || "$result" == *free_limit* || "$result" == *selected=0* ]]; then break; fi
-            sleep 10
-          done
-          remote 'if test -s /var/lib/metro-bot/vk-session.json; then echo VK-session-present; else echo VK-session-absent; fi'
+          token=$(runuser -u metro-bot -- python3 -c 'import socket;s=socket.socket(socket.AF_UNIX);s.connect("/run/arvi-login/issue");print(s.recv(128).decode().strip())')
+          test "${#token}" = 43
+          echo "$token" | runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python -c '
+          import sys
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              browser=p.firefox.launch()
+              url="https://arvicontentbot.duckdns.org/desk/#"+sys.stdin.readline().strip()
+              tab=browser.new_page()
+              tab.on("pageerror",lambda e:print("JS error",e.name))
+              tab.goto(url)
+              tab.click("#go",timeout=10000)
+              tab.wait_for_selector("canvas",timeout=15000)
+              tab.wait_for_timeout(4000)
+              assert tab.locator("canvas").is_visible()
+              print("Desktop connected")
+              again=browser.new_page()
+              again.goto(url)
+              again.click("#go")
+              again.wait_for_function("document.querySelector(\"#status\").innerText.includes(\"недействительна\")",timeout=5000)
+              print("Replay denied")
+              tab.click("#end")
+              tab.wait_for_timeout(4000)
+              browser.close()
+          ' 2>/dev/null
+          PROVISION
