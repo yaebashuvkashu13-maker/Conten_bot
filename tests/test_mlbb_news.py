@@ -31,11 +31,25 @@ class Review(unittest.TestCase):
         self.decide()
         self.api.assert_not_called()
 
+    def slot(self):
+        return self.db.execute("SELECT slot FROM schedule").fetchone()[0]
+
+    def publish(self):
+        self.api.reset_mock()
+        n.dispatch(self.db,7,self.api,self.target,self.slot())
+
     def test_repeat(self):
         self.decide()
         self.decide()
+        self.assertEqual(n.used(self.db),0)
+        self.assertEqual(self.api.call_count,1)
+        self.assertEqual(self.api.call_args.args[0],"editMessageReplyMarkup")
+        slot = self.slot()
+        n.dispatch(self.db,7,self.api,self.target,slot-1)
+        self.publish()
+        n.dispatch(self.db,7,self.api,self.target,slot+1)
         self.assertEqual([x.args[0] for x in self.api.call_args_list],["sendMessage","editMessageReplyMarkup"])
-        self.assertEqual(n.used(self.db),1)
+        self.assertEqual(self.db.execute("SELECT state FROM news").fetchone()[0],"sent")
 
     def test_no(self):
         self.q["data"]="news:no:abcd"
@@ -44,17 +58,39 @@ class Review(unittest.TestCase):
         self.assertEqual(n.used(self.db),0)
 
     def test_fail_closed(self):
-        self.api.side_effect=[TimeoutError(),None]
         self.decide()
-        self.decide()
-        self.assertEqual(self.api.call_count,2)
+        slot = self.slot()
+        self.api.side_effect=[TimeoutError(),None,None]
+        self.publish()
+        n.dispatch(self.db,7,self.api,self.target,slot+10)
+        self.assertEqual(self.api.call_count,3)
 
     def test_limit(self):
+        now=dt.datetime(2026,12,31,8,tzinfo=n.MSK)
         for i in range(5):
-            self.db.execute("INSERT INTO news(code,sent_day) VALUES(?,?)",(str(i),n.day()))
-        self.db.commit()
+            self.db.execute("INSERT INTO news(code,sent_day) VALUES(?,?)",(str(i),"2026-12-31"))
+        self.assertEqual(n.next_slot(self.db,now.timestamp()), (now+dt.timedelta(hours=25)).timestamp())
+
+    def test_slots(self):
+        now=dt.datetime(2026,12,31,18,30,tzinfo=n.MSK)
+        first=n.next_slot(self.db,now.timestamp())
+        self.assertEqual(n.slot_label(first),"🕒 31.12 в 21:00 МСК")
+        self.db.execute("INSERT INTO schedule VALUES('test',?,'body',NULL)",(first,))
+        self.assertEqual(n.slot_label(n.next_slot(self.db,now.timestamp())),"🕒 01.01 в 09:00 МСК")
+
+    def test_cancel_slot(self):
         self.decide()
-        self.api.assert_not_called()
+        self.q["data"]="news:undo:"+str(self.slot())
+        self.decide()
+        self.assertEqual(self.db.execute("SELECT state FROM news").fetchone()[0],"review")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM schedule").fetchone()[0],0)
+
+    def test_late(self):
+        self.decide()
+        slot=self.slot()
+        n.dispatch(self.db,7,self.api,self.target,slot+301)
+        self.assertGreater(self.slot(),slot+301)
+        self.assertTrue(all(c.args[0]=="editMessageReplyMarkup" for c in self.api.call_args_list))
 
     def test_dedup(self):
         self.assertEqual(n.ingest(self.db,dict(self.row,shortCode="efgh")),0)
@@ -75,7 +111,7 @@ class Review(unittest.TestCase):
         self.api.return_value = {"message_id": 99}
         self.q["data"] = "news:edit:abcd"
         if photo:
-            self.q["message"]["photo"] = [{}]
+            self.q["message"]["photo"] = [{"file_id":"pic"}]
         self.decide()
         self.assertTrue(self.api.call_args.kwargs["json"]["reply_markup"]["force_reply"])
         self.api.reset_mock()
@@ -98,18 +134,19 @@ class Review(unittest.TestCase):
         self.assertIn("Проверь", self.decide())
         self.q["data"]=args.kwargs["json"]["reply_markup"]["inline_keyboard"][1][0]["callback_data"]
         self.decide()
-        self.assertEqual(n.used(self.db), 1)
+        self.publish()
 
         sent = self.api.call_args_list[-2]
-        self.assertEqual(sent.args[0], "copyMessage")
+        self.assertEqual(sent.args[0], "sendPhoto")
         self.assertEqual(sent.kwargs["json"]["caption"], "Новый облик")
 
     def test_original_photo(self):
-        self.q["message"]["photo"] = [{}]
+        self.q["message"]["photo"] = [{"file_id":"pic"}]
         self.decide()
+        self.publish()
         sent = self.api.call_args_list[0].kwargs["json"]
         self.assertEqual(sent["caption"], "⚡ Mobile Legends\n\n" + self.row["caption"])
-        self.assertEqual(sent["message_id"], 8)
+        self.assertEqual(sent["photo"], "pic")
 
     def test_text(self):
         n.upgrade_buttons(self.db, 7, self.api, self.target)
@@ -121,6 +158,7 @@ class Review(unittest.TestCase):
 
         self.q["data"]="news:yes:abcd:99"
         self.decide()
+        self.publish()
         sent = self.api.call_args_list[-2]
         self.assertEqual(sent.args[0], "sendMessage")
         self.assertEqual(sent.kwargs["json"], {"chat_id": self.target, "text": "Правка"})
@@ -139,3 +177,4 @@ class Review(unittest.TestCase):
         self.api.reset_mock()
         self.reply("Правка")
         self.assertEqual(self.api.call_args.args[0],"sendMessage")
+
