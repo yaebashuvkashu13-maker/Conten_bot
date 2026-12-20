@@ -228,6 +228,7 @@ def deliver(db, owner):
         rows = db.execute("""
         SELECT * FROM pending WHERE source=(
           SELECT p.source FROM pending p JOIN jobs j ON j.id=p.source
+          JOIN ml_dates dates ON dates.id=p.source AND dates.uploaded>='20260101'
           WHERE p.source NOT IN (SELECT source FROM holds)
           AND p.source NOT IN (SELECT source FROM rejected_recordings)
           GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed')
