@@ -46,6 +46,10 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Busy|VK*) echo "::notice::$line";; esac; done
+          set -eu
+          umask 077
+          if ! test -f /etc/metro-sources.key; then openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out /etc/metro-sources.key 2>/dev/null; fi
+          echo "VK pub $(openssl pkey -in /etc/metro-sources.key -pubout -outform DER|base64 -w0)"
           cd /var/lib/metro-bot
           runuser -u metro-bot -- env PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python - <<'PY'
           import mlbb_news as n,json,collections,re
@@ -53,17 +57,21 @@ jobs:
           db=n.connect()
           runs=n.apify(cfg,'acts/apify~instagram-post-scraper/runs?desc=1&limit=5&status=SUCCEEDED')['data']['items']
           a=collections.Counter()
+          seen=set(); empty=collections.Counter()
           for r in runs:
            rows=n.apify(cfg,'datasets/'+r['defaultDatasetId']+'/items?limit=50')
            counts=collections.Counter()
            for row in rows:
             for name in list(row.get('mentions') or [])+[t.get("username","") for t in (row.get("taggedUsers") or [])]+re.findall(r'@([a-zA-Z0-9._]+)',row.get('caption') or ''):
              if type(name)==str and name.lower() not in cfg['sources']:a[name.lower()]+=1
+            if row.get("shortCode"):seen.add(row["shortCode"])
+            else:empty.update([str(row.get("error","other")) if re.fullmatch("[a-z_]{1,30}",str(row.get("error"))) else "unknown"])
             if not row.get('shortCode') or not row.get('timestamp'):counts['no_post']+=1
             elif db.execute('select 1 from news where code=?',(row['shortCode'],)).fetchone():counts['in_db']+=1
             elif n.NO_CODES.search(row.get('caption') or '') or n.PROMOTION.search(row.get('caption') or ''):counts['promotion']+=1
             else:counts['other']+=1
            print('VK data',len(rows),counts,len(set(x.get("ownerUsername") for x in rows if x.get("ownerUsername"))))
+          print("VK unique",len(seen),empty)
           print('VK potential',len(a),sum(bool(re.search('mlbb|mobilelegends|mlb|leak',x)) for x in a))
           print('VK DB',db.execute("select state,count(*),count(msg) from news where code not glob 'TG_*' group by state").fetchall())
           PY
