@@ -50,7 +50,7 @@ def apify(config, path, **kwargs):
     return response.json()
 
 
-def collect(config, db):
+def collect(config, db, extra=False):
     plan = apify(config, "users/me")["data"]["plan"]
     limits = apify(config, "users/me/limits")["data"]
     if (float(plan["monthlyBasePriceUsd"]) != 0 or
@@ -58,8 +58,13 @@ def collect(config, db):
             - float(limits["current"]["monthlyUsageUsd"]) < .20):
         return "free_limit"
     with db:
-        if not db.execute("INSERT OR IGNORE INTO runs VALUES(?, 'started')", (day(),)).rowcount:
+        db.execute("CREATE TABLE IF NOT EXISTS ig_refresh(id INTEGER PRIMARY KEY,stamp REAL)")
+        now=time.time()
+        if extra and db.execute("SELECT 1 FROM ig_refresh WHERE stamp>?",(now-3600,)).fetchone():
+            return "recent"
+        if not extra and not db.execute("INSERT OR IGNORE INTO runs VALUES(?, 'started')", (day(),)).rowcount:
             return "already"
+        db.execute("INSERT OR REPLACE INTO ig_refresh VALUES(1,?)",(now,))
     rows = apify(config, "acts/apify~instagram-post-scraper/run-sync-get-dataset-items",
         params={"maxTotalChargeUsd": "0.15", "timeout": 220, "limit": 50},
         json={"username": config["sources"], "resultsLimit": max(1,50//max(1,len(config["sources"]))), "skipPinnedPosts": True,
@@ -560,15 +565,15 @@ def toggle(db, owner, api, post, code, index, version):
     return "Фото возвращено" if mask & (1<<index) else "Фото исключено"
 
 
-def previews(db, owner, api, channel, manual=False):
+def previews(db, owner, api, channel, manual=False, instagram=False):
     slots = LIMIT - db.execute("SELECT count(*) FROM schedule").fetchone()[0] - db.execute(
         "SELECT count(*) FROM news WHERE state='review' AND target=?", (channel,)).fetchone()[0]
-    if manual: slots=5
+    if manual or instagram: slots=5
     if slots <= 0:
         return 0
     sent=0
     for code, title, photo, saved in db.execute(
-            "SELECT code,title,photo,text FROM news WHERE state='ready' AND code NOT GLOB 'TG_tspiritmlbb_*' AND code NOT GLOB 'TG_mlbb_[0-9]*' AND code NOT GLOB 'TG_team_yandex_mlbb_*' AND (?=0 OR (code GLOB 'TG_*' AND created>=?)) ORDER BY created DESC",(manual,time.time()-86400)).fetchall():
+            "SELECT code,title,photo,text FROM news WHERE state='ready' AND code NOT GLOB 'TG_tspiritmlbb_*' AND code NOT GLOB 'TG_mlbb_[0-9]*' AND code NOT GLOB 'TG_team_yandex_mlbb_*' AND (?=0 OR ((code GLOB 'TG_*')=? AND created>=?)) ORDER BY created DESC",(manual or instagram,not instagram,time.time()-86400)).fetchall():
         try:
             if NO_CODES.search(title): continue
             body = saved or render(title, code)
@@ -858,7 +863,29 @@ def decide(db, q, owner, api, channel):
 
 
 MORE = threading.Event()
-MENU = [('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+IG_MORE = threading.Event()
+WAKE = threading.Event()
+
+
+def instagram_batch(db,owner,api,config):
+    def show():
+        return previews(db,owner,api,config["channel"],instagram=True)
+    if show(): return
+    status=collect(config,db,extra=True)
+    if status=="free_limit":
+        note="Новых постов в запасе нет. Сбор остановлен, чтобы остаться на бесплатном тарифе Apify."
+    elif status=="recent":
+        stamp=db.execute("SELECT stamp FROM ig_refresh WHERE id=1").fetchone()[0]
+        note=dt.datetime.fromtimestamp(stamp+3600,MSK).strftime("Новых постов в запасе нет. Повтори сбор после %H:%M МСК.")
+    else:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS ig_extra(day TEXT PRIMARY KEY,status TEXT)")
+            db.execute("INSERT OR REPLACE INTO ig_extra VALUES(?,?)",(day(),status))
+        if show(): return
+        note="Свежих новостей Instagram для показа нет. Проверь /report."
+    api("sendMessage",json=dict(chat_id=owner,text=note))
+
+MENU = [('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
         ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
 
 
@@ -875,6 +902,7 @@ def configure_menu(owner,api):
         api("setChatMenuButton",json=dict(chat_id=owner,menu_button=dict(type="commands")))
         with db:
             db.execute("CREATE TABLE IF NOT EXISTS menu_setup(version INTEGER PRIMARY KEY)")
+            db.execute("INSERT OR IGNORE INTO menu_setup VALUES(2)")
             if db.execute("INSERT OR IGNORE INTO menu_setup VALUES(1)").rowcount:
                 api("sendMessage",json=dict(chat_id=owner,text="Команды теперь в меню. Нажми «Ещё новости», чтобы получить до пяти свежих постов из Telegram.",reply_markup=dict(remove_keyboard=True),disable_notification=True))
     except Exception as exc:
@@ -887,7 +915,7 @@ def handle(update, owner, api):
     q = update.get("callback_query", {})
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
-    if cmd and cmd[0] in ("/analytics","/tgnews","/tgadd","/report","/more_news") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+    if cmd and cmd[0] in ("/analytics","/tgnews","/tgadd","/report","/more_news","/more_ig") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
         db=connect()
         try:
             tg_schema(db)
@@ -897,9 +925,16 @@ def handle(update, owner, api):
                 finally: v.close()
                 api("sendMessage",json=dict(chat_id=owner,text=body))
                 return True
+            if cmd[0]=="/more_ig":
+                busy=IG_MORE.is_set()
+                IG_MORE.set()
+                WAKE.set()
+                api("sendMessage",json=dict(chat_id=owner,text="Уже проверяю Instagram." if busy else "Ищу до 5 свежих новостей из Instagram…"))
+                return True
             if cmd[0]=="/more_news":
                 busy=MORE.is_set()
                 MORE.set()
+                WAKE.set()
                 api("sendMessage",json=dict(chat_id=owner,text="Уже проверяю каналы." if busy else "Ищу свежие новости в Telegram…",reply_markup=dict(remove_keyboard=True)))
                 return True
             if cmd[0]=="/tgadd" and len(cmd)==2:
@@ -977,7 +1012,15 @@ def loop(owner, api):
                 with db:
                     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?)", (today, result))
                 logging.info("News collection %s", result)
-            if MORE.is_set():
+            if IG_MORE.is_set():
+                try:
+                    instagram_batch(db,owner,api,config)
+                except Exception as exc:
+                    logging.warning("Instagram request %s",type(exc).__name__)
+                    api("sendMessage",json=dict(chat_id=owner,text="Не удалось завершить подборку Instagram. Попробуй позже."))
+                finally:
+                    IG_MORE.clear()
+            elif MORE.is_set():
                 try:
                     checked=scan_tg(db,config["channel"],manual=True)
                     sent=previews(db,owner,api,config["channel"],manual=True)
@@ -991,7 +1034,9 @@ def loop(owner, api):
                 previews(db, owner, api, config["channel"])
         except Exception as exc:
             logging.warning("News worker: %s", type(exc).__name__)
-        MORE.wait(60)
+            time.sleep(5)
+        if not (MORE.is_set() or IG_MORE.is_set()): WAKE.wait(60)
+        WAKE.clear()
 
 
 
@@ -1179,6 +1224,11 @@ def report(db):
     lines.append('Новости на проверке · %d, в расписании · %d' % (
         db.execute("SELECT count(*) FROM news WHERE state='review'").fetchone()[0],
         db.execute("SELECT count(*) FROM schedule").fetchone()[0]))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='ig_extra'").fetchone():
+        extra=db.execute("SELECT status FROM ig_extra WHERE day=?",(day(),)).fetchone()
+        if extra:
+            nums=dict(re.findall(r'(\w+)=(\d+)',extra[0]))
+            lines.append(f"Instagram по кнопке · последний сбор · в базу {nums['selected']}, повторов {nums['duplicate']}, отсеяно {nums['filtered']}, пустых {nums['empty']}")
     v=video_db()
     try:
         stock=v.execute("""SELECT coalesce(sum(n),0) FROM (SELECT (count(*)+2)/3 n FROM pending p
