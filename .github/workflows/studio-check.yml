@@ -3,6 +3,7 @@ on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -18,7 +19,8 @@ jobs:
           ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
       - name: Prepare SSH client
         run: |
-          which sshpass || sudo apt-get install -y sshpass
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
       - name: Verify server and install
         shell: bash
         env:
@@ -39,36 +41,21 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          test -e /var/lib/arvi-clips/tt-posted-1000000067
-          runuser -u metro-bot -- python3 - <<'PY'
-          import sqlite3
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True)
-          with db:
-              db.execute("update tiktok_queue set state='submitted' where id=1000000067 and state='check'")
-              assert db.execute('select state from tiktok_queue where id=1000000067').fetchone()==('submitted',)
-          print('Studio recorded')
-          PY
-          cd /var/lib/arvi-clips
-          :
+          cd /tmp
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
-          import re,time
+          from urllib.parse import urlsplit
           with sync_playwright() as p:
-              c=p.firefox.launch_persistent_context('tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
               try:
-                  page=c.new_page()
-                  page.goto('https://www.tiktok.com/tiktokstudio/content',wait_until='domcontentloaded',timeout=45000)
-                  page.wait_for_timeout(10000)
-                  for f in page.frames:
-                      for a in f.locator('a[href*="7721839291797736711"]').all()[:1]:
-                          row=a.locator("xpath=ancestor::div[string-length(normalize-space(.))>50][1]").first
-                          if row.count():print("Studio status",[w for w in ["everyone","under review","private","processing","public"] if w in row.inner_text().lower()])
-                      text=f.locator('body').inner_text().lower()
-                      print('Studio content', [s for s in ['processing','under review','published','public','everyone','private','just now','minutes ago','mlbb'] if s in text])
-                      for link in f.locator('a[href*="/video/"]').all()[:5]:
-                          m=re.search(r'/video/(\d{17,21})',link.get_attribute('href') or '')
-                          if m and abs(time.time()-(int(m[1])>>32))<1800:print('Studio recent',m[1])
-              finally:c.close()
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
           PY
           PROVISION
