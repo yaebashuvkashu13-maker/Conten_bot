@@ -76,7 +76,7 @@ jobs:
                       print('VK labels',[s for s in ['Описание','Mlbb нарезки','Автор','На стене','стен','профил','ошиб','Загрузка','обработ','поделиться','лент','Сообщество','Опубликовать','пост','Далее','недоступ','формат','не удалось','ограничен','обложк','Видимость','Загружено'] if s.lower() in tab.locator('body').inner_text().lower()])
                       print('VK buttons',tab.evaluate("""()=>[...document.querySelectorAll('button,[role=button],label')].filter(e=>e.getClientRects().length&&/далее|загруз|опубликов|стен|показать|клип|поделить|сохранить|продолж|добавить|готово|отмен|обложк|профил/i.test(e.innerText)&&e.innerText.length<60).map(e=>[e.innerText,e.disabled])"""))
                       print('VK fields',tab.evaluate("""()=>[...document.querySelectorAll('input,textarea,[contenteditable=true],[role=switch]')].filter(e=>e.getClientRects().length).map(e=>[e.tagName,e.type,e.placeholder,e.checked,e.getAttribute("aria-checked")]).slice(-12)"""))
-                  inspect()
+                  # Editor ready
                   assert Path("trial-dec21.id").read_text().strip()=="1000000049"
                   assert not before
                   field=tab.get_by_placeholder('О чём ваш клип?')
@@ -84,17 +84,17 @@ jobs:
                   import os
                   field.fill(os.environ["CAPTION"]+" #MLBB #MobileLegends")
                   rows=tab.locator('input[type=checkbox]:visible')
-                  share=False
+                  share=0
                   for row in rows.all():
                       label=row.evaluate("""e=>{for(let p=e.parentElement;p;p=p.parentElement){if(p.innerText?.trim())return p.innerText.trim().slice(0,90)}return ''}""")
                       print("VK option",repr(label))
-                      if re.search('лент|стен|публикаци.*сообществ|запись|пост в',label,re.I) and not re.search('рекоменд',label,re.I):
-                          if row.is_checked(): row.evaluate("e=>e.click()")
+                      if "истории" in label or "главной сообщества" in label:
+                          if row.is_checked(): row.evaluate("e=>e.click()"); tab.wait_for_timeout(500)
                           assert not row.is_checked()
-                          share=True
-                  if not share: raise ValueError('unknown share')
+                          share+=1
+                  assert share==2
                   assert 'mlbb нарезки' in tab.locator('body').inner_text().lower()
-                  assert tab.get_by_text('Сейчас',exact=True).count()>0
+                  assert "Сейчас" in tab.locator("body").inner_text()
                   awaitable=tab.get_by_role('button',name='Опубликовать',exact=True)
                   assert awaitable.count()==1
                   awaitable.click(trial=True,timeout=20000)
