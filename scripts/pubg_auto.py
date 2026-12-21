@@ -60,6 +60,7 @@ def connect():
     CREATE TABLE IF NOT EXISTS pending(source TEXT,file TEXT PRIMARY KEY,start REAL,end REAL,features TEXT);
     CREATE TABLE IF NOT EXISTS reels(id INTEGER PRIMARY KEY,msg INTEGER UNIQUE,state TEXT,
         title TEXT,slot INTEGER UNIQUE,ref TEXT,cleaned INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS tiktok_queue(id INTEGER PRIMARY KEY,state TEXT DEFAULT 'queued');
     CREATE TABLE IF NOT EXISTS vk_queue(id INTEGER PRIMARY KEY, approved REAL, slot INTEGER, state TEXT DEFAULT 'queued',link TEXT);
     CREATE INDEX IF NOT EXISTS vk_slot ON vk_queue(slot);
     CREATE TABLE IF NOT EXISTS video_length(id INTEGER PRIMARY KEY,seconds REAL);
@@ -161,6 +162,7 @@ def poll(owner):
         with db:
             db.execute("UPDATE reels SET state='check' WHERE state='sending'")
             db.execute("UPDATE vk_queue SET state='check' WHERE state='sending'")
+            db.execute("UPDATE tiktok_queue SET state='check' WHERE state='sending'")
         threading.Thread(target=vk_loop,args=(owner,),daemon=True).start()
         threading.Thread(target=publisher,args=(owner,),daemon=True).start()
     next_allowed = 0
@@ -588,7 +590,7 @@ def choices(key, state, slot=None):
     elif state=="skip":
         items = [("Пропущено","info")]
     elif state=="liked":
-        items = [("Опубликовать · VK + первые 3 в YouTube и Instagram","postvk"),("Пропустить","skip")]
+        items = [("Опубликовать · VK + первые 3 в YouTube, IG и TikTok","postall"),("Пропустить","skip")]
     else:
         items = [("❤️ Весь ролик","like"),("Пропустить ролик","skip")]
     return [dict(text=t,callback_data=f"reel:{a}:{key}") for t,a in items]
@@ -643,12 +645,12 @@ def approve_video(db,k,now):
     return ("queued" if social else "vk_only"),social
 
 
-def vk_send(k,title):
+def vk_send(k,title,platform="vk"):
     import socket
     with socket.socket(socket.AF_UNIX) as sock, (OUT/f"{k}.mp4").open("rb") as media:
         sock.settimeout(330)
         sock.connect("/run/arvi-upload.sock")
-        sock.sendall((json.dumps([k,title])+"\n").encode())
+        sock.sendall((json.dumps([k,title] if platform=="vk" else [k,title,"tiktok"])+"\n").encode())
         sock.sendfile(media)
         sock.shutdown(socket.SHUT_WR)
         return sock.makefile("r").readline(128).strip()
@@ -691,7 +693,7 @@ def vk_loop(owner):
 
 def reel_action(db,q,owner):
     msg=q.get("message",{})
-    m=re.fullmatch(r"reel:(like|skip|publish|postvk|info):(\d+)",q.get("data",""))
+    m=re.fullmatch(r"reel:(like|skip|publish|postvk|postall|info):(\d+)",q.get("data",""))
     if not m or owner<=0 or q["from"]["id"]!=owner or msg["chat"]["id"]!=owner:
         return "Недоступно"
     action,k=m.groups()
@@ -702,9 +704,11 @@ def reel_action(db,q,owner):
             return "Видео не найдено"
         state,slot=row
         if state in ("new","liked"):
-            if action=="postvk" and state=="liked":
+            if action in ("postvk","postall") and state=="liked":
                 if int(k)==1000000049: return "Этот клип уже загружен в VK"
                 state,slot=approve_video(db,k,time.time())
+                if slot and action=="postall":
+                    db.execute("INSERT INTO tiktok_queue(id) VALUES(?)",(k,))
             elif action=="like":
                 state="liked"
             elif action=="skip":
@@ -716,7 +720,7 @@ def reel_action(db,q,owner):
         label=dt.datetime.fromtimestamp(vk[0],MSK).strftime("VK · %d.%m %H:%M МСК")
         rows.append([dict(text=label,callback_data=f"reel:info:{k}")])
         if slot:
-            rows.append([dict(text=dt.datetime.fromtimestamp(slot,MSK).strftime("YouTube + Instagram · %d.%m %H:%M"),callback_data=f"reel:info:{k}")])
+            rows.append([dict(text=dt.datetime.fromtimestamp(slot,MSK).strftime(("YT + IG + TikTok" if db.execute("SELECT 1 FROM tiktok_queue WHERE id=?",(k,)).fetchone() else "YouTube + Instagram")+" · %d.%m %H:%M"),callback_data=f"reel:info:{k}")])
     else:
         rows.append(choices(k,state,slot))
     if rows!=msg["reply_markup"]["inline_keyboard"]:
@@ -782,12 +786,25 @@ def reconcile(db,owner):
             db.execute("UPDATE reels SET state=? WHERE id=?",("published" if done else "check",k))
 
 
+def tiktok_step(db,k,title):
+    with db:
+        if not db.execute("UPDATE tiktok_queue SET state='sending' WHERE id=? AND state='queued'",(k,)).rowcount:
+            return ""
+    try:
+        ok=vk_send(k,title,"tiktok")=="submitted"
+    except Exception:
+        ok=False
+    with db:
+        db.execute("UPDATE tiktok_queue SET state=? WHERE id=?",("submitted" if ok else "check",k))
+    return "\nTikTok · "+("передано на обработку" if ok else "проверь вручную, автоповтор отключён")
+
+
 def publisher(owner):
     next_check=0
     db=sqlite3.connect(DB,timeout=15)
     while True:
         try:
-            for k, in db.execute("SELECT id FROM reels WHERE state IN ('skip','published','vk_done') AND cleaned=0 AND NOT EXISTS (SELECT 1 FROM vk_queue v WHERE v.id=reels.id AND v.state!='published')").fetchall():
+            for k, in db.execute("SELECT id FROM reels WHERE state IN ('skip','published','vk_done') AND cleaned=0 AND NOT EXISTS (SELECT 1 FROM tiktok_queue t WHERE t.id=reels.id AND t.state!='submitted') AND NOT EXISTS (SELECT 1 FROM vk_queue v WHERE v.id=reels.id AND v.state!='published')").fetchall():
                 (OUT/f"{k}.mp4").unlink(missing_ok=True)
                 with db:
                     db.execute("UPDATE reels SET cleaned=1 WHERE id=?", (k,))
@@ -815,6 +832,7 @@ def publisher(owner):
                     ref,state,note=None,"check","⚠️ Проверь Zernio. Отправка не подтверждена, автоматического повтора нет."
                 with db:
                     db.execute("UPDATE reels SET state=?,ref=? WHERE id=?", (state,ref,k))
+                note+=tiktok_step(db,k,title)
                 api("sendMessage",json=dict(chat_id=owner,text=note,reply_parameters=dict(message_id=msg)))
             if time.monotonic()>=next_check:
                 next_check=time.monotonic()+60
