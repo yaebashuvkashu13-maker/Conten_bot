@@ -41,69 +41,46 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
+          cd /var/lib/metro-bot
           umask 077
-          sender=$(mktemp)
-          trap 'rm -f "$sender"' EXIT
-          cat > "$sender" <<'PY'
-          import sys,requests,shlex
-          cfg={}
-          for line in open('/etc/metro-bot.env'):
-              k,_,v=line.strip().partition('=')
-              if k in ('OWNER_ID','BOT_TOKEN'): cfg[k]=shlex.split(v)[0]
-          owner=int(cfg['OWNER_ID'])
-          assert owner>0
-          def send(method,**kw):
-              try:
-                  return requests.post('https://api.telegram.org/bot'+cfg['BOT_TOKEN']+'/'+method,data={'chat_id':owner,**kw.pop('data',{})},timeout=15,**kw).json()['result']
-              except Exception:
-                  raise RuntimeError('Telegram error') from None
-          for line in sys.stdin.buffer:
-              if line.startswith(b'PNG '):
-                  import base64
-                  img=base64.b64decode(line[4:])
-                  import cv2,numpy as np
-                  q=cv2.imdecode(np.frombuffer(img,np.uint8),0)
-                  qr=cv2.QRCodeDetector()
-                  for mode in (cv2.INTER_AREA,cv2.INTER_NEAREST,cv2.INTER_CUBIC):
-                      out=cv2.resize(q,(250,250),interpolation=mode)
-                      if qr.detectAndDecode(out)[0]:break
-                  else: raise RuntimeError('Unreadable QR')
-                  img=cv2.imencode('.png',out)[1].tobytes()
-                  m=send('sendDocument',files={'document':('login.png',img,'image/png')},data={'caption':'QR 250×250. Сохрани файл в галерею. Вход в TikTok через Firefox. Подтверди в TikTok только свой запрос. Не пересылай QR-код.'})
-                  print('Studio delivered',flush=True)
-              elif line.strip() in (b'connected',b'timeout'):
-                  print('Studio',line.decode().strip(),flush=True)
-                  if 'm' in globals():send('deleteMessage',data={'message_id':m['message_id']})
-                  send('sendMessage',data={'text':'TikTok Studio открыта, видео не публиковалось.' if line.strip()==b'connected' else 'Вход в TikTok не подтверждён. Понадобится новый QR-код.'})
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          python3 - "$tmp" <<'PY'
+          import sqlite3,sys,pathlib,shutil
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          for k, in db.execute("select id from reels where state='queued' order by slot"):
+              f=pathlib.Path('social-review')/f'{int(k)}.mp4'
+              if f.is_file() and not f.is_symlink():
+                  shutil.copyfile(f,sys.argv[1]+'/test.mp4')
+                  break
+          else: print('Studio no queued media')
           PY
-          set -o pipefail
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python -u - <<'PY' | /opt/metro-bot/venv/bin/python "$sender"
+          chown arvi-clips "$tmp" "$tmp/test.mp4"
+          cd "$tmp"
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python -u - <<'PY'
           from playwright.sync_api import sync_playwright
-          import base64,re
+          from pathlib import Path
           with sync_playwright() as p:
-              c=p.firefox.launch_persistent_context('/var/lib/arvi-clips/tiktok-profile',headless=True,locale='en-US',accept_downloads=False,device_scale_factor=2)
+              c=p.firefox.launch_persistent_context('/var/lib/arvi-clips/tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
               try:
                   page=c.new_page()
                   page.goto('https://www.tiktok.com/tiktokstudio/upload',wait_until='domcontentloaded',timeout=45000)
-                  page.wait_for_timeout(6000)
-                  def ready():
-                      return any(f.locator('input[type=file]').count() for f in page.frames)
-                  if not ready():
-                      page.get_by_text(re.compile('use qr code',re.I)).first.click(timeout=15000)
-                      page.wait_for_timeout(3500)
-                      for loc in page.locator('canvas,img,svg').all():
-                          b=loc.bounding_box()
-                          if b and 125<=b['width']<=330 and abs(b['width']-b['height'])<6:
-                              print('PNG '+base64.b64encode(page.screenshot(clip=dict(x=b['x']-10,y=b['y']-10,width=b['width']+20,height=b['height']+20))).decode())
-                              break
-                      else:
-                          raise RuntimeError('QR not rendered')
-                      for i in range(90):
-                          page.wait_for_timeout(2000)
-                          if ready():break
-                  print('connected' if ready() else 'timeout')
-              finally:
-                  c.close()
+                  page.wait_for_timeout(9000)
+                  for f in page.frames:
+                      inp=f.locator('input[type=file]')
+                      if not inp.count():continue
+                      print('Studio session restored')
+                      inp.first.set_input_files(str(Path('test.mp4').absolute()))
+                      for i in range(24):
+                          page.wait_for_timeout(3000)
+                          body=f.locator('body').inner_text().lower()
+                          btn=f.get_by_role('button',name='Post',exact=True)
+                          enabled=bool(btn.count() and btn.first.is_enabled())
+                          if enabled or i in (3,12,23):
+                              print('Studio postEnabled',enabled,'caption',f.locator('[contenteditable=true]').count(),[w for w in ['upload complete','uploaded','uploading','failed','error','copyright','checking','checks complete','processing','try again','draft','unsupported','everyone','allow','got it','schedule'] if w in body])
+                          if enabled:break
+                      break
+                  else: print('Studio missing upload form')
+              finally:c.close()
           PY
           PROVISION
