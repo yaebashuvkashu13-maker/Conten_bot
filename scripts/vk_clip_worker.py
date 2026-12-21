@@ -2,12 +2,75 @@ from playwright.sync_api import sync_playwright
 from pathlib import Path
 import re
 import sys,json,fcntl,tempfile,shutil,os
+def tiktok_upload(key,title,source):
+    marker=Path(f"tt-posted-{key}")
+    if marker.exists():return
+    with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
+        shutil.copyfileobj(source,video)
+        video.flush()
+        if not video.tell():return
+        c=p.firefox.launch_persistent_context('tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
+        try:
+            page=c.new_page()
+            page.set_default_timeout(12000)
+            page.goto('https://www.tiktok.com/tiktokstudio/upload',wait_until='domcontentloaded',timeout=45000)
+            for _ in range(25):
+                frame=next((f for f in page.frames if f.locator('input[type=file]').count()),None)
+                if frame:break
+                page.wait_for_timeout(1000)
+            else:return
+            frame.locator('input[type=file]').first.set_input_files(video.name)
+            post=frame.locator('[data-e2e="post_video_button"]')
+            for _ in range(60):
+                page.wait_for_timeout(2000)
+                dialog=frame.locator('[role=dialog]:visible')
+                if dialog.count():
+                    text=dialog.inner_text().lower()
+                    if 'copyright' in text and 'music' in text and 'turn on' in text:
+                        dialog.get_by_role('button',name='Cancel',exact=True).click()
+                        continue
+                    return
+                tip=frame.get_by_text('Got it',exact=True)
+                if tip.count()==1 and tip.is_visible():
+                    tip.click()
+                    continue
+                if post.is_visible() and post.is_enabled() and 'uploaded' in frame.locator('body').inner_text().lower():
+                    break
+            else:return
+            editor=frame.locator('[contenteditable=true]:visible')
+            caption=' '.join(title.split())[:500]
+            editor.click()
+            editor.press('Control+a')
+            page.keyboard.insert_text(caption)
+            page.wait_for_timeout(1500)
+            if ' '.join(editor.inner_text().split())!=caption:return
+            if post.inner_text().strip().lower()!='post':return
+            post.click(trial=True)
+            marker.touch(exist_ok=False)
+            post.click()
+            for _ in range(45):
+                page.wait_for_timeout(1000)
+                if re.match(r'https://www\.tiktok\.com/tiktokstudio/content(?:[/?#]|$)',page.url) or page.get_by_text(re.compile(r'video (?:has been posted|is being processed)',re.I)).count():
+                    print('submitted',flush=True)
+                    break
+        finally:
+            c.close()
+
+
 source=sys.stdin.buffer
 header=source.readline(4096)
 if header==b"probe\n":
     print("ready" if Path("profile").is_dir() else "missing")
     sys.exit()
-key,title=json.loads(header)
+request=json.loads(header)
+if len(request)==3 and request[2]=='tiktok':
+    key,title,_=request
+    if type(key)==int and key>0 and isinstance(title,str) and title.strip():
+        with open('tt.lock','a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            tiktok_upload(key,title,source)
+    sys.exit()
+key,title=request
 if type(key)!=int or key<=0 or not isinstance(title,str) or not title.strip():
     sys.exit(1)
 lock=open("session.lock","a")
