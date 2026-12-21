@@ -74,7 +74,7 @@ def collect(config, db):
 
 
 # Public Telegram previews only. No account session, invites or arbitrary URLs.
-TG_BASE = ('infomlbb','RedMoon_MLBB','cayen_mlb','mlbbcis','mlbbesports','mlbb','team_yandex_mlbb','AuroraMLBB','Aurevia_MLBB')
+TG_BASE = ('infomlbb','RedMoon_MLBB','cayen_mlb','mlbbcis','mlbbesports','AuroraMLBB','Aurevia_MLBB')
 TG_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{2,21}[A-Za-z0-9]')
 NO_CODES = re.compile(r'промо[\s_-]*код|код[ыа]?\s+(?:на наград|активац|обмен)|(?:promo|redeem|redemption|gift|bonus|kode)[\s_-]*(?:code|redeem)|\bredeem\b|cdkey',re.I)
 TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|ставк[аиу]|букмекер|казино|розыгрыш|разыгр|конкурс|реклам|партн[её]р|призов[а-я]* за|скидк|закаж|оплат|подписывай|переходи|покупай|рефераль|пополни|топап|store\b|giveaway|sponsor|top[ -]?up|shop now|join now|#ad\b|realme|1xbet|\.ru\b|\.com\b',re.I)
@@ -102,7 +102,8 @@ def parse_feed(name,html):
     from bs4 import BeautifulSoup
     soup=BeautifulSoup(html,'html.parser',from_encoding='utf-8')
     title=unicodedata.normalize('NFKC',soup.title.get_text(' ')) if soup.title else ''
-    if not re.search(r'mlbb|mobile\s*legends|мобайл\s*легенд',title,re.I):
+    known_blog=name.lower()=='k1son25' and 'Кисона' in title
+    if not known_blog and not re.search(r'mlbb|mobile\s*legends|мобайл\s*легенд',title,re.I):
         raise ValueError('unrelated channel')
     found=set()
     rows=[]
@@ -112,6 +113,10 @@ def parse_feed(name,html):
         stamp=msg.select_one('time[datetime]')
         if not (match and stamp and text): continue
         caption=' '.join(text.get_text(' ',strip=True).split())
+        if name.lower()=='k1son25':
+            if NO_CODES.search(caption) or TG_AD.search(caption) or re.search('стрим|twitch|розыгрыш|донат',caption,re.I):
+                continue
+            caption=re.sub(r'🔵 TG 🔵 ЧАТ 🔵 VK 🔵 YouTube$','',caption).strip()
         if name.lower()=='redmoon_mlbb':
             caption=re.split(r'\s+Выгодно оформить пополнение алмазов',caption,1,flags=re.I)[0]
         if name.lower()=='cayen_mlb':
@@ -158,7 +163,8 @@ def tg_schema(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS tg_sources(name TEXT PRIMARY KEY COLLATE NOCASE, enabled INTEGER, seen REAL);
     CREATE TABLE IF NOT EXISTS tg_checks(bucket INTEGER PRIMARY KEY, checked INTEGER, added INTEGER);
-    DELETE FROM tg_sources WHERE name='tspiritmlbb';
+    INSERT OR IGNORE INTO tg_sources VALUES('k1son25',0,strftime('%s','now'));
+    DELETE FROM tg_sources WHERE name IN ('tspiritmlbb','mlbb','team_yandex_mlbb');
     CREATE TABLE IF NOT EXISTS daily_notes(day TEXT PRIMARY KEY);
     """)
 
@@ -170,7 +176,7 @@ def scan_tg(db, channel, manual=False):
         with db:
             if not db.execute("INSERT OR IGNORE INTO tg_checks VALUES(?,0,0)",(bucket,)).rowcount: return
     active=list(TG_BASE)+[x for x, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
-    skip={"tspiritmlbb"}|{n.lower() for n in active}|{channel.lstrip('@').lower()}
+    skip={"tspiritmlbb","mlbb","team_yandex_mlbb"}|{n.lower() for n in active}|{channel.lstrip('@').lower()}
     added=checked=0
     candidates=set()
     for name in active:
@@ -180,10 +186,10 @@ def scan_tg(db, channel, manual=False):
             checked+=1
             candidates.update(others-skip)
             for row in reversed(rows):
-                if name.lower() in ('mlbbesports','auroramlbb','aurevia_mlbb','team_yandex_mlbb') and not re.search('скин|облик|патч|бафф|нерф|обновлен',row['caption'],re.I):
+                if name.lower() in ('mlbbesports','auroramlbb','aurevia_mlbb') and not re.search('скин|облик|патч|бафф|нерф|обновлен',row['caption'],re.I):
                     count=db.execute("""SELECT count(*) FROM news WHERE created>? AND
                         (code GLOB 'TG_mlbbesports_*' OR code GLOB 'TG_auroramlbb_*'
-                        OR code GLOB 'TG_aurevia_mlbb_*' OR code GLOB 'TG_team_yandex_mlbb_*')""",(time.time()-86400,)).fetchone()[0]
+                        OR code GLOB 'TG_aurevia_mlbb_*')""",(time.time()-86400,)).fetchone()[0]
                     if count>=2: continue
                 added+=ingest(db,row)
         except Exception as exc:
@@ -555,7 +561,7 @@ def previews(db, owner, api, channel, manual=False):
         return 0
     sent=0
     for code, title, photo, saved in db.execute(
-            "SELECT code,title,photo,text FROM news WHERE state='ready' AND code NOT GLOB 'TG_tspiritmlbb_*' AND (?=0 OR (code GLOB 'TG_*' AND created>=?)) ORDER BY created DESC",(manual,time.time()-86400)).fetchall():
+            "SELECT code,title,photo,text FROM news WHERE state='ready' AND code NOT GLOB 'TG_tspiritmlbb_*' AND code NOT GLOB 'TG_mlbb_[0-9]*' AND code NOT GLOB 'TG_team_yandex_mlbb_*' AND (?=0 OR (code GLOB 'TG_*' AND created>=?)) ORDER BY created DESC",(manual,time.time()-86400)).fetchall():
         try:
             if NO_CODES.search(title): continue
             body = saved or render(title, code)
@@ -950,7 +956,7 @@ def loop(owner, api):
         return
     logging.info("News moderation started")
     with db:
-        db.execute("UPDATE news SET state='expired' WHERE code GLOB 'TG_tspiritmlbb_*' AND state IN ('ready','review') AND code NOT IN (SELECT code FROM schedule)")
+        db.execute("UPDATE news SET state='expired' WHERE (code GLOB 'TG_tspiritmlbb_*' OR code GLOB 'TG_mlbb_[0-9]*' OR code GLOB 'TG_team_yandex_mlbb_*') AND state IN ('ready','review') AND code NOT IN (SELECT code FROM schedule)")
     upgrade_buttons(db, owner, api, config["channel"])
     while True:
         try:
