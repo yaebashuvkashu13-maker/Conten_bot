@@ -568,22 +568,33 @@ def available(db):
 
 def choices(key, state, slot=None):
     if slot:
-        label = "Заявка · " + dt.datetime.fromtimestamp(slot,MSK).strftime("%d.%m %H:%M МСК")
+        label = "По расписанию · " + dt.datetime.fromtimestamp(slot,MSK).strftime("%d.%m %H:%M МСК")
         items = [(label,"info")]
     elif state=="skip":
         items = [("Пропущено","info")]
     elif state=="liked":
-        items = [("Опубликовать · YouTube + Instagram","publish"),("Пропустить","skip")]
+        items = [("В очередь · YouTube + Instagram","publish"),("Пропустить","skip")]
     else:
         items = [("❤️ Весь ролик","like"),("Пропустить ролик","skip")]
     return [dict(text=t,callback_data=f"reel:{a}:{key}") for t,a in items]
 
 
+REEL_HOURS = (9, 12, 17)
+
+
 def book(db, now):
-    midnight=dt.datetime.fromtimestamp(now,MSK).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
-    if db.execute("SELECT COUNT(*) FROM reels WHERE slot>=?", (midnight,)).fetchone()[0]>=3:
-        return None
-    return now
+    # Caller holds BEGIN IMMEDIATE. Count earlier manual uploads on transition day.
+    day = dt.datetime.fromtimestamp(now, MSK).replace(hour=0, minute=0, second=0, microsecond=0)
+    while True:
+        start = int(day.timestamp())
+        used = {slot for slot, in db.execute(
+            "SELECT slot FROM reels WHERE slot>=? AND slot<?", (start, start+86400))}
+        if len(used) < len(REEL_HOURS):
+            for hour in REEL_HOURS:
+                slot = start + hour*3600
+                if slot > now and slot not in used:
+                    return slot
+        day += dt.timedelta(days=1)
 
 
 def reel_action(db,q,owner):
@@ -601,8 +612,6 @@ def reel_action(db,q,owner):
         if state in ("new","liked"):
             if action=="publish" and state=="liked":
                 slot=book(db,time.time())
-                if slot is None:
-                    return "Сегодня уже 3 ролика. Повтори завтра по Москве."
                 state="queued"
             elif action=="like":
                 state="liked"
@@ -613,7 +622,9 @@ def reel_action(db,q,owner):
     rows.append(choices(k,state,slot))
     if rows!=msg["reply_markup"]["inline_keyboard"]:
         api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=msg["message_id"],reply_markup=dict(inline_keyboard=rows)))
-    return {"queued":"В очереди","liked":"Ролик понравился","skip":"Пропущено","submitted":"Передано в Zernio","check":"Проверь Zernio"}.get(state,"Обрабатывается")
+    if state=="queued":
+        return dt.datetime.fromtimestamp(slot,MSK).strftime("В очереди · %d.%m %H:%M МСК")
+    return {"liked":"Ролик понравился","skip":"Пропущено","submitted":"Передано в Zernio","check":"Проверь Zernio"}.get(state,"Обрабатывается")
 
 
 def publish_reel(k,title):
@@ -679,14 +690,23 @@ def publisher(owner):
                 with db:
                     db.execute("UPDATE reels SET cleaned=1 WHERE id=?", (k,))
             with db:
-                row=db.execute("""UPDATE reels SET state='sending' WHERE id=(
-                    SELECT id FROM reels WHERE state='queued' AND slot<=? ORDER BY slot LIMIT 1)
-                    RETURNING id,title,msg,slot""",(time.time(),)).fetchone()
-            if row:
-                k,title,msg,slot=row
+                db.execute("BEGIN IMMEDIATE")
+                now=time.time()
+                row=db.execute("""SELECT id,title,msg,slot FROM reels
+                    WHERE state='queued' AND slot<=? ORDER BY slot LIMIT 1""",(now,)).fetchone()
+                if row:
+                    k,title,msg,slot=row
+                    overdue=now-slot>=300
+                    if overdue:
+                        slot=book(db,now)
+                        db.execute("UPDATE reels SET slot=? WHERE id=?", (slot,k))
+                    else:
+                        db.execute("UPDATE reels SET state='sending' WHERE id=?", (k,))
+            if row and overdue:
+                note=dt.datetime.fromtimestamp(slot,MSK).strftime("Пропущенное окно. Видео перенесено на %d.%m %H:%M МСК")
+                api("sendMessage",json=dict(chat_id=owner,text=note,reply_parameters=dict(message_id=msg)))
+            elif row:
                 try:
-                    if dt.datetime.fromtimestamp(slot,MSK).date()!=dt.datetime.now(MSK).date():
-                        raise ValueError("expired")
                     ref=publish_reel(k,title)
                     state,note="submitted","Передано в Zernio · YouTube и Instagram"
                 except Exception:
