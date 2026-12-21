@@ -74,10 +74,10 @@ def collect(config, db):
 
 # Public Telegram previews only. No account session, invites or arbitrary URLs.
 TG_BASE = ('mlbbcis','mlbbesports','mlbb','TSpiritMLBB','team_yandex_mlbb','AuroraMLBB','Aurevia_MLBB')
-TG_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{3,21}[A-Za-z0-9]')
+TG_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{2,21}[A-Za-z0-9]')
 NO_CODES = re.compile(r'промо[\s_-]*код|код[ыа]?\s+(?:на наград|активац|обмен)|(?:promo|redeem|redemption|gift|bonus|kode)[\s_-]*(?:code|redeem)|\bredeem\b|cdkey',re.I)
 TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|ставк[аиу]|букмекер|казино|розыгрыш|разыгр|конкурс|реклам|партн[её]р|призов[а-я]* за|скидк|закаж|оплат|подписывай|переходи|покупай|рефераль|пополни|топап|store\b|giveaway|sponsor|top[ -]?up|shop now|join now|#ad\b|realme|1xbet|\.ru\b|\.com\b',re.I)
-TG_TOPIC = re.compile(r'скин|облик|геро|событи|патч|сезон|баланс|турнир|утечк|обновлен|коллаб|бафф|нерф|анонс|чемпионат|жеребь|плей-офф|финал|результат|трансфер|состав|\bm\d+\b|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|season|playoff|roster',re.I)
+TG_TOPIC = re.compile(r'скин|облик|геро|событи|патч|сезон|баланс|турнир|утечк|обновлен|коллаб|бафф|нерф|анонс|чемпионат|жеребь|плей-офф|финал|результат|трансфер|состав|\b[mм]\d+\b|wild card|драфт|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|season|playoff|roster',re.I)
 TG_IMAGE = re.compile(r"https://cdn\d+\.(?:telesco\.pe|cdn-telegram\.org)/file/[\w.=-]+")
 def origin_url(code):
     m=re.fullmatch(r'TG_(\w+)_(\d+)',code)
@@ -124,7 +124,7 @@ def parse_feed(name,html):
         for photo in msg.select('.tgme_widget_message_photo_wrap[style]'):
             url=TG_IMAGE.search(photo['style'])
             if url: photos.append(url[0])
-        if not photos or len(caption)>650: continue
+        if not photos or len(caption)>650 or re.search(r"бесплатн.{0,12}алмаз|реклам|промо[ -]?код",caption,re.I): continue
         rows.append(dict(shortCode='TG_'+name.lower()+'_'+match[1],timestamp=stamp['datetime'],
                          caption=caption,images=photos[:10]))
     return rows,found
@@ -141,6 +141,10 @@ def tg_schema(db):
 def scan_tg(db, channel):
     tg_schema(db)
     bucket=int(time.time()//(4*3600))
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS tg_fix_v2(id INTEGER PRIMARY KEY)")
+        if db.execute("INSERT OR IGNORE INTO tg_fix_v2 VALUES(1)").rowcount:
+            db.execute("DELETE FROM tg_checks WHERE bucket=? AND checked<7",(bucket,))
     with db:
         if not db.execute("INSERT OR IGNORE INTO tg_checks VALUES(?,0,0)",(bucket,)).rowcount: return
     active=list(TG_BASE)+[x for x, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
@@ -965,6 +969,9 @@ def report(db):
         lines.extend([f'{t} · {h} ч · {n}' for t,h,n in scores] or ['Пока нет доступных замеров'])
         leaders=v.execute("""SELECT hero,author,views,uploaded FROM ml_market WHERE checked>? AND views>0
             ORDER BY views/max(1,julianday('now')-julianday(substr(uploaded,1,4)||'-'||substr(uploaded,5,2)||'-'||substr(uploaded,7,2))) DESC LIMIT 3""",(time.time()-7*86400,)).fetchall()
+        pause=v.execute("SELECT until FROM pauses WHERE platform='YouTube' AND until>?",(time.time(),)).fetchone()
+        if pause:
+            lines.append("Загрузка YouTube на паузе до "+dt.datetime.fromtimestamp(pause[0],MSK).strftime("%H:%M МСК"))
         if leaders:
             lines.append('Быстрее всего набирают просмотры среди проверенных исходников')
             lines.extend(f'{hero} · {author} · {n} с {date[6:]}.{date[4:6]}' for hero,author,n,date in leaders)
@@ -998,9 +1005,13 @@ def scout(db):
     from yt_dlp import YoutubeDL
     import mlbb_mode as m
     db.execute('CREATE TABLE IF NOT EXISTS ml_discovery(day TEXT PRIMARY KEY, found INTEGER)')
-    with db:
-        if not db.execute("INSERT OR IGNORE INTO ml_discovery VALUES(?,0)",(day(),)).rowcount: return
     if db.execute("SELECT 1 FROM pauses WHERE platform='YouTube' AND until>?",(time.time(),)).fetchone(): return
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS ml_scout_retry(day TEXT PRIMARY KEY,stamp REAL)")
+        if db.execute("SELECT 1 FROM ml_discovery WHERE day=? AND found>0",(day(),)).fetchone(): return
+        if not db.execute("""INSERT INTO ml_scout_retry VALUES(?,?) ON CONFLICT(day)
+                  DO UPDATE SET stamp=excluded.stamp WHERE stamp<excluded.stamp-21600""",(day(),time.time())).rowcount: return
+        db.execute("INSERT OR IGNORE INTO ml_discovery VALUES(?,0)",(day(),))
     start=dt.datetime.now(MSK).date().toordinal()*3
     total=0
     for i in range(3):
