@@ -26,7 +26,7 @@ def probe(path):
     )
 
 
-def render(path, target, start, duration):
+def render(path, target, start, duration, *, lead_in=0):
     subprocess.run(
         [
             "ffmpeg",
@@ -76,7 +76,7 @@ def render(path, target, start, duration):
     )
     streams = probe(target)["streams"]
     return len(streams) == 2 and all(
-        12 <= float(s.get("duration", 0)) <= MAX_SCENE + 0.2 for s in streams
+        12 <= float(s.get("duration", 0)) <= MAX_SCENE + lead_in + 0.2 for s in streams
     )
 
 
@@ -153,7 +153,7 @@ def join(paths, target, flexible=False):
     if (
         not (12 * len(paths) - 0.1 if flexible else 35)
         <= duration
-        <= len(paths) * MAX_SCENE + 0.5
+        <= len(paths) * (MAX_SCENE + (4 if flexible else 0)) + 0.5
         or target.stat().st_size > 49_000_000
     ):
         raise ValueError("Invalid montage")
