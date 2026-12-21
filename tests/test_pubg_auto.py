@@ -13,6 +13,24 @@ import metro_visual
 import pubg_auto as bot
 
 
+class VideoTimes(unittest.TestCase):
+    def test_calendar(self):
+        import sqlite3
+        db=sqlite3.connect(':memory:')
+        db.execute('CREATE TABLE reels(slot INTEGER UNIQUE)')
+        def at(day,hour):
+            return bot.dt.datetime(2027,1,day,hour,tzinfo=bot.MSK).timestamp()
+        for d,h in [(1,9),(1,12),(1,17),(2,9)]:
+            slot=bot.book(db,at(1,8))
+            self.assertEqual(slot,at(d,h))
+            db.execute("INSERT INTO reels VALUES(?)",(slot,))
+        self.assertEqual(bot.book(db,at(2,12)),at(2,17))
+        self.assertEqual(bot.book(db,at(2,17)),at(3,9))
+        db.execute('DELETE FROM reels')
+        for h in (1,2,3):
+            db.execute("INSERT INTO reels VALUES(?)",(at(1,h),))
+        self.assertEqual(bot.book(db,at(1,8)),at(2,9))
+
 class AutoTest(unittest.TestCase):
     def setUp(self):
         with patch.object(bot, "DB", ":memory:"):
