@@ -39,8 +39,101 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          if test -e /var/lib/arvi-clips/tt-posted-1000000067; then echo 'Studio clicked'; else echo 'Studio not clicked'; fi
-          journalctl --since '30 minutes ago' -u 'arvi-upload@*' -o cat | grep -Eo 'line [0-9]+|TimeoutError|Error: [A-Za-z.]+|strict mode violation|intercepts pointer'|tail -12|sed 's/^/Studio /' || :
+          cd /var/lib/metro-bot
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          runuser -u metro-bot -- python3 - <<'PY' > "$dir/title"
+          import sqlite3
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          title,=db.execute("select title from reels join tiktok_queue using(id) where id=1000000067 and tiktok_queue.state='check'").fetchone()
+          print(title)
+          PY
+          cp social-review/1000000067.mp4 "$dir/test.mp4"
+          chown arvi-clips "$dir" "$dir/"*
+          cd /var/lib/arvi-clips
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - "$dir" <<'PY'
+          from playwright.sync_api import sync_playwright
+          from pathlib import Path
+          import re
+          import sys,json,fcntl,tempfile,shutil,os
+          def tiktok_upload(key,title,source):
+              marker=Path(f"tt-posted-{key}")
+              if marker.exists():return
+              with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
+                  shutil.copyfileobj(source,video)
+                  video.flush()
+                  if not video.tell():return
+                  c=p.firefox.launch_persistent_context('tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
+                  try:
+                      page=c.new_page()
+                      page.set_default_timeout(12000)
+                      page.goto('https://www.tiktok.com/tiktokstudio/upload',wait_until='domcontentloaded',timeout=45000)
+                      for _ in range(25):
+                          frame=next((f for f in page.frames if f.locator('input[type=file]').count()),None)
+                          if frame:break
+                          page.wait_for_timeout(1000)
+                      else:return
+                      frame.locator('input[type=file]').first.set_input_files(video.name)
+                      page.wait_for_timeout(12000)
+                      post=frame.locator('[data-e2e="post_video_button"]')
+                      for _ in range(60):
+                          page.wait_for_timeout(2000)
+                          dialog=frame.locator('[role=dialog]:visible')
+                          if dialog.count():
+                              text=dialog.inner_text().lower()
+                              if 'copyright' in text and 'music' in text and 'turn on' in text:
+                                  dialog.get_by_role('button',name='Cancel',exact=True).click()
+                                  continue
+                              print('Studio modal', [w for w in ['cancel','copyright','music','continue','turn on','check','agree','confirm','notification','privacy'] if w in text])
+                              return
+                          tip=frame.get_by_text('Got it',exact=True)
+                          if tip.count()==1 and tip.is_visible():
+                              tip.click()
+                              continue
+                          if post.is_visible() and post.is_enabled() and 'uploaded' in frame.locator('body').inner_text().lower():
+                              break
+                      else:return
+                      editor=frame.locator('[contenteditable=true]:visible')
+                      caption=' '.join(title.split())[:500]
+                      editor.click()
+                      editor.press('Control+a')
+                      page.keyboard.insert_text(caption)
+                      page.wait_for_timeout(1500)
+                      def clean(t):
+                          return ''.join(t.split()).replace(chr(8203),'').replace(chr(65279),'').replace(chr(65039),'')
+                      actual=editor.inner_text()
+                      if clean(actual)!=clean(caption):
+                          print('Studio mismatch',len(actual),len(caption))
+                          return
+                      print('Studio caption ok')
+                      if post.inner_text().strip().lower()!='post':return
+                      post.click(trial=True)
+                      marker.touch(exist_ok=False)
+                      post.click()
+                      print('Studio clicked')
+                      page.wait_for_timeout(4000)
+                      for f in page.frames:
+                          modal=f.locator('[role=dialog]:visible')
+                          if modal.count()==1:
+                              text=modal.inner_text().lower()
+                              print('Studio confirm', [w for w in ['post now','continue','confirm','copyright','music','cancel','checks','agree','post anyway','publish','schedule','processing','private','public'] if w in text])
+                              if 'post now' in text and not any(w in text for w in ['agree','copyright','checks','violation','private','music']):
+                                  modal.get_by_role('button',name='Post now',exact=True).click()
+                      for _ in range(45):
+                          page.wait_for_timeout(1000)
+                          if re.match(r'https://www\.tiktok\.com/tiktokstudio/content(?:[/?#]|$)',page.url) or page.get_by_text(re.compile(r'video (?:has been posted|is being processed)',re.I)).count():
+                              print('Studio submitted',flush=True)
+                              break
+                  finally:
+                      c.close()
+          
+          
+          d=Path(sys.argv[1])
+          with open('tt.lock','a') as lock, (d/'test.mp4').open('rb') as media:
+              fcntl.flock(lock,fcntl.LOCK_EX)
+              tiktok_upload(1000000067,(d/'title').read_text(),media)
+          PY
           cd /var/lib/arvi-clips
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
