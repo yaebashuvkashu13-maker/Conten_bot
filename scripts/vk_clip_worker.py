@@ -20,6 +20,7 @@ def tiktok_upload(key,title,source):
                 page.wait_for_timeout(1000)
             else:return
             frame.locator('input[type=file]').first.set_input_files(video.name)
+            page.wait_for_timeout(12000)
             post=frame.locator('[data-e2e="post_video_button"]')
             for _ in range(60):
                 page.wait_for_timeout(2000)
@@ -41,13 +42,33 @@ def tiktok_upload(key,title,source):
             caption=' '.join(title.split())[:500]
             editor.click()
             editor.press('Control+a')
-            page.keyboard.insert_text(caption)
+            editor.press('Backspace')
+            page.wait_for_timeout(500)
+            editor.press_sequentially(caption,delay=70)
+            editor.press('Escape')
             page.wait_for_timeout(1500)
-            if ' '.join(editor.inner_text().split())!=caption:return
+            def clean(t):
+                return ''.join(t.split()).replace(chr(8203),'').replace(chr(65279),'').replace(chr(65039),'')
+            actual=editor.inner_text()
+            if clean(actual)!=clean(caption):
+                editor.press('Control+a')
+                editor.press('Backspace')
+                editor.evaluate('''(el,text)=>{const data=new DataTransfer();data.setData('text/plain',text);el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))}''',caption)
+                page.wait_for_timeout(2000)
+                actual=editor.inner_text()
+            if clean(actual)!=clean(caption):
+                return
             if post.inner_text().strip().lower()!='post':return
             post.click(trial=True)
             marker.touch(exist_ok=False)
             post.click()
+            page.wait_for_timeout(4000)
+            for f in page.frames:
+                modal=f.locator('[role=dialog]:visible')
+                if modal.count()==1:
+                    text=modal.inner_text().lower()
+                    if 'post now' in text and not any(w in text for w in ['agree','copyright','checks','violation','private','music']):
+                        modal.get_by_role('button',name='Post now',exact=True).click()
             for _ in range(45):
                 page.wait_for_timeout(1000)
                 if re.match(r'https://www\.tiktok\.com/tiktokstudio/content(?:[/?#]|$)',page.url) or page.get_by_text(re.compile(r'video (?:has been posted|is being processed)',re.I)).count():
