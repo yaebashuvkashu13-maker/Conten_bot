@@ -27,15 +27,15 @@ class Review(unittest.TestCase):
         n.tg_schema(self.db)
         with self.db:
             self.db.execute("INSERT INTO tg_sources VALUES('TSpiritMLBB',1,0)")
-            for i,code in enumerate(['other','TG_tspiritmlbb_1']+['TG_mlbb_'+str(i) for i in range(6)]):
+            for i,code in enumerate(['other','TG_tspiritmlbb_1','TG_mlbb_148','TG_team_yandex_mlbb_1009']+['TG_cayen_mlb_'+str(i) for i in range(6)]):
                 self.db.execute("INSERT INTO news(code,title,created) VALUES(?,?,?)",(code,'Новый герой '+str(i),n.time.time()))
-        with patch.object(n,'telegram_feed',return_value=([],{'tspiritmlbb'})) as feed:
-            self.assertEqual(n.scan_tg(self.db,self.target,manual=True),9)
+        with patch.object(n,'telegram_feed',return_value=([],{'tspiritmlbb','mlbb','team_yandex_mlbb'})) as feed:
+            self.assertEqual(n.scan_tg(self.db,self.target,manual=True),7)
             self.assertFalse(any(c.args[0].lower()=='tspiritmlbb' for c in feed.call_args_list))
         self.api.side_effect=[dict(message_id=i) for i in range(10,16)]
         with patch.object(n.time,'sleep'):
             self.assertEqual([n.previews(self.db,7,self.api,self.target,manual=True) for _ in range(3)],[5,1,0])
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM news WHERE state='review' AND code GLOB 'TG_mlbb_*'").fetchone()[0],6)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM news WHERE state='review' AND code GLOB 'TG_cayen_mlb_*'").fetchone()[0],6)
 
     def test_latest_audience(self):
         db=self.db
