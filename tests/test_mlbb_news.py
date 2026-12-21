@@ -321,6 +321,8 @@ class Review(unittest.TestCase):
 
 class PublicFeed(unittest.TestCase):
     def test_preview(self):
+        self.assertTrue(n.TG_NAME.fullmatch("mlbb"))
+        self.assertFalse(n.TG_NAME.fullmatch("mlbb/../other"))
         html=b"""<title>MLBB</title><div class="tgme_widget_message" data-post="NewsMLBB/212">
         <time datetime="2026-03-01T10:00:00+00:00"></time>
         <div class="tgme_widget_message_text">New hero in patch <a href="https://t.me/OtherMLBB">MLBB</a></div>
