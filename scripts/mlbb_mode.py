@@ -280,10 +280,14 @@ def window(
         a = max(0, last + 1, min(t - length + post, offset + span - length))
         if a > t - 6 or a + length > offset + span + 0.01:
             continue
+        # Extend only the lead-in, preserving the original end and inter-scene gap.
+        earlier = max(0, last + 1, a - 4)
+        length += a - earlier
+        a = earlier
         x = [(tier - 4) * 0.5, 0.0, 0.0, 0.0]
         target = folder / f"ml{len(scenes)}.mp4"
         pulse()
-        if render(path, target, a, length):
+        if render(path, target, a, length, lead_in=4):
             scenes.append((a, a + length, x, target))
             last = a + length
     return scenes
