@@ -98,11 +98,20 @@ jobs:
                       caption=' '.join(title.split())[:500]
                       editor.click()
                       editor.press('Control+a')
-                      page.keyboard.insert_text(caption)
+                      editor.press('Backspace')
+                      page.wait_for_timeout(500)
+                      editor.press_sequentially(caption,delay=70)
+                      editor.press('Escape')
                       page.wait_for_timeout(1500)
                       def clean(t):
                           return ''.join(t.split()).replace(chr(8203),'').replace(chr(65279),'').replace(chr(65039),'')
                       actual=editor.inner_text()
+                      if clean(actual)!=clean(caption):
+                          editor.press('Control+a')
+                          editor.press('Backspace')
+                          editor.evaluate('''(el,text)=>{const data=new DataTransfer();data.setData('text/plain',text);el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))}''',caption)
+                          page.wait_for_timeout(2000)
+                          actual=editor.inner_text()
                       if clean(actual)!=clean(caption):
                           print('Studio mismatch',len(actual),len(caption))
                           return
