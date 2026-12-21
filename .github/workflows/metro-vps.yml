@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 78b168ecba21bbe01f06b757a548f7fd2611e4eb
+          ref: 799b097140715d99917c8fa7764a46c2c534cde7
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,7 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 78b168ecba21bbe01f06b757a548f7fd2611e4eb /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 799b097140715d99917c8fa7764a46c2c534cde7 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -65,6 +65,7 @@ jobs:
           base=/opt/metro-bot
           app=$base/app/scripts
           unit=/etc/systemd/system/metro.service
+          "$base/venv/bin/python" -m pip install -q "beautifulsoup4==4.14.3"
           "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
           "$base/venv/bin/python" -m unittest discover -s tests -p test_mlbb_news.py
           if ! tesseract --list-langs 2>/dev/null | grep -qx rus; then
@@ -117,7 +118,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo 78b168ecba21bbe01f06b757a548f7fd2611e4eb > "$base/release"
+          echo 799b097140715d99917c8fa7764a46c2c534cde7 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -146,3 +147,16 @@ jobs:
             sleep 10
           done
           remote 'systemctl is-active arvi-login; systemctl is-active metro; if pgrep -u arvi-clips -x Xtigervnc >/dev/null; then echo desktop-running; else echo desktop-closed; fi'
+          remote 'cd /var/lib/metro-bot && runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -' <<'PY' | while IFS= read -r line; do case "$line" in MLBB*) echo "::notice::$line";; esac; done
+          import mlbb_news as n, time
+          db=n.connect()
+          n.tg_schema(db)
+          for i in range(10):
+              result=db.execute("select checked,added from tg_checks order by bucket desc limit 1").fetchone()
+              if result and result[0]: break
+              time.sleep(5)
+          print("MLBB feeds",result)
+          print("MLBB preview",db.execute("select state,count(*) from news where code glob 'TG_*' group by state").fetchall())
+          print("MLBB report length",len(n.report(db)))
+          print("MLBB scout",n.video_db().execute("select count(*) from ml_market").fetchone()[0])
+          PY
