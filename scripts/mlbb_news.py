@@ -74,7 +74,7 @@ def collect(config, db):
 
 
 # Public Telegram previews only. No account session, invites or arbitrary URLs.
-TG_BASE = ('infomlbb','RedMoon_MLBB','cayen_mlb','mlbbcis','mlbbesports','mlbb','TSpiritMLBB','team_yandex_mlbb','AuroraMLBB','Aurevia_MLBB')
+TG_BASE = ('infomlbb','RedMoon_MLBB','cayen_mlb','mlbbcis','mlbbesports','mlbb','team_yandex_mlbb','AuroraMLBB','Aurevia_MLBB')
 TG_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{2,21}[A-Za-z0-9]')
 NO_CODES = re.compile(r'промо[\s_-]*код|код[ыа]?\s+(?:на наград|активац|обмен)|(?:promo|redeem|redemption|gift|bonus|kode)[\s_-]*(?:code|redeem)|\bredeem\b|cdkey',re.I)
 TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|ставк[аиу]|букмекер|казино|розыгрыш|разыгр|конкурс|реклам|партн[её]р|призов[а-я]* за|скидк|закаж|оплат|подписывай|переходи|покупай|рефераль|пополни|топап|store\b|giveaway|sponsor|top[ -]?up|shop now|join now|#ad\b|realme|1xbet|\.ru\b|\.com\b',re.I)
@@ -158,17 +158,19 @@ def tg_schema(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS tg_sources(name TEXT PRIMARY KEY COLLATE NOCASE, enabled INTEGER, seen REAL);
     CREATE TABLE IF NOT EXISTS tg_checks(bucket INTEGER PRIMARY KEY, checked INTEGER, added INTEGER);
+    DELETE FROM tg_sources WHERE name='tspiritmlbb';
     CREATE TABLE IF NOT EXISTS daily_notes(day TEXT PRIMARY KEY);
     """)
 
 
-def scan_tg(db, channel):
+def scan_tg(db, channel, manual=False):
     tg_schema(db)
     bucket=int(time.time()//1800)
-    with db:
-        if not db.execute("INSERT OR IGNORE INTO tg_checks VALUES(?,0,0)",(bucket,)).rowcount: return
+    if not manual:
+        with db:
+            if not db.execute("INSERT OR IGNORE INTO tg_checks VALUES(?,0,0)",(bucket,)).rowcount: return
     active=list(TG_BASE)+[x for x, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
-    skip={n.lower() for n in active}|{channel.lstrip('@').lower()}
+    skip={"tspiritmlbb"}|{n.lower() for n in active}|{channel.lstrip('@').lower()}
     added=checked=0
     candidates=set()
     for name in active:
@@ -178,14 +180,15 @@ def scan_tg(db, channel):
             checked+=1
             candidates.update(others-skip)
             for row in reversed(rows):
-                if name.lower() in ('mlbbesports','tspiritmlbb','auroramlbb','aurevia_mlbb','team_yandex_mlbb') and not re.search('скин|облик|патч|бафф|нерф|обновлен',row['caption'],re.I):
+                if name.lower() in ('mlbbesports','auroramlbb','aurevia_mlbb','team_yandex_mlbb') and not re.search('скин|облик|патч|бафф|нерф|обновлен',row['caption'],re.I):
                     count=db.execute("""SELECT count(*) FROM news WHERE created>? AND
-                        (code GLOB 'TG_mlbbesports_*' OR code GLOB 'TG_tspiritmlbb_*' OR code GLOB 'TG_auroramlbb_*'
+                        (code GLOB 'TG_mlbbesports_*' OR code GLOB 'TG_auroramlbb_*'
                         OR code GLOB 'TG_aurevia_mlbb_*' OR code GLOB 'TG_team_yandex_mlbb_*')""",(time.time()-86400,)).fetchone()[0]
                     if count>=2: continue
                 added+=ingest(db,row)
         except Exception as exc:
             logging.warning("TG public feed %s",type(exc).__name__)
+    if manual: return checked
     for name in sorted(candidates)[:5 if bucket%8==0 else 0]:
         if db.execute("SELECT 1 FROM tg_sources WHERE name=?",(name,)).fetchone(): continue
         try:
@@ -544,13 +547,15 @@ def toggle(db, owner, api, post, code, index, version):
     return "Фото возвращено" if mask & (1<<index) else "Фото исключено"
 
 
-def previews(db, owner, api, channel):
+def previews(db, owner, api, channel, manual=False):
     slots = LIMIT - db.execute("SELECT count(*) FROM schedule").fetchone()[0] - db.execute(
         "SELECT count(*) FROM news WHERE state='review' AND target=?", (channel,)).fetchone()[0]
+    if manual: slots=5
     if slots <= 0:
-        return
+        return 0
+    sent=0
     for code, title, photo, saved in db.execute(
-            "SELECT code,title,photo,text FROM news WHERE state='ready' ORDER BY created DESC").fetchall():
+            "SELECT code,title,photo,text FROM news WHERE state='ready' AND code NOT GLOB 'TG_tspiritmlbb_*' AND (?=0 OR (code GLOB 'TG_*' AND created>=?)) ORDER BY created DESC",(manual,time.time()-86400)).fetchall():
         try:
             if NO_CODES.search(title): continue
             body = saved or render(title, code)
@@ -558,7 +563,7 @@ def previews(db, owner, api, channel):
         except Exception:
             logging.warning("News translation failed")
             continue
-        urls = json.loads(photo) if photo.startswith("[") else ([photo] if photo else [])
+        urls = json.loads(photo) if photo and photo.startswith("[") else ([photo] if photo else [])
         ids, _ = gallery(db,code)
         if urls and not ids:
             try:
@@ -586,10 +591,12 @@ def previews(db, owner, api, channel):
         with db:
             db.execute("UPDATE news SET state='review',msg=?,text=?,target=? WHERE code=?",
                        (msg["message_id"], body, channel, code))
+        sent+=1
         slots -= 1
         if not slots:
             break
         time.sleep(1.2)
+    return sent
 
 
 def keyboard(code, version=0):
@@ -837,14 +844,45 @@ def decide(db, q, owner, api, channel):
     return status
 
 
+MORE = threading.Event()
+MENU = [('more_news','Ещё новости'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+        ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
+
+
+def configure_menu(owner,api):
+    db=connect()
+    try:
+        scope=dict(type="chat",chat_id=owner)
+        commands=[dict(command=k,description=v) for k,v in MENU]
+        for lang in ("","ru"):
+            params=dict(scope=scope,language_code=lang)
+            api("setMyCommands",json=dict(**params,commands=commands))
+            if api("getMyCommands",json=params)!=commands:
+                raise RuntimeError("menu verification")
+        api("setChatMenuButton",json=dict(chat_id=owner,menu_button=dict(type="commands")))
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS menu_setup(version INTEGER PRIMARY KEY)")
+            if db.execute("INSERT OR IGNORE INTO menu_setup VALUES(1)").rowcount:
+                api("sendMessage",json=dict(chat_id=owner,text="Команды теперь в меню. Нажми «Ещё новости», чтобы получить до пяти свежих постов из Telegram.",reply_markup=dict(remove_keyboard=True),disable_notification=True))
+    except Exception as exc:
+        logging.warning("Menu setup %s",type(exc).__name__)
+    finally:
+        db.close()
+
+
 def handle(update, owner, api):
     q = update.get("callback_query", {})
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
-    if cmd and cmd[0] in ("/tgnews","/tgadd","/report") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+    if cmd and cmd[0] in ("/tgnews","/tgadd","/report","/more_news") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
         db=connect()
         try:
             tg_schema(db)
+            if cmd[0]=="/more_news":
+                busy=MORE.is_set()
+                MORE.set()
+                api("sendMessage",json=dict(chat_id=owner,text="Уже проверяю каналы." if busy else "Ищу свежие новости в Telegram…",reply_markup=dict(remove_keyboard=True)))
+                return True
             if cmd[0]=="/tgadd" and len(cmd)==2:
                 with db:
                     db.execute("UPDATE tg_sources SET enabled=1 WHERE name=? AND enabled=0",(cmd[1].lstrip("@"),))
@@ -905,6 +943,8 @@ def loop(owner, api):
     if owner <= 0 or not re.fullmatch(r"@[A-Za-z0-9_]{5,32}", config["channel"]):
         return
     logging.info("News moderation started")
+    with db:
+        db.execute("UPDATE news SET state='expired' WHERE code GLOB 'TG_tspiritmlbb_*' AND state IN ('ready','review') AND code NOT IN (SELECT code FROM schedule)")
     upgrade_buttons(db, owner, api, config["channel"])
     while True:
         try:
@@ -918,10 +958,21 @@ def loop(owner, api):
                 with db:
                     db.execute("INSERT OR REPLACE INTO runs VALUES(?,?)", (today, result))
                 logging.info("News collection %s", result)
-            previews(db, owner, api, config["channel"])
+            if MORE.is_set():
+                try:
+                    checked=scan_tg(db,config["channel"],manual=True)
+                    sent=previews(db,owner,api,config["channel"],manual=True)
+                    if not sent:
+                        api("sendMessage",json=dict(chat_id=owner,text="Свежих материалов для показа нет. Проверено каналов — "+str(checked) if checked else "Не удалось открыть каналы Telegram. Попробуй позже."))
+                except Exception:
+                    api("sendMessage",json=dict(chat_id=owner,text="Не удалось завершить подборку. Попробуй позже."))
+                finally:
+                    MORE.clear()
+            else:
+                previews(db, owner, api, config["channel"])
         except Exception as exc:
             logging.warning("News worker: %s", type(exc).__name__)
-        time.sleep(60)
+        MORE.wait(60)
 
 
 
@@ -1068,6 +1119,7 @@ def scout(db):
 def start(owner, api):
     if CONFIG.exists():
         if owner > 0:
+            threading.Thread(target=configure_menu,args=(owner,api),daemon=True).start()
             threading.Thread(target=research, args=(owner,api),daemon=True).start()
             threading.Thread(target=publisher, args=(owner, api), daemon=True).start()
         threading.Thread(target=loop, args=(owner, api), daemon=True).start()
