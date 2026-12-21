@@ -142,7 +142,13 @@ def parse_feed(name,html):
         for photo in msg.select('.tgme_widget_message_photo_wrap[style]'):
             url=TG_IMAGE.search(photo['style'])
             if url: photos.append(url[0])
-        if not photos or len(caption)>650 or re.search(r"бесплатн.{0,12}алмаз|реклам|промо[ -]?код",caption,re.I): continue
+        if not photos:
+            if (len(caption)<65 or text.select_one('a[href]') or
+                    msg.select_one('.tgme_widget_message_document_wrap,.tgme_widget_message_voice_player,.tgme_widget_message_poll') or
+                    re.search(r'https?://|t\.me/|@\w+|стрим|угада|чат\b|прода[жт]|магазин|подар[ок]|буст|раздач|выгодн|приглаша|ставьте|подпиш',caption,re.I) or
+                    not re.search(r'патч|обновлен|дата выход|на тестовом сервере|изменени[яе] баланса|анонс|нерф|бафф|расписание матчей|новый геро|нового геро|revamp|patch notes',caption,re.I)):
+                continue
+        if len(caption)>650 or re.search(r"бесплатн.{0,12}алмаз|реклам|промо[ -]?код",caption,re.I): continue
         rows.append(dict(shortCode='TG_'+name.lower()+'_'+match[1],timestamp=stamp['datetime'],
                          caption=caption,images=photos[:10]))
     return rows,found
@@ -158,11 +164,7 @@ def tg_schema(db):
 
 def scan_tg(db, channel):
     tg_schema(db)
-    bucket=int(time.time()//(4*3600))
-    with db:
-        db.execute("CREATE TABLE IF NOT EXISTS tg_fix_v2(id INTEGER PRIMARY KEY)")
-        if db.execute("INSERT OR IGNORE INTO tg_fix_v2 VALUES(1)").rowcount:
-            db.execute("DELETE FROM tg_checks WHERE bucket=? AND checked<7",(bucket,))
+    bucket=int(time.time()//1800)
     with db:
         if not db.execute("INSERT OR IGNORE INTO tg_checks VALUES(?,0,0)",(bucket,)).rowcount: return
     active=list(TG_BASE)+[x for x, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
@@ -184,7 +186,7 @@ def scan_tg(db, channel):
                 added+=ingest(db,row)
         except Exception as exc:
             logging.warning("TG public feed %s",type(exc).__name__)
-    for name in sorted(candidates)[:5]:
+    for name in sorted(candidates)[:5 if bucket%8==0 else 0]:
         if db.execute("SELECT 1 FROM tg_sources WHERE name=?",(name,)).fetchone(): continue
         try:
             rows,_=telegram_feed(name)
@@ -193,16 +195,18 @@ def scan_tg(db, channel):
         except Exception: continue
     with db:
         db.execute("UPDATE tg_checks SET checked=?,added=? WHERE bucket=?",(checked,added,bucket))
-        db.execute("DELETE FROM tg_checks WHERE bucket<?",(bucket-180,))
+        db.execute("DELETE FROM tg_checks WHERE bucket<?",(bucket-1440,))
 
 
 def tg_status(db):
     tg_schema(db)
-    last=db.execute("SELECT checked,added FROM tg_checks ORDER BY bucket DESC LIMIT 1").fetchone()
+    last=db.execute("SELECT checked,added,bucket FROM tg_checks ORDER BY bucket DESC LIMIT 1").fetchone()
     active=list(TG_BASE)+[n for n, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
     proposed=[n for n, in db.execute("SELECT name FROM tg_sources WHERE enabled=0 ORDER BY seen DESC LIMIT 8")]
     lines=['Источники Telegram · '+str(len(active)), ' '.join('@'+n for n in active)]
-    if last: lines.append(f'Последняя проверка · открыто {last[0]}, добавлено {last[1]}')
+    if last:
+        stamp=dt.datetime.fromtimestamp(last[2]*1800,MSK).strftime("%d.%m %H:%M")
+        lines.append(f'Проверка каждые 30 мин · окно {stamp} МСК · открыто {last[0]}, добавлено {last[1]}')
     if proposed: lines.extend(['Кандидаты · '+' '.join('@'+n for n in proposed),'Добавить канал · /tgadd @имя'])
     return '\n'.join(lines)
 
@@ -981,6 +985,8 @@ def report(db):
         lines.append('За 24 ч · отправлено %d, опубликовано через Zernio %d' % (
             v.execute('SELECT count(*) FROM deliveries WHERE stamp>?',(time.time()-86400,)).fetchone()[0],
             v.execute("SELECT count(*) FROM reels WHERE state='published' AND slot>?",(time.time()-86400,)).fetchone()[0]))
+        upcoming=v.execute("SELECT slot FROM reels WHERE state='queued' ORDER BY slot LIMIT 6").fetchall()
+        lines.append("Видео в очереди · МСК · "+(", ".join(dt.datetime.fromtimestamp(t,MSK).strftime("%d.%m %H:%M") for t, in upcoming) or "пусто"))
         scores=v.execute("""SELECT r.title,m.h,m.views FROM ml_metrics m JOIN reels r ON r.id=m.id
             WHERE m.checked>? ORDER BY m.checked DESC LIMIT 6""",(time.time()-86400,)).fetchall()
         lines.append('YouTube · просмотры после заявки')
