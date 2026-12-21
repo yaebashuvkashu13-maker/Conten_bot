@@ -40,110 +40,17 @@ jobs:
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
           cd /var/lib/metro-bot
-          umask 077
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          runuser -u metro-bot -- python3 - <<'PY' > "$dir/title"
+          test -e /var/lib/arvi-clips/tt-posted-1000000067
+          runuser -u metro-bot -- python3 - <<'PY'
           import sqlite3
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          title,=db.execute("select title from reels join tiktok_queue using(id) where id=1000000067 and tiktok_queue.state='check'").fetchone()
-          print(title)
-          PY
-          cp social-review/1000000067.mp4 "$dir/test.mp4"
-          chown arvi-clips "$dir" "$dir/"*
-          cd /var/lib/arvi-clips
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - "$dir" <<'PY'
-          from playwright.sync_api import sync_playwright
-          from pathlib import Path
-          import re
-          import sys,json,fcntl,tempfile,shutil,os
-          def tiktok_upload(key,title,source):
-              marker=Path(f"tt-posted-{key}")
-              if marker.exists():return
-              with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
-                  shutil.copyfileobj(source,video)
-                  video.flush()
-                  if not video.tell():return
-                  c=p.firefox.launch_persistent_context('tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
-                  try:
-                      page=c.new_page()
-                      page.set_default_timeout(12000)
-                      page.goto('https://www.tiktok.com/tiktokstudio/upload',wait_until='domcontentloaded',timeout=45000)
-                      for _ in range(25):
-                          frame=next((f for f in page.frames if f.locator('input[type=file]').count()),None)
-                          if frame:break
-                          page.wait_for_timeout(1000)
-                      else:return
-                      frame.locator('input[type=file]').first.set_input_files(video.name)
-                      page.wait_for_timeout(12000)
-                      post=frame.locator('[data-e2e="post_video_button"]')
-                      for _ in range(60):
-                          page.wait_for_timeout(2000)
-                          dialog=frame.locator('[role=dialog]:visible')
-                          if dialog.count():
-                              text=dialog.inner_text().lower()
-                              if 'copyright' in text and 'music' in text and 'turn on' in text:
-                                  dialog.get_by_role('button',name='Cancel',exact=True).click()
-                                  continue
-                              print('Studio modal', [w for w in ['cancel','copyright','music','continue','turn on','check','agree','confirm','notification','privacy'] if w in text])
-                              return
-                          tip=frame.get_by_text('Got it',exact=True)
-                          if tip.count()==1 and tip.is_visible():
-                              tip.click()
-                              continue
-                          if post.is_visible() and post.is_enabled() and 'uploaded' in frame.locator('body').inner_text().lower():
-                              break
-                      else:return
-                      editor=frame.locator('[contenteditable=true]:visible')
-                      caption=' '.join(title.split())[:500]
-                      editor.click()
-                      editor.press('Control+a')
-                      editor.press('Backspace')
-                      page.wait_for_timeout(500)
-                      editor.press_sequentially(caption,delay=70)
-                      editor.press('Escape')
-                      page.wait_for_timeout(1500)
-                      def clean(t):
-                          return ''.join(t.split()).replace(chr(8203),'').replace(chr(65279),'').replace(chr(65039),'')
-                      actual=editor.inner_text()
-                      if clean(actual)!=clean(caption):
-                          editor.press('Control+a')
-                          editor.press('Backspace')
-                          editor.evaluate('''(el,text)=>{const data=new DataTransfer();data.setData('text/plain',text);el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}))}''',caption)
-                          page.wait_for_timeout(2000)
-                          actual=editor.inner_text()
-                      if clean(actual)!=clean(caption):
-                          print('Studio mismatch',len(actual),len(caption))
-                          return
-                      print('Studio caption ok')
-                      if post.inner_text().strip().lower()!='post':return
-                      post.click(trial=True)
-                      marker.touch(exist_ok=False)
-                      post.click()
-                      print('Studio clicked')
-                      page.wait_for_timeout(4000)
-                      for f in page.frames:
-                          modal=f.locator('[role=dialog]:visible')
-                          if modal.count()==1:
-                              text=modal.inner_text().lower()
-                              print('Studio confirm', [w for w in ['post now','continue','confirm','copyright','music','cancel','checks','agree','post anyway','publish','schedule','processing','private','public'] if w in text])
-                              if 'post now' in text and not any(w in text for w in ['agree','copyright','checks','violation','private','music']):
-                                  modal.get_by_role('button',name='Post now',exact=True).click()
-                      for _ in range(45):
-                          page.wait_for_timeout(1000)
-                          if re.match(r'https://www\.tiktok\.com/tiktokstudio/content(?:[/?#]|$)',page.url) or page.get_by_text(re.compile(r'video (?:has been posted|is being processed)',re.I)).count():
-                              print('Studio submitted',flush=True)
-                              break
-                  finally:
-                      c.close()
-          
-          
-          d=Path(sys.argv[1])
-          with open('tt.lock','a') as lock, (d/'test.mp4').open('rb') as media:
-              fcntl.flock(lock,fcntl.LOCK_EX)
-              tiktok_upload(1000000067,(d/'title').read_text(),media)
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True)
+          with db:
+              db.execute("update tiktok_queue set state='submitted' where id=1000000067 and state='check'")
+              assert db.execute('select state from tiktok_queue where id=1000000067').fetchone()==('submitted',)
+          print('Studio recorded')
           PY
           cd /var/lib/arvi-clips
+          :
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
           import re,time
@@ -154,6 +61,9 @@ jobs:
                   page.goto('https://www.tiktok.com/tiktokstudio/content',wait_until='domcontentloaded',timeout=45000)
                   page.wait_for_timeout(10000)
                   for f in page.frames:
+                      for a in f.locator('a[href*="7721839291797736711"]').all()[:1]:
+                          row=a.locator("xpath=ancestor::div[string-length(normalize-space(.))>50][1]").first
+                          if row.count():print("Studio status",[w for w in ["everyone","under review","private","processing","public"] if w in row.inner_text().lower()])
                       text=f.locator('body').inner_text().lower()
                       print('Studio content', [s for s in ['processing','under review','published','public','everyone','private','just now','minutes ago','mlbb'] if s in text])
                       for link in f.locator('a[href*="/video/"]').all()[:5]:
