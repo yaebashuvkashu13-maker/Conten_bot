@@ -71,6 +71,8 @@ jobs:
                               tab.wait_for_timeout(3500)
                               print('VK modal',len(async_result),tab.locator('input[type=file]').count(),[s for s in ['Выбрать файл','Выбрать видео','От имени','Автор','Выберите сообщество','Загрузка клипа','Новый клип','Выложить клип','Mlbb нарезки','Перетащите','Выберите файл','Загрузить','Моя страница','Добавить клип','Выберите автора','Опубликовать клип','Профиль','Сообщество'] if s.lower() in tab.locator('body').inner_text().lower()])
                               print('VK ui',tab.evaluate("""()=>[...new Set(Array.from(document.querySelectorAll('button,[role=button],input,[data-testid]')).filter(e=>e.getClientRects().length).flatMap(e=>[e.getAttribute("data-testid"),e.getAttribute("aria-label"),e.className]).filter(s=>typeof s==="string"&&s.length<78&&/upload|owner|author|select|clip|modal|dropzone/i.test(s)&&!/[0-9]{5}/.test(s)))].slice(-15)"""))
+                              print('VK author',tab.evaluate("""()=>{let x=document.querySelector('input[type=file]');let a=[];while(x&&x!==document.body){let t=x.innerText||'';a.push([x.tagName,String(x.className).replace(/[^a-zA-Z _-]/g,'').slice(0,40),/Mlbb нарезки/i.test(t),!!x.querySelector('[href*="club234820335"]'),/автор/i.test(t)]);x=x.parentElement}return a.slice(0,12)}"""))
+                              print('VK label',tab.evaluate("""()=>Array.from(document.querySelectorAll('body *')).filter(e=>e.childElementCount===0&&/^(автор|Mlbb нарезки|Новый клип)$/i.test(e.textContent.trim())&&e.getClientRects().length).map(e=>[e.textContent.trim(),e.parentElement.tagName,String(e.parentElement.className).replace(/[^a-zA-Z _-]/g,'').slice(0,60)])"""))
               finally: c.close()
           PY
           PROVISION
