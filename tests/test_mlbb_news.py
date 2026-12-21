@@ -136,6 +136,30 @@ class Review(unittest.TestCase):
             self.assertEqual(api.call_args.kwargs['json']['resultsLimit'],2)
             self.assertEqual(status,'received=4 selected=1 empty=1 duplicate=1 invalid=0 filtered=1')
 
+    def test_ig_only(self):
+        with self.db:
+            for i in range(8):
+                self.db.execute("INSERT INTO news(code,title,created,photo) VALUES(?,?,?,?)",("TG_example_42" if i==7 else f"post{i}","Новости об игре",n.time.time(),""))
+        self.api.side_effect=[dict(message_id=i) for i in range(10,17)]
+        with patch.object(n.time,'sleep'),patch.object(n,'collect') as collect:
+            for _ in range(2):
+                n.instagram_batch(self.db,7,self.api,dict(channel=self.target))
+            collect.assert_not_called()
+        self.assertEqual(self.api.call_count,7)
+        self.assertEqual(self.db.execute("SELECT code FROM news WHERE state='ready'").fetchall(),[('TG_example_42',)])
+
+    def test_ig_refresh(self):
+        plan={"data":{"plan":{"monthlyBasePriceUsd":0,"monthlyUsageCreditsUsd":5}}}
+        limits={"data":{"current":{"monthlyUsageUsd":1},"limits":{"maxMonthlyUsageUsd":5}}}
+        with patch.object(n,"apify",side_effect=[plan,limits,[],plan,limits]) as api:
+            n.instagram_batch(self.db,7,self.api,dict(channel=self.target,sources=[]))
+            self.assertEqual(n.collect({},self.db,extra=True),"recent")
+            self.assertEqual(api.call_count,5)
+            self.assertFalse(self.db.execute("SELECT * FROM runs").fetchall())
+        limits["data"]["current"]["monthlyUsageUsd"]=4.95
+        with patch.object(n,"apify",side_effect=[plan,limits]):
+            self.assertEqual(n.collect({},self.db,extra=True),"free_limit")
+
     def test_once(self):
         plan = {"data":{"plan":{"monthlyBasePriceUsd":0,"monthlyUsageCreditsUsd":5}}}
         limits = {"data":{"current":{"monthlyUsageUsd":1},"limits":{"maxMonthlyUsageUsd":5}}}
