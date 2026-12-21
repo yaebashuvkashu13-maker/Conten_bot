@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: 78b168ecba21bbe01f06b757a548f7fd2611e4eb
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,49 +45,104 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Busy|VK*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -u - <<'PY'
-          import sqlite3,pathlib,json,re,collections,time
-          db=sqlite3.connect('mlbb-only.sqlite3',timeout=30)
-          data=json.load(open('review-authors-21.json'))
-          def name(k):
-              return (data.get(k) or [None])[0]
-          def norm(s):
-              return re.sub('[^a-z0-9]','',s.lower())
-          with db:
-              db.execute('begin immediate')
-              old=db.execute('select source from batches join reels on id=first_id order by msg limit 10').fetchall()
-              avoid={name(k) for k, in old}
-              print("VK previous",avoid)
-              assert len(old)==10 and None not in avoid
-              assert db.execute('select count(*) from reels').fetchone()[0]==10
-              rows=db.execute("""select p.source, count(*),h.name from pending p join jobs j on p.source=j.id join ml_dates d on d.id=j.id join ml_heroes h on h.id=j.id where d.uploaded>='20260101' and j.state='done' and p.source not in (select source from rejected_recordings) and p.source not in (select source from holds) group by p.source order by min(p.rowid)""").fetchall()
-              candidates=[(k,n,h) for k,n,h in rows if name(k) and name(k) not in avoid and all('gameplayproplayer' not in norm(s) for s in data[k] if s)]
-              print('VK candidates',len(candidates),collections.Counter(name(k) for k,n,h in candidates))
-              picked=[]
-              byname=collections.Counter()
-              byhero=collections.Counter()
-              while candidates and len(picked)<10:
-                  candidates.sort(key=lambda t:(t[1]>3,byname[name(t[0])],byhero[t[2]]))
-                  k,n,h=candidates.pop(0)
-                  files=list(db.execute('select file from pending where source=? order by start',(k,)))
-                  if not all(pathlib.Path(f).is_file() for f, in files): continue
-                  byname[name(k)]+=1
-                  byhero[h]+=1
-                  picked.append(k)
-              print("VK selected",len(picked),byhero)
-              assert len(picked)==10
-              assert len(byname)==10 and all(n<=3 for k,n,h in rows if k in picked)
-              assert db.execute("select count(*) from reels where state='new'").fetchone()[0]==9
-              base=min(db.execute('select min(rowid) from pending').fetchone()[0],0)-100
-              for i,k in enumerate(picked):
-                  db.execute('update pending set rowid=? where rowid=(select min(rowid) from pending where source=?)',(base+i,k))
-              db.execute("update reels set state='skip' where state='new'")
-          for i in range(80):
-              time.sleep(5)
-              results=db.execute('select source,title from reels join batches on first_id=id order by msg limit 10 offset 10').fetchall()
-              if len(results)==10: break
-          print("VK received",len(results),len(set(k for k,t in results)),collections.Counter(name(k) for k,t in results))
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 78b168ecba21bbe01f06b757a548f7fd2611e4eb /opt/metro-bot/release"; then
+          dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
+          [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
+          remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
+          python3 -I - <<'PY' | remote "umask 077; cat > $dir/news.json"
+          import json, os, re
+          sources = re.split(r"[,;\s]+", os.environ["NEWS_SOURCES"].strip())
+          channel = os.environ["NEWS_CHANNEL"].strip()
+          token = os.environ["NEWS_TOKEN"].strip()
+          if not (os.environ["ZERNIO"].strip() and token and re.fullmatch(r"@[a-zA-Z0-9_]{5,32}",channel)
+                  and len(set(sources)) == len(sources) == 10
+                  and all(re.fullmatch(r"[a-zA-Z0-9_.]{1,30}",s) for s in sources)):
+              raise SystemExit("Check news configuration")
+          print(json.dumps(dict(zernio=os.environ["ZERNIO"].strip(),token=token, channel=channel, sources=sources)))
           PY
-          PROVISION
+          remote "cd $dir && bash -s" <<'UPGRADE'
+          set -eu
+          base=/opt/metro-bot
+          app=$base/app/scripts
+          unit=/etc/systemd/system/metro.service
+          "$base/venv/bin/python" -m unittest discover -s tests -p test_pubg_auto.py
+          "$base/venv/bin/python" -m unittest discover -s tests -p test_mlbb_news.py
+          if ! tesseract --list-langs 2>/dev/null | grep -qx rus; then
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus
+          fi
+          tesseract --list-langs | grep -qx eng
+          tesseract --list-langs | grep -qx rus
+          systemd-analyze verify deploy/metro.service
+          files="mlbb_news.py mlbb_mode.py mlbb_kill_banner.py metro_hud.py metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
+          mkdir previous
+          for f in $files; do if test -f "$app/$f"; then cp "$app/$f" previous/; fi; done
+          cp "$unit" previous.service
+          rollback() {
+            if test -f previous.news; then cp -p previous.news /etc/metro-news.json; else unlink /etc/metro-news.json || true; fi
+            install -m644 previous/*.py "$app/"
+            install -m644 previous.service "$unit"
+            systemctl daemon-reload
+            systemctl restart metro
+          }
+          if test -f /etc/metro-news.json; then cp -p /etc/metro-news.json previous.news; fi
+          trap rollback ERR
+          systemctl stop metro
+          "$base/venv/bin/python" - <<'PY'
+          import sqlite3
+          with sqlite3.connect("file:/var/lib/metro-bot/metro-visual.sqlite3?mode=ro",uri=True) as db:
+              db.backup(sqlite3.connect("previous/state.sqlite3"))
+          PY
+          install -d -o root -g metro-bot -m750 "$base/app/history-input"
+          install -m640 -g metro-bot archive/2026-09-13/data/pubg/{pubg_owner_labels,vod_segment_labels}.json "$base/app/history-input/"
+          for f in $files; do install -m644 "scripts/$f" "$app/"; done
+          install -o root -g metro-bot -m640 news.json /etc/metro-news.json
+          unlink news.json
+          install -m644 deploy/metro.service "$unit"
+          systemctl daemon-reload
+          systemctl restart metro
+          sleep 18
+          systemctl is-active --quiet metro
+          systemctl show metro -p WatchdogUSec -p NRestarts
+          invocation=$(systemctl show metro -p InvocationID --value)
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'Metro worker started'
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News moderation started'
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News editor updated=' || true
+          journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -E 'News scheduler started'
+          pid=$(systemctl show metro -p MainPID --value)
+          test "$(ps --ppid "$pid" -o comm= | grep -c '^python')" -eq 4
+          "$base/venv/bin/python" - <<'PY'
+          import sqlite3
+          db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
+          assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
+          print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
+          PY
+          echo 78b168ecba21bbe01f06b757a548f7fd2611e4eb > "$base/release"
+          trap - ERR
+          if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
+            echo "Probe button failed"
+            exit 1
+          fi
+          echo "Probe button accepted"
+          UPGRADE
+          fi
+          remote 'systemctl is-active metro && systemctl show metro -p NRestarts -p SubState'
+          remote 'cd /var/lib/metro-bot && df -h . && free -m && du -sh *cache *queue news.sqlite3; du -sh . 2>/dev/null || true'
+          for attempt in 1; do
+            result=$(remote 'cd /var/lib/metro-bot && python3 -' <<'PY'
+          import sqlite3
+          db=sqlite3.connect("file:news.sqlite3?mode=ro",uri=True)
+          video=sqlite3.connect("file:mlbb-only.sqlite3?mode=ro",uri=True)
+          print("Videos",video.execute("select state,count(*) from jobs group by state").fetchall(),"pending",video.execute("select count(*) from pending").fetchone()[0],"reviews",video.execute("select count(*) from reels").fetchone()[0])
+          print("Channel filter",video.execute("SELECT value FROM ml_state WHERE name='channel_review_v1'").fetchone(),"blocked",video.execute("SELECT count(*) FROM jobs WHERE error='channel blocked'").fetchone()[0])
+          row=db.execute("select status from runs order by day desc limit 1").fetchone()
+          if row:
+              print("News:",row[0],"reviews:",db.execute("select count(*) from news where state='review'").fetchone()[0])
+          PY
+          )
+            echo "$result"
+            if [[ "$result" == *received=* && "$result" != *"reviews: 0" ]]; then break; fi
+            if [[ "$result" == *error* || "$result" == *free_limit* || "$result" == *selected=0* ]]; then break; fi
+            sleep 10
+          done
+          remote 'systemctl is-active arvi-login; systemctl is-active metro; if pgrep -u arvi-clips -x Xtigervnc >/dev/null; then echo desktop-running; else echo desktop-closed; fi'
