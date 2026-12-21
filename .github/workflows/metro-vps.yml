@@ -48,7 +48,6 @@ jobs:
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Busy|VK*) echo "::notice::$line";; esac; done
           set -eu
           cd /var/lib/arvi-clips
-          test ! -e trial-dec21.sent || { echo 'VK already attempted'; exit 0; }
           title=$(cd /var/lib/metro-bot && python3 -c 'import sqlite3;print(sqlite3.connect("file:mlbb-only.sqlite3?mode=ro",uri=True).execute("select title from reels where id=1000000049").fetchone()[0])')
           echo "VK selected $(cat trial-dec21.id)"
           runuser -u arvi-clips -- env CAPTION="$title" PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 flock -n session.lock /opt/arvi-clips/bin/python -u - <<'PY'
@@ -63,55 +62,21 @@ jobs:
                   tab.wait_for_timeout(5000)
                   def clips():
                       return set(re.findall(r'clip-234820335_\d+', ' '.join(tab.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)'))))
-                  before=clips()
-                  print('VK existing',len(before))
-                  tab.get_by_text('Опубликовать',exact=True).click(timeout=10000)
-                  modal=tab.locator('.vkitInternalModalBox').filter(has_text='Mlbb нарезки')
-                  modal.locator('input[type=file]').wait_for(state='attached',timeout=8000)
-                  print('VK confirmed',modal.get_by_text('Mlbb нарезки',exact=True).count())
-                  assert modal.get_by_text('Mlbb нарезки',exact=True).count()==1
-                  modal.locator('input[type=file]').set_input_files('trial-dec21.mp4')
-                  tab.wait_for_timeout(15000)
-                  def inspect():
-                      print('VK labels',[s for s in ['Описание','Mlbb нарезки','Автор','На стене','стен','профил','ошиб','Загрузка','обработ','поделиться','лент','Сообщество','Опубликовать','пост','Далее','недоступ','формат','не удалось','ограничен','обложк','Видимость','Загружено'] if s.lower() in tab.locator('body').inner_text().lower()])
-                      print('VK buttons',tab.evaluate("""()=>[...document.querySelectorAll('button,[role=button],label')].filter(e=>e.getClientRects().length&&/далее|загруз|опубликов|стен|показать|клип|поделить|сохранить|продолж|добавить|готово|отмен|обложк|профил/i.test(e.innerText)&&e.innerText.length<60).map(e=>[e.innerText,e.disabled])"""))
-                      print('VK fields',tab.evaluate("""()=>[...document.querySelectorAll('input,textarea,[contenteditable=true],[role=switch]')].filter(e=>e.getClientRects().length).map(e=>[e.tagName,e.type,e.placeholder,e.checked,e.getAttribute("aria-checked")]).slice(-12)"""))
-                  # Editor ready
-                  assert Path("trial-dec21.id").read_text().strip()=="1000000049"
-                  assert not before
-                  field=tab.get_by_placeholder('О чём ваш клип?')
-                  assert field.is_visible()
                   import os
-                  field.fill(os.environ["CAPTION"]+" #MLBB #MobileLegends")
-                  rows=tab.locator('input[type=checkbox]:visible')
-                  share=0
-                  for row in rows.all():
-                      label=row.evaluate("""e=>{for(let p=e.parentElement;p;p=p.parentElement){if(p.innerText?.trim())return p.innerText.trim().slice(0,90)}return ''}""")
-                      print("VK option",repr(label))
-                      if "истории" in label or "главной сообщества" in label:
-                          if row.is_checked(): row.evaluate("e=>e.click()"); tab.wait_for_timeout(500)
-                          assert not row.is_checked()
-                          share+=1
-                  assert share==2
-                  assert 'mlbb нарезки' in tab.locator('body').inner_text().lower()
-                  assert "Сейчас" in tab.locator("body").inner_text()
-                  awaitable=tab.get_by_role('button',name='Опубликовать',exact=True)
-                  assert awaitable.count()==1
-                  awaitable.click(trial=True,timeout=20000)
-                  with open('trial-dec21.sent','x') as out: out.write('1000000049')
-                  awaitable.click(timeout=10000)
-                  print('VK submitted')
-                  tab.wait_for_timeout(12000)
-                  print('VK result',[s for s in ['успешно','опубликован','обрабатывается','ошибка','не удалось','на модерации','загружен','обработки'] if s in tab.locator('body').inner_text().lower()])
-                  for i in range(3):
-                      tab.goto('https://vk.ru/clips-234820335',wait_until='domcontentloaded')
-                      tab.wait_for_timeout(7000)
-                      if clips()-before:
-                          print('VK link',sorted(clips()-before))
+                  title=os.environ["CAPTION"]
+                  tab.wait_for_timeout(6000)
+                  links=sorted(clips(),reverse=True)
+                  print('VK latest',links[:3])
+                  for link in list(dict.fromkeys(links[:2]+['clip-234820335_456240254'])):
+                      tab.goto('https://vk.ru/'+link,wait_until='domcontentloaded')
+                      tab.wait_for_timeout(6000)
+                      text=' '.join(tab.locator('body').inner_text().split())
+                      match=' '.join(title.split()) in text
+                      print('VK verified',link,match,'#MLBB' in text,'Mlbb нарезки' in text,link in tab.url)
+                      if match and link in tab.url:
+                          print('VK description',title[:95])
+                          Path('trial-dec21.mp4').unlink(missing_ok=True)
                           break
-              except Exception as e:
-                  print('VK error',type(e).__name__,e.__traceback__.tb_lineno)
-                  raise
               finally: c.close()
           PY
           PROVISION
