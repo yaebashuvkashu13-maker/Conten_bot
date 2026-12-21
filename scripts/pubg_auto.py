@@ -62,6 +62,7 @@ def connect():
         title TEXT,slot INTEGER UNIQUE,ref TEXT,cleaned INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS vk_queue(id INTEGER PRIMARY KEY, approved REAL, slot INTEGER, state TEXT DEFAULT 'queued',link TEXT);
     CREATE INDEX IF NOT EXISTS vk_slot ON vk_queue(slot);
+    CREATE TABLE IF NOT EXISTS video_length(id INTEGER PRIMARY KEY,seconds REAL);
     CREATE TABLE IF NOT EXISTS video_requests(id INTEGER PRIMARY KEY,target INTEGER);
     CREATE TABLE IF NOT EXISTS deliveries(stamp REAL);
     CREATE TABLE IF NOT EXISTS cooldown(source TEXT PRIMARY KEY, expires REAL);
@@ -388,6 +389,7 @@ def deliver(db, owner):
             )
         with db:
             if pipeline.MLBB:
+                db.execute("INSERT OR REPLACE INTO video_length VALUES(?,?)",(keys[0],duration))
                 db.execute("INSERT INTO reels(id,msg,state,title) VALUES(?,?,'new',?)",
                            (keys[0],receipt['message_id'],title))
             db.execute("DELETE FROM holds WHERE source=?", (source,))
