@@ -62,12 +62,14 @@ jobs:
               if line.startswith(b'PNG '):
                   import base64
                   img=base64.b64decode(line[4:])
-                  from PIL import Image,ImageOps
-                  import io
-                  q=Image.open(io.BytesIO(img)).convert('RGB')
-                  out=io.BytesIO()
-                  ImageOps.pad(q,(250,250),method=Image.Resampling.NEAREST,color='white').save(out,format='PNG')
-                  img=out.getvalue()
+                  import cv2,numpy as np
+                  q=cv2.imdecode(np.frombuffer(img,np.uint8),0)
+                  qr=cv2.QRCodeDetector()
+                  for mode in (cv2.INTER_AREA,cv2.INTER_NEAREST,cv2.INTER_CUBIC):
+                      out=cv2.resize(q,(250,250),interpolation=mode)
+                      if qr.detectAndDecode(out)[0]:break
+                  else: raise RuntimeError('Unreadable QR')
+                  img=cv2.imencode('.png',out)[1].tobytes()
                   m=send('sendDocument',files={'document':('login.png',img,'image/png')},data={'caption':'QR 250×250. Сохрани файл в галерею. Вход в TikTok через Firefox. Подтверди в TikTok только свой запрос. Не пересылай QR-код.'})
                   print('Studio delivered',flush=True)
               elif line.strip() in (b'connected',b'timeout'):
