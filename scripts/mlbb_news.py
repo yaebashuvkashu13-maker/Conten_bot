@@ -845,7 +845,7 @@ def decide(db, q, owner, api, channel):
 
 
 MORE = threading.Event()
-MENU = [('more_news','Ещё новости'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+MENU = [('more_videos','Ещё видео'),('more_news','Ещё новости'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
         ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
 
 
@@ -1037,7 +1037,11 @@ def report(db):
             v.execute('SELECT count(*) FROM deliveries WHERE stamp>?',(time.time()-86400,)).fetchone()[0],
             v.execute("SELECT count(*) FROM reels WHERE state='published' AND slot>?",(time.time()-86400,)).fetchone()[0]))
         upcoming=v.execute("SELECT slot FROM reels WHERE state='queued' ORDER BY slot LIMIT 6").fetchall()
-        lines.append("Видео в очереди · МСК · "+(", ".join(dt.datetime.fromtimestamp(t,MSK).strftime("%d.%m %H:%M") for t, in upcoming) or "пусто"))
+        lines.append("YouTube + Instagram · МСК · "+(", ".join(dt.datetime.fromtimestamp(t,MSK).strftime("%d.%m %H:%M") for t, in upcoming) or "пусто"))
+        if v.execute("SELECT 1 FROM sqlite_master WHERE name='vk_queue'").fetchone():
+            batches=v.execute("SELECT slot,count(*) FROM vk_queue WHERE state='queued' GROUP BY slot ORDER BY slot LIMIT 6").fetchall()
+            lines.append("VK · МСК · "+(", ".join(dt.datetime.fromtimestamp(t,MSK).strftime("%d.%m %H:%M")+f" × {n}" for t,n in batches) or "пусто"))
+            lines.append("VK требуют проверки · %d"%v.execute("SELECT count(*) FROM vk_queue WHERE state='check'").fetchone()[0])
         scores=v.execute("""SELECT r.title,m.h,m.views FROM ml_metrics m JOIN reels r ON r.id=m.id
             WHERE m.checked>? ORDER BY m.checked DESC LIMIT 6""",(time.time()-86400,)).fetchall()
         lines.append('YouTube · просмотры после заявки')
