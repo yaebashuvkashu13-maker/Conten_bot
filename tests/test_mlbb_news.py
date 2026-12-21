@@ -422,3 +422,36 @@ class PublicFeed(unittest.TestCase):
         n.decide(db,q,7,Mock(),'@channel')
         self.assertEqual(db.execute('SELECT body FROM schedule').fetchone()[0],'⚡ Mobile Legends\n\n'+title)
         db.close()
+
+
+class NewsVideo(unittest.TestCase):
+    def setUp(self):
+        with patch.object(n, "DB", ":memory:"):
+            self.db = n.connect()
+        self.row = dict(timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+                        shortCode="clip1",caption="Обзор механики",type="Video",
+                        videoUrl="https://a.cdninstagram.com/movie.mp4?sig=example")
+
+    def test_video_queue(self):
+        self.assertEqual(n.ingest(self.db,self.row),1)
+        api = Mock()
+        msg = dict(message_id=7,chat=dict(id=9),video=dict(file_id="telegram-id"))
+        with patch.object(n,"preview_video",return_value=msg), patch.object(n.time,"sleep"):
+            self.assertEqual(n.previews(self.db,9,api,"@channel",instagram=True),1)
+        self.assertFalse(self.db.execute("SELECT * FROM schedule").fetchone())
+        n.decide(self.db,{"message":msg,"from":{"id":9},"data":"news:yes:clip1"},9,api,"@channel")
+        slot, = self.db.execute("SELECT slot FROM schedule").fetchone()
+        n.dispatch(self.db,9,api,"@channel",slot)
+        sent = [c.kwargs["json"] for c in api.call_args_list if c.args[0]=="sendVideo"]
+        self.assertEqual([x["video"] for x in sent],["telegram-id"])
+        self.assertNotIn("Источник",sent[0]["caption"])
+
+    def test_invalid_origin(self):
+        self.assertEqual(n.ingest(self.db,dict(self.row,videoUrl="https://a.fbcdn.net@evil.test/a")),0)
+
+    def test_missing_media(self):
+        n.ingest(self.db,self.row)
+        api = Mock()
+        with patch.object(n,"preview_video",side_effect=ValueError):
+            self.assertEqual(n.previews(self.db,9,api,"@channel"),0)
+        api.assert_not_called()
