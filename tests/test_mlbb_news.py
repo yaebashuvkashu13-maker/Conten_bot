@@ -318,3 +318,32 @@ class Review(unittest.TestCase):
     def test_unrelated_sale(self):
         self.assertEqual(n.russian_panel("Распродажа в конце сезона. Link di bio!"),
                          "Распродажа в конце сезона.")
+
+class PublicFeed(unittest.TestCase):
+    def test_preview(self):
+        html=b"""<title>MLBB</title><div class="tgme_widget_message" data-post="NewsMLBB/212">
+        <time datetime="2026-03-01T10:00:00+00:00"></time>
+        <div class="tgme_widget_message_text">New hero in patch <a href="https://t.me/OtherMLBB">MLBB</a></div>
+        <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn4.telesco.pe/file/abc.jpg')"></a>
+        </div>"""
+        rows,others=n.parse_feed('newsmlbb',html)
+        self.assertEqual(others,{'othermlbb'})
+        self.assertEqual(n.origin_url(rows[0]['shortCode']),'https://t.me/newsmlbb/212')
+        self.assertEqual(n.image_urls(rows[0]),['https://cdn4.telesco.pe/file/abc.jpg'])
+        for bad in (b'redeem code',b'promocode',b'#ad','Промокоды'.encode()):
+            self.assertFalse(n.parse_feed('newsmlbb',html.replace(b'New hero',bad))[0])
+        self.assertFalse(n.parse_feed('newsmlbb',html.replace(b'cdn4.telesco.pe',b'cdn4.telesco.pe.fake'))[0])
+
+    def test_queue_without_source(self):
+        with patch.object(n,'DB',':memory:'):
+            db=n.connect()
+        code='TG_newsmlbb_212'
+        title='Обновление героя в новом патче'
+        body=n.render(title,code)
+        db.execute("INSERT INTO news(code,title,created,state,msg,text,target) VALUES(?,?,?,'review',8,?,?)",
+                   (code,title,n.time.time(),body,'@channel'))
+        db.commit()
+        q={'from':{'id':7},'message':{'chat':{'id':7},'message_id':8},'data':'news:yes:'+code}
+        n.decide(db,q,7,Mock(),'@channel')
+        self.assertEqual(db.execute('SELECT body FROM schedule').fetchone()[0],'⚡ Mobile Legends\n\n'+title)
+        db.close()
