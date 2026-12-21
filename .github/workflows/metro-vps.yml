@@ -62,6 +62,7 @@ jobs:
                       print('VK status',r.status,path,urlsplit(tab.url).path=='/'+path)
                       print('VK controls',tab.evaluate("""()=>Array.from(document.querySelectorAll('button,a,[role=button],h1,h2')).filter(e=>e.getClientRects().length).map(e=>[e.innerText,e.title,e.getAttribute('aria-label')].join(' ').trim()).filter(t=>/^(войти|регистрация|загрузить( видео| клип)?|создать( клип)?|добавить( клип)?|управление|клипы|мой профиль|моя страница|mlbb нарезки|вход|войти в вк|подписаться|редактировать|добавить видео|войти через vk id)$/i.test(t))"""))
                       print('VK hints',[s for s in ['Войти','Загрузить клип','Добавить клип','Создать клип','Управление','Моя страница','Регистрация','Подтвердите','проверку','не робот','Доступ ограничен','Вход в VK','Мой профиль','Мои клипы','Mlbb нарезки'] if s.lower() in tab.locator('body').inner_text().lower()])
+                      print('VK buttons',tab.evaluate("""()=>[...new Set(Array.from(document.querySelectorAll('button,a,[role=button],[data-testid],[aria-label],[title]')).filter(e=>e.getClientRects().length).flatMap(e=>[e.getAttribute("data-testid"),e.title,e.getAttribute("aria-label"),e.innerText?.trim(),e.className]).filter(s=>typeof s==="string"&&s.length<65&&/upload|create|add_clip|добавить|загрузить|создать|управление|опубликовать|разместить|публикация|clip.*(action|button|add)/i.test(s)&&!/[0-9]{5}/.test(s)))].slice(0,20)"""))
               finally: c.close()
           PY
           PROVISION
