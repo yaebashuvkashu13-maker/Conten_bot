@@ -72,19 +72,132 @@ def collect(config, db):
     return f"received={len(rows)} selected={count}"
 
 
+# Public Telegram previews only. No account session, invites or arbitrary URLs.
+TG_BASE = ('mlbbcis','mlbbesports','mlbb','TSpiritMLBB','team_yandex_mlbb','AuroraMLBB','Aurevia_MLBB')
+TG_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{3,21}[A-Za-z0-9]')
+NO_CODES = re.compile(r'промо[\s_-]*код|код[ыа]?\s+(?:на наград|активац|обмен)|(?:promo|redeem|redemption|gift|bonus|kode)[\s_-]*(?:code|redeem)|\bredeem\b|cdkey',re.I)
+TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|ставк[аиу]|букмекер|казино|розыгрыш|разыгр|конкурс|реклам|партн[её]р|призов[а-я]* за|скидк|закаж|оплат|подписывай|переходи|покупай|рефераль|пополни|топап|store\b|giveaway|sponsor|top[ -]?up|shop now|join now|#ad\b|realme|1xbet|\.ru\b|\.com\b',re.I)
+TG_TOPIC = re.compile(r'скин|облик|геро|событи|патч|сезон|баланс|турнир|утечк|обновлен|коллаб|бафф|нерф|анонс|чемпионат|жеребь|плей-офф|финал|результат|трансфер|состав|\bm\d+\b|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|season|playoff|roster',re.I)
+TG_IMAGE = re.compile(r"https://cdn\d+\.(?:telesco\.pe|cdn-telegram\.org)/file/[\w.=-]+")
+def origin_url(code):
+    m=re.fullmatch(r'TG_(\w+)_(\d+)',code)
+    if m:
+        return f"https://t.me/{m[1]}/{m[2]}"
+    return f"https://www.instagram.com/p/{code}/"
+
+
+def telegram_feed(name):
+    if not TG_NAME.fullmatch(name):
+        raise ValueError('channel')
+    with requests.get('https://t.me/s/'+name,timeout=(4,10),allow_redirects=False,stream=True) as r:
+        if r.status_code!=200:
+            raise ValueError('public preview unavailable')
+        html=r.raw.read(2_000_001,decode_content=True)
+        if len(html)>2_000_000: raise ValueError('size')
+    return parse_feed(name,html)
+
+
+def parse_feed(name,html):
+    from bs4 import BeautifulSoup
+    soup=BeautifulSoup(html,'html.parser',from_encoding='utf-8')
+    title=soup.title.get_text(' ') if soup.title else ''
+    if not re.search(r'mlbb|mobile\s*legends|мобайл\s*легенд',title,re.I):
+        raise ValueError('unrelated channel')
+    found=set()
+    rows=[]
+    for msg in soup.select('.tgme_widget_message[data-post]'):
+        match=re.fullmatch(re.escape(name)+r'/(\d{1,10})',msg['data-post'],re.I)
+        text=msg.select_one('.tgme_widget_message_text')
+        stamp=msg.select_one('time[datetime]')
+        if not (match and stamp and text): continue
+        caption=' '.join(text.get_text(' ',strip=True).split())
+        if NO_CODES.search(caption) or TG_AD.search(caption): continue
+        for link in text.select('a[href]'):
+            m=re.fullmatch(r'https://t.me/([a-zA-Z0-9_]+)(?:/\d+)?',link['href'])
+            if m and TG_NAME.fullmatch(m[1]) and 'mlbb' in m[1].lower() and not m[1].lower().endswith('bot'):
+                found.add(m[1].lower())
+        if msg.select_one('.tgme_widget_message_video_player,.tgme_widget_message_forwarded_from'): continue
+        if any(re.search(r"donat|betting|casino|promo|topup|shop|1xbet",a["href"],re.I) for a in text.select("a[href]")): continue
+        caption=re.split(r'(?:\s*#\w+\s*){2,}|\s+(?:Подписаться|Наши соцсети|Наш чат)\b',caption,1,flags=re.I)[0]
+        if not TG_TOPIC.search(caption) or len(caption)>1150: continue
+        photos=[]
+        for photo in msg.select('.tgme_widget_message_photo_wrap[style]'):
+            url=TG_IMAGE.search(photo['style'])
+            if url: photos.append(url[0])
+        if not photos or len(caption)>650: continue
+        rows.append(dict(shortCode='TG_'+name.lower()+'_'+match[1],timestamp=stamp['datetime'],
+                         caption=caption,images=photos[:10]))
+    return rows,found
+
+
+def tg_schema(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS tg_sources(name TEXT PRIMARY KEY COLLATE NOCASE, enabled INTEGER, seen REAL);
+    CREATE TABLE IF NOT EXISTS tg_checks(bucket INTEGER PRIMARY KEY, checked INTEGER, added INTEGER);
+    CREATE TABLE IF NOT EXISTS daily_notes(day TEXT PRIMARY KEY);
+    """)
+
+
+def scan_tg(db, channel):
+    tg_schema(db)
+    bucket=int(time.time()//(4*3600))
+    with db:
+        if not db.execute("INSERT OR IGNORE INTO tg_checks VALUES(?,0,0)",(bucket,)).rowcount: return
+    active=list(TG_BASE)+[x for x, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
+    skip={n.lower() for n in active}|{channel.lstrip('@').lower()}
+    added=checked=0
+    candidates=set()
+    for name in active:
+        if name.lower()==channel.lstrip('@').lower(): continue
+        try:
+            rows,others=telegram_feed(name)
+            checked+=1
+            candidates.update(others-skip)
+            for row in reversed(rows):
+                if name.lower() in ('mlbbesports','tspiritmlbb','auroramlbb','aurevia_mlbb','team_yandex_mlbb') and not re.search('скин|облик|патч|бафф|нерф|обновлен',row['caption'],re.I):
+                    count=db.execute("""SELECT count(*) FROM news WHERE created>? AND
+                        (code GLOB 'TG_mlbbesports_*' OR code GLOB 'TG_tspiritmlbb_*' OR code GLOB 'TG_auroramlbb_*'
+                        OR code GLOB 'TG_aurevia_mlbb_*' OR code GLOB 'TG_team_yandex_mlbb_*')""",(time.time()-86400,)).fetchone()[0]
+                    if count>=2: continue
+                added+=ingest(db,row)
+        except Exception as exc:
+            logging.warning("TG public feed %s",type(exc).__name__)
+    for name in sorted(candidates)[:5]:
+        if db.execute("SELECT 1 FROM tg_sources WHERE name=?",(name,)).fetchone(): continue
+        try:
+            rows,_=telegram_feed(name)
+            if any(0<=time.time()-dt.datetime.fromisoformat(r['timestamp']).timestamp()<7*86400 for r in rows):
+                with db: db.execute("INSERT OR IGNORE INTO tg_sources VALUES(?,0,?)",(name,time.time()))
+        except Exception: continue
+    with db:
+        db.execute("UPDATE tg_checks SET checked=?,added=? WHERE bucket=?",(checked,added,bucket))
+        db.execute("DELETE FROM tg_checks WHERE bucket<?",(bucket-180,))
+
+
+def tg_status(db):
+    tg_schema(db)
+    last=db.execute("SELECT checked,added FROM tg_checks ORDER BY bucket DESC LIMIT 1").fetchone()
+    active=list(TG_BASE)+[n for n, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
+    proposed=[n for n, in db.execute("SELECT name FROM tg_sources WHERE enabled=0 ORDER BY seen DESC LIMIT 8")]
+    lines=['Источники Telegram · '+str(len(active)), ' '.join('@'+n for n in active)]
+    if last: lines.append(f'Последняя проверка · открыто {last[0]}, добавлено {last[1]}')
+    if proposed: lines.extend(['Кандидаты · '+' '.join('@'+n for n in proposed),'Добавить канал · /tgadd @имя'])
+    return '\n'.join(lines)
+
+
 def ingest(db, row):
     code = row["shortCode"]
     created = dt.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
     caption = (row.get("caption") or "").strip()
     if (not re.fullmatch(r"[a-zA-Z0-9_-]{4,40}", code) or not 0 <= time.time()-created <= 86400
-            or row.get("isSponsored") or re.search(r"#ad\b|giveaway|реклам",caption,re.I)
+            or NO_CODES.search(caption) or row.get("isSponsored") or re.search(r"#ad\b|giveaway|реклам",caption,re.I)
             or db.execute("SELECT 1 FROM news WHERE code=?", (code,)).fetchone()):
         return 0
     urls = image_urls(row)
     title = " ".join(re.sub(r"https?://\S+|[#@]\S+", "", caption).split())[:650]
     topic = (r"end season sale|m[0-9]+ pass|skin|hero|event|patch|buff|nerf|revamp|starlight|update|"
              r"collab|leak|m[0-9] world|mpl|нов|скин|геро|событи|патч|сезон|баланс|облик|турнир|утечк")
-    if (len(title)<14 or not re.search(topic,title,re.I) or PROMOTION.search(title)
+    if (len(title)<14 or not (re.search(topic,title,re.I) or (code.startswith("TG_") and TG_TOPIC.search(title))) or PROMOTION.search(title)
             or re.search(r"купить|wa\.me",caption,re.I)):
         # Sale cards can contain the news even when their caption is promotional.
         if not urls or not re.search(r"pass|season|musim|sale|скин|сезон|пропуск",caption,re.I):
@@ -98,6 +211,9 @@ def ingest(db, row):
             return 0
         title=descriptions[0]
     for old, in db.execute("SELECT title FROM news WHERE created>?", (time.time()-7*86400,)):
+        norm=lambda x:set(re.findall(r"[a-zа-яё0-9]{3,}",x.lower()))
+        a,b=norm(old),norm(title)
+        if min(len(a),len(b))>=6 and len(a&b)/min(len(a),len(b))>=.72: return 0
         if SequenceMatcher(None, old.casefold(), title.casefold()).ratio() >= .80:
             return 0
     photo = json.dumps(urls) if urls else ""
@@ -120,7 +236,7 @@ def translate(title):
 def render(title, code):
     title = translate(title)
     label = "⚠️ Слухи MLBB" if re.search("утеч|слив|слух|инсайд|leak", title, re.I) else "⚡ Mobile Legends"
-    return f"{label}\n\n{title[:800]}\n\nИсточник https://www.instagram.com/p/{code}/"
+    return f"{label}\n\n{title[:800]}\n\nИсточник {origin_url(code)}"
 
 
 def used(db):
@@ -133,8 +249,8 @@ def image_urls(row):
     urls = row.get("images") or children or [row.get("displayUrl")]
     if not isinstance(urls, list):
         return []
-    return list(dict.fromkeys(u for u in urls if isinstance(u, str) and re.fullmatch(
-        r"https://[\w.-]+\.(cdninstagram\.com|fbcdn\.net)/\S+", u)))[:20]
+    return list(dict.fromkeys(u for u in urls if isinstance(u, str) and (TG_IMAGE.fullmatch(u) or re.fullmatch(
+        r"https://[\w.-]+\.(cdninstagram\.com|fbcdn\.net)/\S+", u))))[:20]
 
 
 def mark_regions(words, width, height):
@@ -410,7 +526,9 @@ def previews(db, owner, api, channel):
     for code, title, photo, saved in db.execute(
             "SELECT code,title,photo,text FROM news WHERE state='ready' ORDER BY created DESC").fetchall():
         try:
+            if NO_CODES.search(title): continue
             body = saved or render(title, code)
+            if NO_CODES.search(body): continue
         except Exception:
             logging.warning("News translation failed")
             continue
@@ -425,7 +543,7 @@ def previews(db, owner, api, channel):
                     if not text.startswith("🔥"):
                         label = "⚠️ Слухи MLBB" if re.search("утеч|слив|слух|инсайд|leak|bocoran",title+" "+text,re.I) else "⚡ Mobile Legends"
                         text = label+"\n\n"+text
-                    body = text+f"\n\nИсточник https://www.instagram.com/p/{code}/"
+                    body = text+f"\n\nИсточник {origin_url(code)}"
             except Exception:
                 logging.warning("News album preview failed")
                 continue
@@ -434,6 +552,7 @@ def previews(db, owner, api, channel):
                     db.execute("UPDATE news SET text=? WHERE code=?", (body,code))
                     db.execute("INSERT OR REPLACE INTO gallery VALUES(?,?,?)",
                                (code,json.dumps(ids),(1<<min(10,len(ids)))-1))
+        if NO_CODES.search(body): continue
         if len(ids)<len(urls):
             api("sendMessage",json=dict(chat_id=owner,text=f"⚠️ Загружено {len(ids)} из {len(urls)} фото. Проверь источник."))
         msg = api("sendMessage",json=dict(chat_id=owner,text=body,**formatting(body),
@@ -514,7 +633,7 @@ def edit_reply(db, msg, owner, api, channel):
         with db:
             db.execute("UPDATE edits SET prompt=NULL WHERE post=?", (post,))
         return notify("Правка отменена.")
-    source = f"Источник https://www.instagram.com/p/{code}/"
+    source = f"Источник {origin_url(code)}"
     body = text.removesuffix(source).strip()
     if not body or body.startswith("/"):
         return notify("Нужен текст. Ответь ещё раз на запрос описания.")
@@ -672,10 +791,12 @@ def decide(db, q, owner, api, channel):
             return toggle(db,owner,api,msg["message_id"],code,int(action[1:]),int(version or 0))
         slot = None
         if action == "yes":
-            footer = f"\n\nИсточник https://www.instagram.com/p/{code}/"
+            footer = f"\n\nИсточник {origin_url(code)}"
             body = (row[2] or "").removesuffix(footer).rstrip()
             if not body or not row[2].endswith(footer):
                 return "Проверь описание и сохрани его заново"
+            if NO_CODES.search(body):
+                return "Промокоды исключены"
             slot = next_slot(db, time.time())
             file_id = msg["photo"][-1]["file_id"] if msg.get("photo") else None
             ids, mask = gallery(db, code)
@@ -693,6 +814,18 @@ def decide(db, q, owner, api, channel):
 def handle(update, owner, api):
     q = update.get("callback_query", {})
     msg = update.get("message", {})
+    cmd=msg.get("text","").strip().split()
+    if cmd and cmd[0] in ("/tgnews","/tgadd","/report") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+        db=connect()
+        try:
+            tg_schema(db)
+            if cmd[0]=="/tgadd" and len(cmd)==2:
+                with db:
+                    db.execute("UPDATE tg_sources SET enabled=1 WHERE name=? AND enabled=0",(cmd[1].lstrip("@"),))
+            body=report(db) if cmd[0]=="/report" else tg_status(db)
+            api("sendMessage",json=dict(chat_id=owner,text=body,link_preview_options={"is_disabled":True}))
+        finally: db.close()
+        return True
     if not q.get("data", "").startswith(("news:","photo:")) and not msg.get("reply_to_message"):
         return False
     if not CONFIG.exists():
@@ -765,9 +898,142 @@ def loop(owner, api):
         time.sleep(60)
 
 
+
+def video_db():
+    db=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True,timeout=10)
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS ml_market(id TEXT PRIMARY KEY,author TEXT,hero TEXT,uploaded TEXT,views INTEGER,checked REAL);
+        CREATE TABLE IF NOT EXISTS ml_metrics(id INTEGER,h INTEGER,views INTEGER,checked REAL,PRIMARY KEY(id,h));
+        CREATE TABLE IF NOT EXISTS ml_scans(bucket INTEGER PRIMARY KEY);
+    """)
+    return db
+
+
+def youtube_count(url):
+    from yt_dlp import YoutubeDL
+    m=re.fullmatch(r'https://(?:(?:www\.)?youtube\.com/(?:shorts/|watch\?v=)|youtu\.be/)([a-zA-Z0-9_-]{11})(?:[?&].*)?',url)
+    if not m: return None
+    with YoutubeDL(dict(quiet=True,no_warnings=True,skip_download=True,ignore_no_formats_error=True,
+                        retries=0,extractor_retries=0,socket_timeout=10)) as yt:
+        info=yt.extract_info('https://www.youtube.com/watch?v='+m[1],download=False)
+        if info and info.get('id')==m[1]:
+            return info.get('view_count')
+
+
+def measurements(db,token):
+    now=time.time()
+    with db:
+        if not db.execute("INSERT OR IGNORE INTO ml_scans VALUES(?)",(int(now//1800),)).rowcount: return
+        db.execute("DELETE FROM ml_scans WHERE bucket<?",(int(now//1800)-96,))
+    for k,ref,slot in db.execute("SELECT id,ref,slot FROM reels WHERE state='published' AND slot>? AND ref IS NOT NULL",(now-74*3600,)).fetchall():
+        # Never backdate a late measurement to a missed checkpoint.
+        for h in (1,6,24,72):
+            if not 0<=now-slot-h*3600<5400: continue
+            if db.execute('SELECT 1 FROM ml_metrics WHERE id=? AND h=?',(k,h)).fetchone(): continue
+            try:
+                resp=requests.get("https://zernio.com/api/v1/posts/"+ref,
+                    headers={"Authorization":"Bearer "+token},timeout=12,allow_redirects=False)
+                resp.raise_for_status()
+                post=resp.json()['post']
+                url=next(t['platformPostUrl'] for t in post['platforms'] if t['platform']=='youtube' and t['status']=='published')
+                views=youtube_count(url)
+                if type(views) is int:
+                    with db: db.execute("INSERT OR IGNORE INTO ml_metrics VALUES(?,?,?,?)",(k,h,views,time.time()))
+            except Exception:
+                logging.warning("YT measurement unavailable")
+
+
+def report(db):
+    import shutil
+    lines=['📊 MLBB · '+day(),tg_status(db)]
+    lines.append('Новости на проверке · %d, в расписании · %d' % (
+        db.execute("SELECT count(*) FROM news WHERE state='review'").fetchone()[0],
+        db.execute("SELECT count(*) FROM schedule").fetchone()[0]))
+    v=video_db()
+    try:
+        stock=v.execute("""SELECT coalesce(sum(n),0) FROM (SELECT (count(*)+2)/3 n FROM pending p
+            JOIN jobs j ON p.source=j.id JOIN ml_dates d ON d.id=j.id WHERE d.uploaded>='20260101'
+            AND p.source NOT IN (SELECT source FROM holds) AND p.source NOT IN (SELECT source FROM rejected_recordings)
+            GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed'))""").fetchone()[0]
+        lines.append('Запас до монтажа · около %d роликов. Свободно %.1f ГБ' % (stock,shutil.disk_usage('.').free/1024**3))
+        lines.append('За 24 ч · отправлено %d, опубликовано через Zernio %d' % (
+            v.execute('SELECT count(*) FROM deliveries WHERE stamp>?',(time.time()-86400,)).fetchone()[0],
+            v.execute("SELECT count(*) FROM reels WHERE state='published' AND slot>?",(time.time()-86400,)).fetchone()[0]))
+        scores=v.execute("""SELECT r.title,m.h,m.views FROM ml_metrics m JOIN reels r ON r.id=m.id
+            WHERE m.checked>? ORDER BY m.checked DESC LIMIT 6""",(time.time()-86400,)).fetchall()
+        lines.append('YouTube · просмотры после заявки')
+        lines.extend([f'{t} · {h} ч · {n}' for t,h,n in scores] or ['Пока нет доступных замеров'])
+        leaders=v.execute("""SELECT hero,author,views,uploaded FROM ml_market WHERE checked>? AND views>0
+            ORDER BY views/max(1,julianday('now')-julianday(substr(uploaded,1,4)||'-'||substr(uploaded,5,2)||'-'||substr(uploaded,7,2))) DESC LIMIT 3""",(time.time()-7*86400,)).fetchall()
+        if leaders:
+            lines.append('Быстрее всего набирают просмотры среди проверенных исходников')
+            lines.extend(f'{hero} · {author} · {n} с {date[6:]}.{date[4:6]}' for hero,author,n,date in leaders)
+    finally: v.close()
+    return '\n'.join(lines)[:3800]
+
+
+def research(owner,api):
+    db=connect()
+    tg_schema(db)
+    while True:
+        try:
+            scan_tg(db,json.loads(CONFIG.read_text())['channel'])
+            v=video_db()
+            try:
+                measurements(v,json.loads(CONFIG.read_text())["zernio"])
+                try: scout(v)
+                except Exception as exc: logging.warning("MLBB scout %s",type(exc).__name__)
+            finally: v.close()
+            if dt.datetime.now(MSK).hour==21:
+                body=report(db)
+                with db:
+                    send=db.execute('INSERT OR IGNORE INTO daily_notes VALUES(?)',(day(),)).rowcount
+                if send: api('sendMessage',json=dict(chat_id=owner,text=body,link_preview_options={'is_disabled':True}))
+        except Exception as exc:
+            logging.warning('MLBB research %s',type(exc).__name__)
+        time.sleep(300)
+
+
+def scout(db):
+    from yt_dlp import YoutubeDL
+    import mlbb_mode as m
+    db.execute('CREATE TABLE IF NOT EXISTS ml_discovery(day TEXT PRIMARY KEY, found INTEGER)')
+    with db:
+        if not db.execute("INSERT OR IGNORE INTO ml_discovery VALUES(?,0)",(day(),)).rowcount: return
+    if db.execute("SELECT 1 FROM pauses WHERE platform='YouTube' AND until>?",(time.time(),)).fetchone(): return
+    start=dt.datetime.now(MSK).date().toordinal()*3
+    total=0
+    for i in range(3):
+        name=m.pick_hero(db,start+i)
+        with YoutubeDL(dict(quiet=True,no_warnings=True,extract_flat=True,socket_timeout=10,retries=0,extractor_retries=0)) as y:
+            entries=y.extract_info(f'ytsearch12:{name} MLBB savage maniac full gameplay after:2025-12-31',download=False)['entries']
+        sources=set()
+        for row in entries:
+            if len(sources)>=2: break
+            if not row or m.eligible(row)!=name or not re.fullmatch(r'[\w-]{11}',row.get('id','')): continue
+            key=row['id']
+            if db.execute('SELECT 1 FROM ml_market WHERE id=?',(key,)).fetchone(): continue
+            url='https://www.youtube.com/watch?v='+key
+            with YoutubeDL(dict(quiet=True,no_warnings=True,skip_download=True,ignore_no_formats_error=True,
+                    socket_timeout=12,retries=0,extractor_retries=0)) as yt:
+                info=yt.extract_info(url,download=False)
+            if info.get('id')!=key or m.eligible(info)!=name or not m.recent(info) or not m.has_handle(info): continue
+            author=info.get('channel_id')
+            if not author or author in sources: continue
+            sources.add(author)
+            with db:
+                m.remember(db,key,info)
+                if db.execute("SELECT count(*) FROM jobs WHERE state='new'").fetchone()[0]<75:
+                    db.execute("INSERT OR IGNORE INTO jobs(id,platform,url) VALUES(?,'YouTube',?)",(key,url))
+                    db.execute("INSERT OR IGNORE INTO ml_heroes VALUES(?,?)",(key,name))
+                total+=1
+                db.execute("UPDATE ml_discovery SET found=? WHERE day=?",(total,day()))
+
+
 def start(owner, api):
     if CONFIG.exists():
         if owner > 0:
+            threading.Thread(target=research, args=(owner,api),daemon=True).start()
             threading.Thread(target=publisher, args=(owner, api), daemon=True).start()
         threading.Thread(target=loop, args=(owner, api), daemon=True).start()
 
