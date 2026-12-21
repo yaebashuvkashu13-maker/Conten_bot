@@ -48,7 +48,7 @@ jobs:
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Busy|VK*) echo "::notice::$line";; esac; done
           cd /var/lib/metro-bot
           runuser -u metro-bot -- env PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python - <<'PY'
-          import mlbb_news as n,json,collections,re
+          import mlbb_news as n,json,collections,re,requests
           cfg=json.loads(n.CONFIG.read_text())
           db=n.connect()
           runs=n.apify(cfg,'acts/apify~instagram-post-scraper/runs?desc=1&limit=5&status=SUCCEEDED')['data']['items']
