@@ -47,40 +47,8 @@ jobs:
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Busy|VK*) echo "::notice::$line";; esac; done
           set -eu
-          cd /var/lib/metro-bot
-          temp=$(mktemp -d)
-          trap 'rm -f "$temp/approved.mp4"; rmdir "$temp"' EXIT
-          k=$(python3 - "$temp" <<'PY'
-          import sqlite3,pathlib,sys,json,urllib.request,urllib.parse,shutil
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          k,ref,title=db.execute("select id,ref,title from reels where state='published' order by msg desc limit 1").fetchone()
-          f=pathlib.Path(f'social-review/{k}.mp4')
-          dest=pathlib.Path(sys.argv[1])/'approved.mp4'
-          if f.is_file() and not f.is_symlink(): shutil.copyfile(f,dest)
-          else:
-              try:
-                  token=json.load(open('/etc/metro-news.json'))['zernio']
-                  req=urllib.request.Request('https://zernio.com/api/v1/posts/'+urllib.parse.quote(ref,safe=''),headers={'Authorization':'Bearer '+token})
-                  post=json.load(urllib.request.urlopen(req,timeout=20))['post']
-                  assert post['status']=='published' and post['content'].startswith(title)
-                  media=post['mediaItems'][0]
-                  assert media['type']=='video' and media['url'].startswith('https://')
-                  with urllib.request.urlopen(media['url'],timeout=60) as r:
-                      data=r.read(60000000)
-                      assert len(data)<60000000 and b'ftyp' in data[:32]
-                      dest.write_bytes(data)
-              except Exception as e:
-                  print(type(e).__name__,getattr(e,'code',0),sys.exc_info()[2].tb_lineno)
-                  sys.exit()
-          print(k)
-          PY
-          )
-          if ! test -s "$temp/approved.mp4"; then echo "VK source unavailable $k"; exit 0; fi
           cd /var/lib/arvi-clips
           test ! -e trial-dec21.sent || { echo 'VK already attempted'; exit 0; }
-          if ! test -e trial-dec21.mp4; then
-          runuser -u arvi-clips -- bash -c 'umask 077; set -C; cat >trial-dec21.mp4; echo "$1" > trial-dec21.id' _ "$k" < "$temp/approved.mp4"
-          fi
           echo "VK selected $(cat trial-dec21.id)"
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 flock -n session.lock /opt/arvi-clips/bin/python -u - <<'PY'
           from playwright.sync_api import sync_playwright
@@ -103,11 +71,10 @@ jobs:
                   assert modal.get_by_text('Mlbb нарезки',exact=True).count()==1
                   modal.locator('input[type=file]').set_input_files('trial-dec21.mp4')
                   tab.wait_for_timeout(15000)
-                  box=tab.locator('.vkitInternalModalBox:visible').last
                   def inspect():
-                      print('VK fields',box.locator('textarea,[contenteditable=true],input[type=text]').count())
-                      print('VK actions',box.locator('button:visible').all_inner_texts()[:15])
-                      print('VK labels',[s for s in ['Описание','Mlbb нарезки','Автор','На стене','стен','профил','ошиб','Загрузка','обработ','поделиться','лент','Сообщество','Опубликовать','пост','Далее','недоступ'] if s.lower() in box.inner_text(timeout=3000).lower()])
+                      print('VK labels',[s for s in ['Описание','Mlbb нарезки','Автор','На стене','стен','профил','ошиб','Загрузка','обработ','поделиться','лент','Сообщество','Опубликовать','пост','Далее','недоступ','формат','не удалось','ограничен','обложк','Видимость','Загружено'] if s.lower() in tab.locator('body').inner_text().lower()])
+                      print('VK buttons',tab.evaluate("""()=>[...document.querySelectorAll('button,[role=button],label')].filter(e=>e.getClientRects().length&&/далее|загруз|опубликов|стен|показать|клип|поделить|сохранить|продолж|добавить|готово|отмен|обложк|профил/i.test(e.innerText)&&e.innerText.length<60).map(e=>[e.innerText,e.disabled])"""))
+                      print('VK fields',tab.evaluate("""()=>[...document.querySelectorAll('input,textarea,[contenteditable=true],[role=switch]')].filter(e=>e.getClientRects().length).map(e=>[e.tagName,e.type,e.placeholder,e.checked,e.getAttribute("aria-checked")]).slice(-12)"""))
                   inspect()
               except Exception as e:
                   print('VK error',type(e).__name__,e.__traceback__.tb_lineno)
