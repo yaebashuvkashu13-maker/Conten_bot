@@ -3,12 +3,13 @@ on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
 jobs:
   deploy:
-    if: github.run_attempt == 1 && github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -40,45 +41,21 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          runuser -u metro-bot -- python3 - <<'PY'
-          import sqlite3,socket,json,pathlib
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True)
-          with db:
-              db.execute("begin immediate")
-              for k,title in db.execute("""select r.id,r.title from reels r join vk_queue v on v.id=r.id left join tiktok_queue t on r.id=t.id
-                  where r.state in ('queued','vk_only') and (t.state='queued' or t.id is null) order by r.state='queued' desc,v.approved desc"""):
-                  path=pathlib.Path('social-review')/f'{int(k)}.mp4'
-                  if title and path.is_file() and not path.is_symlink():break
-              else:raise RuntimeError('No eligible file')
-              db.execute("insert or replace into tiktok_queue(id,state) values(?,'sending')",(k,))
-              print("Studio chosen",k)
-          with socket.socket(socket.AF_UNIX) as sock,path.open('rb') as media:
-              sock.settimeout(330)
-              sock.connect('/run/arvi-upload.sock')
-              sock.sendall((json.dumps([k,title,'tiktok'])+'\n').encode())
-              sock.sendfile(media)
-              sock.shutdown(socket.SHUT_WR)
-              ok=sock.makefile('r').readline(128).strip()=='submitted'
-          with db:db.execute("update tiktok_queue set state=? where id=?",('submitted' if ok else 'check',k))
-          print('Studio submitted',ok)
-          PY
-          cd /var/lib/arvi-clips
+          cd /tmp
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
-          import re,time
+          from urllib.parse import urlsplit
           with sync_playwright() as p:
-              c=p.firefox.launch_persistent_context('tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
               try:
-                  page=c.new_page()
-                  page.goto('https://www.tiktok.com/tiktokstudio/content',wait_until='domcontentloaded',timeout=45000)
-                  page.wait_for_timeout(10000)
-                  for f in page.frames:
-                      text=f.locator('body').inner_text().lower()
-                      print('Studio content', [s for s in ['processing','under review','published','public','everyone','private','just now','minutes ago','mlbb'] if s in text])
-                      for link in f.locator('a[href*="/video/"]').all()[:5]:
-                          m=re.search(r'/video/(\d{17,21})',link.get_attribute('href') or '')
-                          if m and abs(time.time()-(int(m[1])>>32))<1800:print('Studio recent',m[1])
-              finally:c.close()
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
           PY
           PROVISION
