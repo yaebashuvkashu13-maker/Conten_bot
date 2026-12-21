@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 6418df07eb48ce6524707d295153ec2cbbe67663
+          ref: f6c4bbc9e3094589f7d33c3e7acb99efbf30daae
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,7 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx 6418df07eb48ce6524707d295153ec2cbbe67663 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx f6c4bbc9e3094589f7d33c3e7acb99efbf30daae /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -118,7 +118,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo 6418df07eb48ce6524707d295153ec2cbbe67663 > "$base/release"
+          echo f6c4bbc9e3094589f7d33c3e7acb99efbf30daae > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -156,6 +156,7 @@ jobs:
               if result and result[0]: break
               time.sleep(5)
           print("MLBB feeds",result)
+          print("MLBB menu verified",db.execute("select count(*) from menu_setup").fetchone()[0],"feeds",len(n.TG_BASE))
           print("MLBB preview",db.execute("select state,count(*) from news where code glob 'TG_*' group by state").fetchall())
           print("MLBB report length",len(n.report(db)))
           print("MLBB scout",n.video_db().execute("select count(*) from ml_market").fetchone()[0])
