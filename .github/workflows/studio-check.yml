@@ -74,11 +74,11 @@ jobs:
                       page.wait_for_timeout(16000)
                       tip=f.get_by_text('Got it',exact=True)
                       if tip.count()==1 and tip.is_visible():
-                          tip.click(timeout=3000)
+                          print('Studio dialog', [w for w in ['check','copyright','music','allow','turn on','not now','continue','permission','confirm','agree','cancel','discard','save','draft','edit','upload','replace','remind','understand','ok','close','skip','accept','cookie','try','content','mute','notification','schedule','privacy','location','public','settings','audience','pre-check','issues'] if w in ' '.join(f.locator('[role=dialog]').all_inner_texts()).lower()])
                       page.wait_for_timeout(4000)
                       for e in f.locator('button,[role=button],[data-e2e*=post]').all():
                           t=e.inner_text(timeout=1200).strip().lower()
-                          if t in ('post','publish','schedule','save draft','discard','post now','got it','upload','next') or 'post' in (e.get_attribute('data-e2e') or ''):
+                          if t in ('post','publish','schedule','save draft','discard','post now','got it','upload','next','not now','cancel','turn on','allow','ok','skip','continue','agree','confirm','close') or 'post' in (e.get_attribute('data-e2e') or ''):
                               print('Studio',t if len(t)<15 else 'long',e.get_attribute('data-e2e'),e.is_enabled(),e.is_visible())
                       print('Studio checks',[(s,s in f.locator('body').inner_text().lower()) for s in ['post','publish','video uploaded','no issues','not supported','verify','unavailable']])
                       break
