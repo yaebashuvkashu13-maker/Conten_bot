@@ -37,6 +37,20 @@ class Review(unittest.TestCase):
             self.assertEqual([n.previews(self.db,7,self.api,self.target,manual=True) for _ in range(3)],[5,1,0])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM news WHERE state='review' AND code GLOB 'TG_mlbb_*'").fetchone()[0],6)
 
+    def test_latest_audience(self):
+        db=self.db
+        n.audience_schema(db)
+        db.executescript("CREATE TABLE reels(id,title,slot);CREATE TABLE vk_queue(id,slot);INSERT INTO video_length VALUES(1,20);")
+        now=n.time.time()
+        db.execute("INSERT INTO reels VALUES(1,'MLBB · Miya',?)",(now-7200,))
+        for i in [1,0]:
+            n.snapshot(db,1,'instagram',dict(views=100-i,likes=5,igReelsAvgWatchTime=15000),now-i*3600)
+        text=n.audience_text(db,True)
+        self.assertIn("👁 100 · ❤ 5 · 5.0%",text)
+        self.assertIn("15.0 с (75%)",text)
+        self.assertEqual(n.daily_watch([dict(views=10,averageViewDuration=10),dict(views=30,averageViewDuration=20)]),(17.5,None))
+        self.assertEqual(n.daily_watch([]),(None,None))
+
     def decide(self):
         return n.decide(self.db,self.q,7,self.api,self.target)
 
