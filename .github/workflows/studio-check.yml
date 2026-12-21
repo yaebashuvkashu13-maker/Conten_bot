@@ -41,47 +41,21 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          umask 077
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          python3 - "$tmp" <<'PY'
-          import sqlite3,sys,pathlib,shutil
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          for k, in db.execute("select id from reels where state='queued' order by slot"):
-              f=pathlib.Path('social-review')/f'{int(k)}.mp4'
-              if f.is_file() and not f.is_symlink():
-                  shutil.copyfile(f,sys.argv[1]+'/test.mp4')
-                  break
-          else: print('Studio no queued media')
-          PY
-          chown arvi-clips "$tmp" "$tmp/test.mp4"
-          cd "$tmp"
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python -u - <<'PY'
+          cd /tmp
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           from playwright.sync_api import sync_playwright
-          from pathlib import Path
+          from urllib.parse import urlsplit
           with sync_playwright() as p:
-              c=p.firefox.launch_persistent_context('/var/lib/arvi-clips/tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
               try:
-                  page=c.new_page()
-                  page.goto('https://www.tiktok.com/tiktokstudio/upload',wait_until='domcontentloaded',timeout=45000)
-                  page.wait_for_timeout(9000)
-                  for f in page.frames:
-                      inp=f.locator('input[type=file]')
-                      if not inp.count():continue
-                      print('Studio session restored')
-                      inp.first.set_input_files(str(Path('test.mp4').absolute()))
-                      page.wait_for_timeout(16000)
-                      tip=f.get_by_text('Got it',exact=True)
-                      if tip.count()==1 and tip.is_visible():
-                          print('Studio dialog', [w for w in ['check','copyright','music','allow','turn on','not now','continue','permission','confirm','agree','cancel','discard','save','draft','edit','upload','replace','remind','understand','ok','close','skip','accept','cookie','try','content','mute','notification','schedule','privacy','location','public','settings','audience','pre-check','issues'] if w in ' '.join(f.locator('[role=dialog]').all_inner_texts()).lower()])
-                      page.wait_for_timeout(4000)
-                      for e in f.locator('button,[role=button],[data-e2e*=post]').all():
-                          t=e.inner_text(timeout=1200).strip().lower()
-                          if t in ('post','publish','schedule','save draft','discard','post now','got it','upload','next','not now','cancel','turn on','allow','ok','skip','continue','agree','confirm','close') or 'post' in (e.get_attribute('data-e2e') or ''):
-                              print('Studio',t if len(t)<15 else 'long',e.get_attribute('data-e2e'),e.is_enabled(),e.is_visible())
-                      print('Studio checks',[(s,s in f.locator('body').inner_text().lower()) for s in ['post','publish','video uploaded','no issues','not supported','verify','unavailable']])
-                      break
-              finally:c.close()
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
           PY
           PROVISION
