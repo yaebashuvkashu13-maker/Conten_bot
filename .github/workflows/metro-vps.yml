@@ -71,6 +71,10 @@ jobs:
                       tab.goto('https://vk.ru/'+link,wait_until='domcontentloaded')
                       tab.wait_for_timeout(6000)
                       text=' '.join(tab.locator('body').inner_text().split())
+                      meta=' '.join(tab.locator('meta[property^=og]').evaluate_all('els=>els.map(e=>e.content)'))
+                      print('VK details',link,tab.title()[:80],len(text),title[:90],title in meta,tab.locator('video').count(),[x for x in ['обработ','удал','недоступ','Опубликован','Сегодня','сегодня','MLBB','MobileLegends','Ошибка','клип','Загрузить'] if x in text])
+                      print('VK fragment',re.findall(r'MLBB.{0,80}',text+' '+meta,re.I)[:3])
+                      text+=' '+meta
                       match=' '.join(title.split()) in text
                       print('VK verified',link,match,'#MLBB' in text,'Mlbb нарезки' in text,link in tab.url)
                       if match and link in tab.url:
