@@ -320,6 +320,18 @@ class Review(unittest.TestCase):
                          "Распродажа в конце сезона.")
 
 class PublicFeed(unittest.TestCase):
+    def test_text_news(self):
+        def rows(body):
+            html=f"""<title>𝗠𝗟𝗕𝗕</title><div class="tgme_widget_message" data-post="infomlbb/33">
+            <time datetime="2026-03-01T10:00:00+00:00"></time>
+            <div class="tgme_widget_message_text">{body}</div></div>"""
+            return n.parse_feed("infomlbb",html.encode())[0]
+        title="На тестовом сервере вышел патч с изменениями баланса героев и новым обликом."
+        self.assertEqual(rows(title)[0]["images"],[])
+        self.assertFalse(rows(title+" Промокод"))
+        self.assertFalse(rows(title+' <a href="https://t.me/shop">Купить</a>'))
+        self.assertEqual(rows(title+' <a href="https://t.me/TelegCombine_bot/joinDraw?s">Новогодний розыгрыш на 30.000</a> 💎')[0]["caption"],title)
+
     def test_preview(self):
         self.assertTrue(n.TG_NAME.fullmatch("mlbb"))
         self.assertFalse(n.TG_NAME.fullmatch("mlbb/../other"))
