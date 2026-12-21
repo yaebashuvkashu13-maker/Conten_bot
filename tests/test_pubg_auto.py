@@ -62,6 +62,7 @@ class AutoTest(unittest.TestCase):
         self.assertNotIn("👎 ✅", str(msg))
         self.assertEqual(api.call_count, 5)
 
+    @patch.dict(os.environ,HIGHLIGHT_GAME="metro")
     def test_manual_keyboard(self):
         g = bot.guard
         with patch.object(bot, "api") as api:
