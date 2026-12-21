@@ -1,6 +1,7 @@
 """Private owner moderation for MLBB channel posts."""
 import datetime as dt
 import json
+import unicodedata
 import logging
 import re
 import sqlite3
@@ -73,7 +74,7 @@ def collect(config, db):
 
 
 # Public Telegram previews only. No account session, invites or arbitrary URLs.
-TG_BASE = ('mlbbcis','mlbbesports','mlbb','TSpiritMLBB','team_yandex_mlbb','AuroraMLBB','Aurevia_MLBB')
+TG_BASE = ('infomlbb','RedMoon_MLBB','cayen_mlb','mlbbcis','mlbbesports','mlbb','TSpiritMLBB','team_yandex_mlbb','AuroraMLBB','Aurevia_MLBB')
 TG_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{2,21}[A-Za-z0-9]')
 NO_CODES = re.compile(r'промо[\s_-]*код|код[ыа]?\s+(?:на наград|активац|обмен)|(?:promo|redeem|redemption|gift|bonus|kode)[\s_-]*(?:code|redeem)|\bredeem\b|cdkey',re.I)
 TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|ставк[аиу]|букмекер|казино|розыгрыш|разыгр|конкурс|реклам|партн[её]р|призов[а-я]* за|скидк|закаж|оплат|подписывай|переходи|покупай|рефераль|пополни|топап|store\b|giveaway|sponsor|top[ -]?up|shop now|join now|#ad\b|realme|1xbet|\.ru\b|\.com\b',re.I)
@@ -100,7 +101,7 @@ def telegram_feed(name):
 def parse_feed(name,html):
     from bs4 import BeautifulSoup
     soup=BeautifulSoup(html,'html.parser',from_encoding='utf-8')
-    title=soup.title.get_text(' ') if soup.title else ''
+    title=unicodedata.normalize('NFKC',soup.title.get_text(' ')) if soup.title else ''
     if not re.search(r'mlbb|mobile\s*legends|мобайл\s*легенд',title,re.I):
         raise ValueError('unrelated channel')
     found=set()
@@ -111,6 +112,23 @@ def parse_feed(name,html):
         stamp=msg.select_one('time[datetime]')
         if not (match and stamp and text): continue
         caption=' '.join(text.get_text(' ',strip=True).split())
+        if name.lower()=='redmoon_mlbb':
+            caption=re.split(r'\s+Выгодно оформить пополнение алмазов',caption,1,flags=re.I)[0]
+        if name.lower()=='cayen_mlb':
+            caption=re.split(r'\s+❤️?\s*Дайтимчик\b',caption,1,flags=re.I)[0]
+        if name.lower() in ('redmoon_mlbb','cayen_mlb') and re.search(
+                r'буст\b|hornybox|пополнен|выгодно|продаж|вступай|магазин|прайс',caption,re.I):
+            continue
+        if name.lower()=='infomlbb':
+            # A recurring giveaway link is appended to otherwise unrelated news.
+            for link in text.select('a[href^="https://t.me/TelegCombine_bot/joinDraw"]'):
+                if re.fullmatch(r'Новогодний розыгрыш на [\d. ]+',link.get_text(' ',strip=True),re.I):
+                    link.decompose()
+            caption=' '.join(text.get_text(' ',strip=True).split()).rstrip(' 💎')
+            if text.select_one('a[href]') or re.search(
+                    r'мини[ -]?игр|угадай|угадать|победител|раздач|подпи[сш]|вступай|'
+                    r'гарант|продаж|выгодн|https?://|t\.me/|@\w+|стрим|поиграем',caption,re.I):
+                continue
         if NO_CODES.search(caption) or TG_AD.search(caption): continue
         for link in text.select('a[href]'):
             m=re.fullmatch(r'https://t.me/([a-zA-Z0-9_]+)(?:/\d+)?',link['href'])
