@@ -62,15 +62,22 @@ def collect(config, db):
             return "already"
     rows = apify(config, "acts/apify~instagram-post-scraper/run-sync-get-dataset-items",
         params={"maxTotalChargeUsd": "0.15", "timeout": 220, "limit": 50},
-        json={"username": config["sources"], "resultsLimit": 5, "skipPinnedPosts": True,
+        json={"username": config["sources"], "resultsLimit": max(1,50//max(1,len(config["sources"]))), "skipPinnedPosts": True,
               "onlyPostsNewerThan": "1 day", "dataDetailLevel": "detailedData"})
-    count = 0
+    count=empty=duplicate=invalid=0
     for row in rows:
-        try:
-            count += ingest(db, row)
-        except (ValueError, TypeError, KeyError, AttributeError):
+        if not isinstance(row,dict) or not row.get("shortCode") or not row.get("timestamp"):
+            empty+=1
             continue
-    return f"received={len(rows)} selected={count}"
+        try:
+            if db.execute("SELECT 1 FROM news WHERE code=?",(row["shortCode"],)).fetchone():
+                duplicate+=1
+                continue
+            count+=ingest(db,row)
+        except (ValueError,TypeError,KeyError,AttributeError):
+            invalid+=1
+    return (f"received={len(rows)} selected={count} empty={empty} duplicate={duplicate} "
+            f"invalid={invalid} filtered={len(rows)-empty-count-duplicate-invalid}")
 
 
 # Public Telegram previews only. No account session, invites or arbitrary URLs.
@@ -1165,6 +1172,10 @@ def measurements(db,token):
 def report(db):
     import shutil
     lines=['📊 MLBB · '+day(),tg_status(db)]
+    run=db.execute("SELECT day,status FROM runs ORDER BY day DESC LIMIT 1").fetchone()
+    if run and 'empty=' in run[1]:
+        info={k:int(x) for k,x in re.findall(r'(\w+)=(\d+)',run[1])}
+        lines.append(f"Instagram · {run[0]} · постов {info['received']-info['empty']}, пустых ответов {info['empty']}, повторов по ID {info['duplicate']}, отсеяно {info['filtered']}, ошибок {info['invalid']}, в базу {info['selected']}")
     lines.append('Новости на проверке · %d, в расписании · %d' % (
         db.execute("SELECT count(*) FROM news WHERE state='review'").fetchone()[0],
         db.execute("SELECT count(*) FROM schedule").fetchone()[0]))
