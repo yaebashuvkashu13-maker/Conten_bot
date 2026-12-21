@@ -67,6 +67,7 @@ def verify_date(db, key, info):
     if not info or info.get("id") != key or not recent(info) or blocked(info) or not has_handle(info):
         return False
     with db:
+        remember(db,key,info)
         db.execute(
             "INSERT OR REPLACE INTO ml_dates VALUES(?,?)", (key, info["upload_date"])
         )
@@ -133,7 +134,7 @@ def discover(db, bot):
     n = db.execute("SELECT value FROM ml_state WHERE name='turn'").fetchone()[0]
     with db:
         db.execute("UPDATE ml_state SET value=value+1 WHERE name='turn'")
-    name = POOL[n % len(POOL)]
+    name = pick_hero(db,n)
     term = ("savage", "maniac", "triple kill", "top global")[n // len(POOL) % 4]
     with YoutubeDL(
         dict(quiet=True, extract_flat=True, socket_timeout=20, retries=1)
@@ -307,3 +308,42 @@ def stats(db, roles):
         )
     )
     return "\n".join(lines)
+
+def stocked(db):
+    return db.execute("""SELECT coalesce(sum(n),0)>=40 FROM (
+        SELECT (count(*)+2)/3 n FROM pending p JOIN jobs j ON j.id=p.source
+        JOIN ml_dates d ON d.id=p.source AND d.uploaded>='20260101'
+        WHERE p.source NOT IN (SELECT source FROM holds)
+          AND p.source NOT IN (SELECT source FROM rejected_recordings)
+        GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed'))""").fetchone()[0]
+
+
+def remember(db,key,info):
+    db.execute("""CREATE TABLE IF NOT EXISTS ml_market(id TEXT PRIMARY KEY,author TEXT,hero TEXT,uploaded TEXT,views INTEGER,checked REAL)""")
+    name=hero(info.get('title') or '')
+    if name:
+        db.execute('INSERT OR REPLACE INTO ml_market VALUES(?,?,?,?,?,?)',
+            (key,str(info.get('uploader_id') or info.get('channel') or '')[:60],name,
+             info['upload_date'],info.get('view_count'),time.time()))
+
+
+def pick_hero(db,n):
+    # Half of searches are round-robin. Smoothed like rates and 24h views bias the others.
+    default=POOL[n%len(POOL)]
+    if (n//len(POOL))%2==0: return default
+    import math,random,sqlite3
+    try:
+        votes=db.execute("""SELECT h.name,count(*),sum(r.state!='skip') FROM reels r
+            JOIN batches b ON b.first_id=r.id JOIN ml_heroes h ON h.id=b.source
+            WHERE r.state!='new' AND b.stamp>? GROUP BY h.name""",(time.time()-30*86400,)).fetchall()
+        weights={name:0.6+(yes+2)/(total+5) for name,total,yes in votes}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_metrics'").fetchone():
+            scores=db.execute("""SELECT h.name,avg(m.views) FROM ml_metrics m JOIN batches b ON b.first_id=m.id
+                JOIN ml_heroes h ON h.id=b.source WHERE m.h=24 AND m.checked>? GROUP BY h.name HAVING count(*)>=3""",(time.time()-30*86400,)).fetchall()
+            if len(scores)>=2:
+                baseline=1+sum(s for _,s in scores)/len(scores)
+                for name,score in scores:
+                    weights[name]=weights.get(name,1)*min(1.5,max(.65,math.sqrt((1+score)/baseline)))
+        if not weights: return default
+        return random.choices(POOL,[weights.get(h,1) for h in POOL])[0]
+    except sqlite3.OperationalError: return default
