@@ -654,6 +654,8 @@ def rotate(db, key, found, now):
 
 
 def analyze(db, bot):
+    if MLBB and mlbb_mode.stocked(db):
+        return 60, "запас на 40 роликов собран"
     for blocked, platform in db.execute(
         "SELECT id,platform FROM jobs WHERE state='ready' AND id IN (SELECT source FROM rejected_recordings)"
     ).fetchall():
