@@ -59,7 +59,7 @@ def send(api, owner, text, button=BUTTON):
             json={
                 "chat_id": owner,
                 "text": text,
-                "reply_markup": {
+                "reply_markup": {"remove_keyboard": True} if os.getenv("HIGHLIGHT_GAME")=="mlbb" else {
                     "keyboard": [[{"text": button}], [{"text": STATS}]],
                     "resize_keyboard": True,
                     "is_persistent": True,
