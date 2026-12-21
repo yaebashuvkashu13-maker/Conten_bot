@@ -53,13 +53,24 @@ jobs:
           old=db.execute('select source,count(*) from batches join reels on id=first_id group by source').fetchall()
           new=db.execute('select p.source,count(*),j.state from pending p join jobs j on j.id=p.source join ml_dates d on d.id=p.source where p.source not in (select source from rejected_recordings) and p.source not in (select source from holds) group by p.source order by min(p.rowid)').fetchall()
           print("VK",db.execute('select state,count(*) from reels group by state').fetchall(),db.execute('select role,note from activity where role="delivery"').fetchall(),len(new))
+          from yt_dlp import YoutubeDL
+          import json,pathlib,re
           def author(k):
               try:
-                  r=requests.get('https://www.youtube.com/oembed',params={'url':'https://www.youtube.com/watch?v='+k,'format':'json'},timeout=6)
-                  return r.json()['author_url'].split('/')[-1]
-              except: return '?'
-          with concurrent.futures.ThreadPoolExecutor(4) as pool:
-              for row,name in zip(old+new[:25],pool.map(author,[x[0] for x in old+new[:25]])):
-                  print('VK',row,name)
+                  with YoutubeDL(dict(quiet=True,no_warnings=True,skip_download=True,ignore_no_formats_error=True,socket_timeout=10,retries=0,extractor_retries=0)) as y:
+                      info=y.extract_info('https://www.youtube.com/watch?v='+k,download=False)
+                      return [info.get('uploader_id'),info.get('channel_id'),info.get('channel')]
+              except Exception as e: return [None,None,type(e).__name__]
+          with concurrent.futures.ThreadPoolExecutor(3) as pool:
+              keys=[x[0] for x in old+new]
+              f=pathlib.Path('review-authors-21.json')
+              data=json.loads(f.read_text()) if f.exists() else {}
+              ids=[k for k in keys if not data.get(k,[None])[0]]
+              for k,item in zip(ids,pool.map(author,ids)):
+                  data[k]=item
+                  f.write_text(json.dumps(data))
+              print("VK previous",collections.Counter(data[k][0] for k,n in old for i in range(n)))
+              print("VK ready",collections.Counter(data[k][0] for k,n,s in new))
+              print("VK count",sum((n+2)//3 for k,n,s in new if data[k][0] and data[k][0] not in [data[x][0] for x,_ in old]))
           PY
           PROVISION
