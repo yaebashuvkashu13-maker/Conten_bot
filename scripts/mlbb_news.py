@@ -232,6 +232,51 @@ def tg_status(db):
     return '\n'.join(lines)
 
 
+VIDEO_URL = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:cdninstagram\.com|fbcdn\.net)/[^\s\\]+")
+
+
+def preview_video(url, owner, api, body, markup):
+    import subprocess
+    import tempfile
+    if not VIDEO_URL.fullmatch(url):
+        raise ValueError("Invalid media origin")
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = Path(tmp)/"source.mp4", Path(tmp)/"news.mp4"
+        deadline = time.monotonic()+80
+        with requests.get(url, stream=True, allow_redirects=False, timeout=(5,15)) as r, src.open("wb") as f:
+            if r.status_code != 200:
+                raise ValueError("Media unavailable")
+            for chunk in r.iter_content(262144):
+                if f.tell()+len(chunk)>100_000_000 or time.monotonic()>deadline:
+                    raise ValueError("Download limit")
+                f.write(chunk)
+        with src.open("rb") as f:
+            if b"ftyp" not in f.read(64):
+                raise ValueError("Expected MP4")
+        args = ["-protocol_whitelist","file","-f","mov","-i",str(src)]
+        info = json.loads(subprocess.check_output(["ffprobe","-v","error",*args,
+            "-show_entries","stream=codec_type,codec_name,width,height:format=duration",
+            "-of","json"],stderr=subprocess.DEVNULL,timeout=10))
+        duration = float(info["format"]["duration"])
+        video = next(s for s in info["streams"] if s["codec_type"]=="video")
+        if not 0 < duration <= 600 or video["width"]*video["height"]>9000000:
+            raise ValueError("Video limits")
+        codec = ["-c","copy"]
+        if src.stat().st_size>48_000_000 or video["codec_name"]!="h264" or any(
+                s["codec_type"]=="audio" and s["codec_name"]!="aac" for s in info["streams"]):
+            rate = min(3500,int(350000/duration)-100)
+            codec = ["-c:v","libx264","-threads","2","-preset","veryfast","-pix_fmt","yuv420p",
+                     "-b:v",f"{rate}k","-c:a","aac","-b:a","96k"]
+        subprocess.run(["ffmpeg","-nostdin","-loglevel","error",*args,"-map","0:v:0","-map","0:a:0?",
+                        "-map_metadata","-1",*codec,"-movflags","+faststart","-fs","50000000",str(dst)],
+                       stderr=subprocess.DEVNULL,timeout=180,check=True)
+        if not 0 < dst.stat().st_size < 49_000_000:
+            raise ValueError("Telegram size limit")
+        with dst.open("rb") as f:
+            return api("sendVideo",data=dict(chat_id=owner,caption=body,supports_streaming="true",
+                       reply_markup=json.dumps(markup)),files={"video":("news.mp4",f,"video/mp4")})
+
+
 def ingest(db, row):
     code = row["shortCode"]
     created = dt.datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
@@ -240,11 +285,19 @@ def ingest(db, row):
             or NO_CODES.search(caption) or row.get("isSponsored") or re.search(r"#ad\b|giveaway|реклам",caption,re.I)
             or db.execute("SELECT 1 FROM news WHERE code=?", (code,)).fetchone()):
         return 0
-    urls = image_urls(row)
+    video = None
+    if not code.startswith("TG_"):
+        video = next((p["videoUrl"] for p in [row]+(row.get("childPosts") or [])
+                      if isinstance(p,dict) and VIDEO_URL.fullmatch(p.get("videoUrl") or "")),None)
+        if (row.get("type")=="Video" or row.get("videoUrl")) and not video:
+            return 0
+    urls = [] if video else image_urls(row)
     title = " ".join(re.sub(r"https?://\S+|[#@]\S+", "", caption).split())[:650]
     topic = (r"end season sale|m[0-9]+ pass|skin|hero|event|patch|buff|nerf|revamp|starlight|update|"
              r"collab|leak|m[0-9] world|mpl|нов|скин|геро|событи|патч|сезон|баланс|облик|турнир|утечк")
-    if (len(title)<14 or not (re.search(topic,title,re.I) or (code.startswith("TG_") and TG_TOPIC.search(title))) or PROMOTION.search(title)
+    if video:
+        topic += r"|showcase|skill|mechanic|trailer|ability|efek|обзор|механик|навык"
+    if (len(title)<(5 if video else 14) or not (re.search(topic,title,re.I) or (code.startswith("TG_") and TG_TOPIC.search(title))) or PROMOTION.search(title)
             or re.search(r"купить|wa\.me",caption,re.I)):
         # Sale cards can contain the news even when their caption is promotional.
         if not urls or not re.search(r"pass|season|musim|sale|скин|сезон|пропуск",caption,re.I):
@@ -263,7 +316,7 @@ def ingest(db, row):
         if min(len(a),len(b))>=6 and len(a&b)/min(len(a),len(b))>=.72: return 0
         if SequenceMatcher(None, old.casefold(), title.casefold()).ratio() >= .80:
             return 0
-    photo = json.dumps(urls) if urls else ""
+    photo = "video:"+video if video else (json.dumps(urls) if urls else "")
     with db:
         return db.execute("INSERT OR IGNORE INTO news(code,created,title,photo) VALUES(?,?,?,?)",
                           (code, created, title, photo)).rowcount
@@ -581,34 +634,42 @@ def previews(db, owner, api, channel, manual=False, instagram=False):
         except Exception:
             logging.warning("News translation failed")
             continue
-        urls = json.loads(photo) if photo and photo.startswith("[") else ([photo] if photo else [])
-        ids, _ = gallery(db,code)
-        if urls and not ids:
+        if photo and photo.startswith("video:"):
             try:
-                descriptions = []
-                ids = preview_pictures(urls, owner, api, descriptions)
-                if descriptions:
-                    text = descriptions[0]
-                    if not text.startswith("🔥"):
-                        label = "⚠️ Слухи MLBB" if re.search("утеч|слив|слух|инсайд|leak|bocoran",title+" "+text,re.I) else "⚡ Mobile Legends"
-                        text = label+"\n\n"+text
-                    body = text+f"\n\nИсточник {origin_url(code)}"
-            except Exception:
-                logging.warning("News album preview failed")
+                msg = preview_video(photo[6:],owner,api,body,buttons(db,code))
+                photo = "video_id:"+msg["video"]["file_id"]
+            except Exception as exc:
+                logging.warning("Video preview unavailable (%s)",type(exc).__name__)
                 continue
-            if ids:
-                with db:
-                    db.execute("UPDATE news SET text=? WHERE code=?", (body,code))
-                    db.execute("INSERT OR REPLACE INTO gallery VALUES(?,?,?)",
-                               (code,json.dumps(ids),(1<<min(10,len(ids)))-1))
-        if NO_CODES.search(body): continue
-        if len(ids)<len(urls):
-            api("sendMessage",json=dict(chat_id=owner,text=f"⚠️ Загружено {len(ids)} из {len(urls)} фото. Проверь источник."))
-        msg = api("sendMessage",json=dict(chat_id=owner,text=body,**formatting(body),
-            link_preview_options={"is_disabled":True},reply_markup=buttons(db,code)))
+        else:
+            urls = json.loads(photo) if photo and photo.startswith("[") else ([photo] if photo else [])
+            ids, _ = gallery(db,code)
+            if urls and not ids:
+                try:
+                    descriptions = []
+                    ids = preview_pictures(urls, owner, api, descriptions)
+                    if descriptions:
+                        text = descriptions[0]
+                        if not text.startswith("🔥"):
+                            label = "⚠️ Слухи MLBB" if re.search("утеч|слив|слух|инсайд|leak|bocoran",title+" "+text,re.I) else "⚡ Mobile Legends"
+                            text = label+"\n\n"+text
+                        body = text+f"\n\nИсточник {origin_url(code)}"
+                except Exception:
+                    logging.warning("News album preview failed")
+                    continue
+                if ids:
+                    with db:
+                        db.execute("UPDATE news SET text=? WHERE code=?", (body,code))
+                        db.execute("INSERT OR REPLACE INTO gallery VALUES(?,?,?)",
+                                   (code,json.dumps(ids),(1<<min(10,len(ids)))-1))
+            if NO_CODES.search(body): continue
+            if len(ids)<len(urls):
+                api("sendMessage",json=dict(chat_id=owner,text=f"⚠️ Загружено {len(ids)} из {len(urls)} фото. Проверь источник."))
+            msg = api("sendMessage",json=dict(chat_id=owner,text=body,**formatting(body),
+                link_preview_options={"is_disabled":True},reply_markup=buttons(db,code)))
         with db:
-            db.execute("UPDATE news SET state='review',msg=?,text=?,target=? WHERE code=?",
-                       (msg["message_id"], body, channel, code))
+            db.execute("UPDATE news SET state='review',msg=?,text=?,target=?,photo=? WHERE code=?",
+                       (msg["message_id"], body, channel, photo, code))
         sent+=1
         slots -= 1
         if not slots:
@@ -657,7 +718,7 @@ def ask_edit(db, msg, owner, api):
         reply_markup=dict(force_reply=True, input_field_placeholder="Новое описание")))
     db.execute("""INSERT INTO edits(post,prompt,photo) VALUES(?,?,?)
         ON CONFLICT(post) DO UPDATE SET prompt=excluded.prompt, photo=excluded.photo""",
-        (post, result["message_id"], bool(msg.get("photo"))))
+        (post, result["message_id"], bool(msg.get("photo") or msg.get("video"))))
     return "Жду ответ с новым описанием"
 
 
@@ -788,6 +849,9 @@ def dispatch(db, owner, api, channel, now):
             media[0]["caption"] = body
             media[0].update(formatting(body,True))
             api("sendMediaGroup", json=dict(chat_id=channel,media=media))
+        elif file_id and file_id.startswith("video_id:"):
+            api("sendVideo",json=dict(chat_id=channel,video=file_id[9:],caption=body,
+                                      supports_streaming=True,**formatting(body,True)))
         elif file_id:
             api("sendPhoto", json=dict(chat_id=channel, photo=file_id, caption=body, **formatting(body,True)))
         else:
@@ -826,7 +890,7 @@ def decide(db, q, owner, api, channel):
     action, code, version = match.groups()
     with db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute("SELECT state,created,text FROM news WHERE code=? AND msg=? AND target=?",
+        row = db.execute("SELECT state,created,text,photo FROM news WHERE code=? AND msg=? AND target=?",
                          (code, msg.get("message_id"), channel)).fetchone()
         if not row or row[0] != "review":
             return "Уже обработано или устарело"
@@ -854,6 +918,8 @@ def decide(db, q, owner, api, channel):
             if ids:
                 keep = selected(ids, mask)
                 file_id = json.dumps(keep) if len(keep)>1 else next(iter(keep),None)
+            if (row[3] or "").startswith("video_id:"):
+                file_id = row[3]
             db.execute("INSERT INTO schedule VALUES(?,?,?,?)", (code, slot, body, file_id))
             db.execute("UPDATE edits SET prompt=NULL WHERE post=?", (msg["message_id"],))
         db.execute("UPDATE news SET state=? WHERE code=?", ("queued" if slot else action, code))
