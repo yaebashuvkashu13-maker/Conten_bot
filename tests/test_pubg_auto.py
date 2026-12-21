@@ -14,6 +14,29 @@ import pubg_auto as bot
 
 
 class VideoTimes(unittest.TestCase):
+    def test_vk_limits(self):
+        import sqlite3
+        db=sqlite3.connect(':memory:')
+        db.executescript("""CREATE TABLE reels(id INTEGER PRIMARY KEY,msg INTEGER,state TEXT,slot INTEGER UNIQUE,title TEXT);
+        CREATE TABLE vk_queue(id INTEGER PRIMARY KEY, approved REAL, slot INTEGER,state TEXT DEFAULT 'queued',link TEXT);
+        CREATE TABLE video_requests(id INTEGER PRIMARY KEY,target INTEGER);""")
+        start=int(bot.dt.datetime(2027,1,1,8,tzinfo=bot.MSK).timestamp())
+        with patch.object(bot,'api'),patch.object(bot.time,'time',return_value=start):
+            for i in range(16):
+                with db: db.execute("INSERT INTO reels(id,msg,state) VALUES(?,?,'liked')",(i,i))
+                q={'from':{'id':7},'data':f'reel:postvk:{i}','message':{'chat':{'id':7},'message_id':i,'reply_markup':{'inline_keyboard':[]}}}
+                for _ in range(2): bot.reel_action(db,q,7)
+            self.assertEqual(db.execute("SELECT slot,count(*) FROM vk_queue GROUP BY slot ORDER BY slot").fetchall(),[(start+h*3600,n) for h,n in [(1,5),(4,5),(9,5),(25,1)]])
+            self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE slot IS NOT NULL").fetchone()[0],3)
+            self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE state='vk_only'").fetchone()[0],13)
+            bot.more_videos(db,7)
+            bot.more_videos(db,7)
+            self.assertEqual(db.execute("SELECT target FROM video_requests").fetchone()[0],26)
+            self.assertTrue(bot.available(db))
+        with patch.object(bot,'api'),patch.object(bot,'vk_send',return_value='clip-234820335_1') as send,patch.object(bot.time,'time',return_value=start+3600):
+            for _ in range(6): bot.vk_step(db,7)
+            self.assertEqual(send.call_count,5)
+
     def test_calendar(self):
         import sqlite3
         db=sqlite3.connect(':memory:')
