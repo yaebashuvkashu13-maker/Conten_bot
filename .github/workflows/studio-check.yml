@@ -62,7 +62,13 @@ jobs:
               if line.startswith(b'PNG '):
                   import base64
                   img=base64.b64decode(line[4:])
-                  m=send('sendPhoto',files={'photo':('login.png',img,'image/png')},data={'caption':'Вход в TikTok на сервере бота через Firefox. Подтверди в TikTok только свой запрос. Не пересылай QR-код.'})
+                  from PIL import Image,ImageOps
+                  import io
+                  q=Image.open(io.BytesIO(img)).convert('RGB')
+                  out=io.BytesIO()
+                  ImageOps.pad(q,(250,250),method=Image.Resampling.NEAREST,color='white').save(out,format='PNG')
+                  img=out.getvalue()
+                  m=send('sendDocument',files={'document':('login.png',img,'image/png')},data={'caption':'QR 250×250. Сохрани файл в галерею. Вход в TikTok через Firefox. Подтверди в TikTok только свой запрос. Не пересылай QR-код.'})
                   print('Studio delivered',flush=True)
               elif line.strip() in (b'connected',b'timeout'):
                   print('Studio',line.decode().strip(),flush=True)
