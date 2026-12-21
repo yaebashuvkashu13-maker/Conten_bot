@@ -299,11 +299,11 @@ class AutoTest(unittest.TestCase):
                     "-f",
                     "lavfi",
                     "-i",
-                    "color=blue:s=320x180:d=25",
+                    "color=blue:s=320x180:d=29",
                     "-f",
                     "lavfi",
                     "-i",
-                    "sine=frequency=600:duration=25",
+                    "sine=frequency=600:duration=29",
                     str(src),
                 ],
                 check=True,
@@ -320,6 +320,8 @@ class AutoTest(unittest.TestCase):
             self.assertAlmostEqual(metro_mix.join([scene] * 3, target), 37.5, delta=0.2)
             self.assertTrue(metro_mix.render(src, scene, 0, 24))
             self.assertAlmostEqual(metro_mix.join([scene] * 3, target), 72, delta=0.2)
+            self.assertTrue(metro_mix.render(src, scene, 0, 27, lead_in=4))
+            self.assertAlmostEqual(metro_mix.join([scene]*3, target, flexible=True),81,delta=0.3)
             v, a = metro_mix.probe(target)["streams"]
             self.assertEqual(
                 (v["width"], v["height"], a["codec_type"]), (1080, 1920, "audio")
@@ -751,6 +753,16 @@ class PipelineTest(unittest.TestCase):
 
 
 class MlbbTests(unittest.TestCase):
+    def test_lead_in_keeps_end(self):
+        import mlbb_mode as m
+        with patch.object(m,'banners',return_value=[(50,5)]), patch.object(m,'render',return_value=True):
+            for previous,expected in [(-1,29),(30,31),(32,33)]:
+                scene,=m.window(None,Path('.'),(None,3,6),None,0,100,0,100,previous,lambda:None)
+                self.assertEqual(scene[:2],(expected,56))
+        with patch.object(m,'banners',return_value=[(11,3)]), patch.object(m,'render',return_value=True):
+            scene,=m.window(None,Path('.'),(None,1,3),None,0,100,0,100,-1,lambda:None)
+            self.assertEqual(scene[:2],(0,14))
+
     def test_pool_and_streaks(self):
         import mlbb_mode as m
 
