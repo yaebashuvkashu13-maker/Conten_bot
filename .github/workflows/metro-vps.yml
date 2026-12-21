@@ -56,13 +56,21 @@ jobs:
               c=p.firefox.launch_persistent_context('profile',headless=True,locale='ru-RU',accept_downloads=False)
               try:
                   tab=c.new_page()
-                  for path in ['clips-234820335','club234820335']:
+                  for path in ['clips-234820335']:
                       r=tab.goto('https://vk.ru/'+path,wait_until='domcontentloaded',timeout=45000)
                       tab.wait_for_timeout(6000)
                       print('VK status',r.status,path,urlsplit(tab.url).path=='/'+path)
                       print('VK controls',tab.evaluate("""()=>Array.from(document.querySelectorAll('button,a,[role=button],h1,h2')).filter(e=>e.getClientRects().length).map(e=>[e.innerText,e.title,e.getAttribute('aria-label')].join(' ').trim()).filter(t=>/^(войти|регистрация|загрузить( видео| клип)?|создать( клип)?|добавить( клип)?|управление|клипы|мой профиль|моя страница|mlbb нарезки|вход|войти в вк|подписаться|редактировать|добавить видео|войти через vk id)$/i.test(t))"""))
                       print('VK hints',[s for s in ['Войти','Загрузить клип','Добавить клип','Создать клип','Управление','Моя страница','Регистрация','Подтвердите','проверку','не робот','Доступ ограничен','Вход в VK','Мой профиль','Мои клипы','Mlbb нарезки'] if s.lower() in tab.locator('body').inner_text().lower()])
-                      print('VK buttons',tab.evaluate("""()=>[...new Set(Array.from(document.querySelectorAll('button,a,[role=button],[data-testid],[aria-label],[title]')).filter(e=>e.getClientRects().length).flatMap(e=>[e.getAttribute("data-testid"),e.title,e.getAttribute("aria-label"),e.innerText?.trim(),e.className]).filter(s=>typeof s==="string"&&s.length<65&&/upload|create|add_clip|добавить|загрузить|создать|управление|опубликовать|разместить|публикация|clip.*(action|button|add)/i.test(s)&&!/[0-9]{5}/.test(s)))].slice(0,20)"""))
+                      if path.startswith('clips-') and not tab.locator('input[type=file][accept*=video]').count():
+                          b=tab.get_by_text('Опубликовать',exact=True)
+                          if b.count()==1:
+                              async_result=[]
+                              tab.on('filechooser',lambda x:async_result.append(True))
+                              b.click(timeout=5000)
+                              tab.wait_for_timeout(3500)
+                              print('VK modal',len(async_result),tab.locator('input[type=file]').count(),[s for s in ['Выбрать файл','Выбрать видео','От имени','Автор','Выберите сообщество','Загрузка клипа','Новый клип','Выложить клип','Mlbb нарезки','Перетащите','Выберите файл','Загрузить','Моя страница','Добавить клип','Выберите автора','Опубликовать клип','Профиль','Сообщество'] if s.lower() in tab.locator('body').inner_text().lower()])
+                              print('VK ui',tab.evaluate("""()=>[...new Set(Array.from(document.querySelectorAll('button,[role=button],input,[data-testid]')).filter(e=>e.getClientRects().length).flatMap(e=>[e.getAttribute("data-testid"),e.getAttribute("aria-label"),e.className]).filter(s=>typeof s==="string"&&s.length<78&&/upload|owner|author|select|clip|modal|dropzone/i.test(s)&&!/[0-9]{5}/.test(s)))].slice(-15)"""))
               finally: c.close()
           PY
           PROVISION
