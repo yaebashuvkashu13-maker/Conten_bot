@@ -47,20 +47,23 @@ jobs:
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Busy|VK*) echo "::notice::$line";; esac; done
           cd /var/lib/metro-bot
-          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -u - <<'PY'
-          import mlbb_news as n,mlbb_mode as m,concurrent.futures
-          db=n.connect()
+          runuser -u metro-bot -- env PATH=/opt/metro-bot/node_modules/.bin:/opt/metro-bot/venv/bin:/usr/bin:/bin HIGHLIGHT_GAME=mlbb PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -u - <<'PY'
+          import mlbb_news as n,mlbb_mode as m, time
           v=n.video_db()
-          print('VK tg',db.execute("select state,count(*) from news where code glob 'TG_*' group by state").fetchall())
-          print('VK queue',db.execute('select count(*) from schedule').fetchone()[0])
-          print('VK scout',v.execute('select * from ml_discovery').fetchall(),v.execute('select count(*) from ml_market').fetchone(),m.stocked(v))
-          def probe(name):
-              try:
-                  feed,others=n.telegram_feed(name)
-                  print('VK',name,len(feed))
-              except Exception as e: print('VK',name,type(e).__name__)
-          with concurrent.futures.ThreadPoolExecutor(3) as pool:list(pool.map(probe,n.TG_BASE))
-          print('VK worker',v.execute('select role,note from activity where role in ("analysis","delivery")').fetchall())
-          print('VK shots',v.execute('select count(*) from ml_metrics').fetchone())
+          print('VK download',v.execute('select role,note from activity where role in ("download","search")').fetchall())
+          print("VK pauses",v.execute("select platform,round((until-?)/60) from pauses where until>?",(time.time(),time.time())).fetchall())
+          print("VK jobs",v.execute("select state,attempts,count(*) from jobs group by state,attempts limit 12").fetchall())
+          if not v.execute("select 1 from pauses where until>?",(time.time(),)).fetchone():
+              with m.YoutubeDL(dict(quiet=True,no_warnings=True,extract_flat=True,socket_timeout=10,retries=0,extractor_retries=0)) as y:
+                  entries=y.extract_info('ytsearch12:Fanny MLBB savage maniac full gameplay after:2025-12-31',download=False)['entries']
+              print("VK search",len(entries),sum(bool(m.eligible(i)) for i in entries))
+              for e in entries:
+                  if not m.eligible(e): continue
+                  try:
+                      with m.YoutubeDL(dict(quiet=True,no_warnings=True,skip_download=True,ignore_no_formats_error=True,socket_timeout=12,retries=0,extractor_retries=0)) as y:
+                          j=y.extract_info('https://www.youtube.com/watch?v='+e['id'],download=False)
+                      print("VK video",m.eligible(j),m.recent(j),m.has_handle(j),bool(j.get('channel_id')))
+                  except Exception as exc: print("VK lookup",type(exc).__name__)
+                  break
           PY
           PROVISION
