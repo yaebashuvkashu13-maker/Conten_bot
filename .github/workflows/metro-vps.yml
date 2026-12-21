@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: f6c4bbc9e3094589f7d33c3e7acb99efbf30daae
+          ref: 36621997d563d065bca87ef57e81173752d87ab6
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,7 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx f6c4bbc9e3094589f7d33c3e7acb99efbf30daae /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 36621997d563d065bca87ef57e81173752d87ab6 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -75,6 +75,41 @@ jobs:
           tesseract --list-langs | grep -qx eng
           tesseract --list-langs | grep -qx rus
           systemd-analyze verify deploy/metro.service
+          cat >/etc/systemd/system/arvi-upload.socket <<'SOCKET'
+          [Socket]
+          ListenStream=/run/arvi-upload.sock
+          SocketUser=metro-bot
+          SocketMode=0600
+          Accept=yes
+          [Install]
+          WantedBy=sockets.target
+          SOCKET
+          cat >/etc/systemd/system/arvi-upload@.service <<'SERVICE'
+          [Service]
+          User=arvi-clips
+          WorkingDirectory=/var/lib/arvi-clips
+          Environment=PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64
+          ExecStart=/opt/arvi-clips/bin/python -u /opt/arvi-clips/worker.py
+          StandardInput=socket
+          StandardOutput=socket
+          StandardError=journal
+          PrivateTmp=true
+          NoNewPrivileges=true
+          RuntimeMaxSec=300
+          LimitFSIZE=512M
+          UMask=0077
+          SERVICE
+          install -m644 scripts/vk_clip_worker.py /opt/arvi-clips/worker.py
+          systemctl daemon-reload
+          systemctl enable --now arvi-upload.socket
+          runuser -u metro-bot -- python3 - <<'PROBE'
+          import socket
+          with socket.socket(socket.AF_UNIX) as s:
+              s.settimeout(15)
+              s.connect('/run/arvi-upload.sock')
+              s.sendall(b'probe\n')
+              assert s.recv(64).strip()==b'ready'
+          PROBE
           files="mlbb_news.py mlbb_mode.py mlbb_kill_banner.py metro_hud.py metro_history.py build_metro_history.py pubg_auto.py metro_guard.py metro_visual.py metro_mix.py metro_pipeline.py pubg_kill_notification.py"
           mkdir previous
           for f in $files; do if test -f "$app/$f"; then cp "$app/$f" previous/; fi; done
@@ -118,7 +153,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo f6c4bbc9e3094589f7d33c3e7acb99efbf30daae > "$base/release"
+          echo 36621997d563d065bca87ef57e81173752d87ab6 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
