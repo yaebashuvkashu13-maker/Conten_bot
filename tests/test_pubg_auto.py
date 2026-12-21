@@ -18,17 +18,26 @@ class VideoTimes(unittest.TestCase):
         import sqlite3
         db=sqlite3.connect(':memory:')
         db.executescript("""CREATE TABLE reels(id INTEGER PRIMARY KEY,msg INTEGER,state TEXT,slot INTEGER UNIQUE,title TEXT);
+        CREATE TABLE tiktok_queue(id INTEGER PRIMARY KEY,state TEXT DEFAULT 'queued');
         CREATE TABLE vk_queue(id INTEGER PRIMARY KEY, approved REAL, slot INTEGER,state TEXT DEFAULT 'queued',link TEXT);
         CREATE TABLE video_requests(id INTEGER PRIMARY KEY,target INTEGER);""")
         start=int(bot.dt.datetime(2027,1,1,8,tzinfo=bot.MSK).timestamp())
         with patch.object(bot,'api'),patch.object(bot.time,'time',return_value=start):
             for i in range(16):
                 with db: db.execute("INSERT INTO reels(id,msg,state) VALUES(?,?,'liked')",(i,i))
-                q={'from':{'id':7},'data':f'reel:postvk:{i}','message':{'chat':{'id':7},'message_id':i,'reply_markup':{'inline_keyboard':[]}}}
+                q={'from':{'id':7},'data':bot.choices(i,'liked')[0]['callback_data'],'message':{'chat':{'id':7},'message_id':i,'reply_markup':{'inline_keyboard':[]}}}
                 for _ in range(2): bot.reel_action(db,q,7)
             self.assertEqual(db.execute("SELECT slot,count(*) FROM vk_queue GROUP BY slot ORDER BY slot").fetchall(),[(start+h*3600,n) for h,n in [(1,5),(4,5),(9,5),(25,1)]])
             self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE slot IS NOT NULL").fetchone()[0],3)
             self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE state='vk_only'").fetchone()[0],13)
+            self.assertEqual(db.execute("SELECT id FROM tiktok_queue ORDER BY id").fetchall(),[(0,),(1,),(2,)])
+            with patch.object(bot,'vk_send',return_value='submitted') as upload:
+                for key in (1,1,4):bot.tiktok_step(db,key,'Title')
+                upload.assert_called_once_with(1,'Title','tiktok')
+            with patch.object(bot,'vk_send',side_effect=TimeoutError) as upload:
+                for _ in range(2):bot.tiktok_step(db,2,'Title')
+                self.assertEqual(upload.call_count,1)
+                self.assertEqual(db.execute("SELECT state FROM tiktok_queue WHERE id=2").fetchone(),('check',))
             bot.more_videos(db,7)
             bot.more_videos(db,7)
             self.assertEqual(db.execute("SELECT target FROM video_requests").fetchone()[0],26)
