@@ -127,6 +127,15 @@ class Review(unittest.TestCase):
         with patch.object(n,"apify",side_effect=[{"data":{"plan":{"monthlyBasePriceUsd":5}}},{"data":{}}]):
             self.assertEqual(n.collect({}, self.db),"free_limit")
 
+    def test_collection_counts(self):
+        plan={"data":{"plan":{"monthlyBasePriceUsd":0,"monthlyUsageCreditsUsd":5}}}
+        limits={"data":{"current":{"monthlyUsageUsd":1},"limits":{"maxMonthlyUsageUsd":5}}}
+        rows=[{"error":"no_items"},self.row,dict(self.row,shortCode='newid',caption='Просто привет'),dict(self.row,shortCode='added',caption='В следующем патче изменят баланс снаряжения')]
+        with patch.object(n,'apify',side_effect=[plan,limits,rows]) as api:
+            status=n.collect({"sources":list(range(20))},self.db)
+            self.assertEqual(api.call_args.kwargs['json']['resultsLimit'],2)
+            self.assertEqual(status,'received=4 selected=1 empty=1 duplicate=1 invalid=0 filtered=1')
+
     def test_once(self):
         plan = {"data":{"plan":{"monthlyBasePriceUsd":0,"monthlyUsageCreditsUsd":5}}}
         limits = {"data":{"current":{"monthlyUsageUsd":1},"limits":{"maxMonthlyUsageUsd":5}}}
