@@ -845,7 +845,7 @@ def decide(db, q, owner, api, channel):
 
 
 MORE = threading.Event()
-MENU = [('more_videos','Ещё видео'),('more_news','Ещё новости'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+MENU = [('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
         ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
 
 
@@ -874,10 +874,16 @@ def handle(update, owner, api):
     q = update.get("callback_query", {})
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
-    if cmd and cmd[0] in ("/tgnews","/tgadd","/report","/more_news") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+    if cmd and cmd[0] in ("/analytics","/tgnews","/tgadd","/report","/more_news") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
         db=connect()
         try:
             tg_schema(db)
+            if cmd[0]=="/analytics":
+                v=video_db()
+                try: body=audience_text(v,True)
+                finally: v.close()
+                api("sendMessage",json=dict(chat_id=owner,text=body))
+                return True
             if cmd[0]=="/more_news":
                 busy=MORE.is_set()
                 MORE.set()
@@ -976,6 +982,135 @@ def loop(owner, api):
 
 
 
+def audience_schema(db):
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS video_length(id INTEGER PRIMARY KEY,seconds REAL);
+    CREATE TABLE IF NOT EXISTS audience(id INTEGER,platform TEXT,bucket INTEGER,checked REAL,
+        views INTEGER,likes INTEGER,seconds REAL,percent REAL,PRIMARY KEY(id,platform,bucket));
+    CREATE TABLE IF NOT EXISTS watch_yt(id INTEGER PRIMARY KEY,checked REAL,seconds REAL,percent REAL);
+    CREATE TABLE IF NOT EXISTS audience_runs(bucket INTEGER PRIMARY KEY);
+    """)
+
+
+def positive(x):
+    return x if type(x) in (float,int) and x>0 else None
+
+
+def daily_watch(days):
+    def weighted(key):
+        pairs=[(d['views'],d[key]) for d in days if positive(d.get('views')) and positive(d.get(key))]
+        return sum(n*x for n,x in pairs)/sum(n for n,x in pairs) if pairs else None
+    return weighted("averageViewDuration"),weighted("averageViewPercentage")
+
+
+def snapshot(db,k,p,data,now,seconds=None,percent=None):
+    if p=='instagram' and positive(data.get('igReelsAvgWatchTime')):
+        seconds=data['igReelsAvgWatchTime']/1000
+    if seconds and percent is None:
+        length=db.execute("SELECT seconds FROM video_length WHERE id=?",(k,)).fetchone()
+        duration=positive(data.get("videoDurationSeconds")) or (length and positive(length[0]))
+        if duration: percent=100*seconds/duration
+    def count(field):
+        x=data.get(field)
+        return x if type(x)==int and x>=0 else None
+    views,likes=count('views'),count('likes')
+    if views is None and likes is None and seconds is None: return
+    with db:
+        db.execute("INSERT OR REPLACE INTO audience VALUES(?,?,?,?,?,?,?,?)",
+                   (k,p,int(now//3600),now,views,likes,seconds,percent))
+
+
+def audience_sync(db,token):
+    now=time.time()
+    bucket=int(now//3600)
+    with db:
+        if not db.execute("INSERT OR IGNORE INTO audience_runs VALUES(?)",(bucket,)).rowcount: return
+        db.execute("DELETE FROM audience WHERE checked<?",(now-31*86400,))
+        db.execute("DELETE FROM audience_runs WHERE bucket<?",(bucket-48,))
+    def get(path,**params):
+        r=requests.get("https://zernio.com/api/v1/"+path,params=params,
+            headers={"Authorization":"Bearer "+token},timeout=15,allow_redirects=False)
+        r.raise_for_status()
+        return r.json()
+    refs={ref:k for k,ref in db.execute("SELECT id,ref FROM reels WHERE ref IS NOT NULL AND slot>?",(now-10*86400,))}
+    if refs:
+        try:
+            rows=get("analytics",source="late",limit=100,fromDate=dt.datetime.fromtimestamp(now-11*86400,MSK).date().isoformat())['posts']
+        except Exception:
+            logging.warning("Audience unavailable")
+            rows=[]
+        # Refresh the oldest YouTube watch totals first. Finalized days only.
+        for k,ref in db.execute("""SELECT r.id,r.ref FROM reels r LEFT JOIN watch_yt w ON w.id=r.id
+                WHERE r.ref IS NOT NULL AND r.slot>? AND (w.checked IS NULL OR w.checked<?)
+                ORDER BY coalesce(w.checked,0),r.slot LIMIT 2""",(now-10*86400,now-12*3600)).fetchall():
+            seconds=percent=None
+            try:
+                t=next(t for t in get("posts/"+ref)["post"]["platforms"] if t["platform"]=="youtube" and t["status"]=="published")
+                account=t["accountId"]
+                stats=get("analytics/youtube/daily-views",videoId=t["platformPostId"],
+                          accountId=account["_id"] if isinstance(account,dict) else account)
+                seconds,percent=daily_watch(stats["dailyViews"])
+            except Exception:
+                logging.warning("YouTube watch data unavailable")
+            with db:
+                db.execute("""INSERT INTO watch_yt VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                    checked=excluded.checked,seconds=coalesce(excluded.seconds,seconds),
+                    percent=coalesce(excluded.percent,percent)""",(k,now,seconds,percent))
+        for row in rows:
+            k=refs.get(row.get("latePostId") or row.get("_id"))
+            if not k: continue
+            entries=row.get("platformAnalytics") or row.get("platforms") or []
+            if row.get("platform") in ("youtube","instagram"): entries=[row]
+            for part in entries:
+                p=part.get("platform")
+                if p not in ("youtube","instagram"): continue
+                watch=db.execute("SELECT seconds,percent FROM watch_yt WHERE id=?",(k,)).fetchone() if p=='youtube' else None
+                snapshot(db,k,p,part.get("analytics") or {},now,*(watch or ()))
+    if bucket%3==0:
+        from yt_dlp import YoutubeDL
+        for k,link in db.execute("""SELECT id,link FROM vk_queue WHERE state='published' AND slot>?
+                ORDER BY coalesce((SELECT max(checked) FROM audience WHERE platform='vk' AND id=vk_queue.id),0) LIMIT 5""",(now-7*86400,)).fetchall():
+            if not re.fullmatch(r'clip-234820335_\d+',link or ''): continue
+            try:
+                with YoutubeDL(dict(quiet=True,no_warnings=True,skip_download=True,retries=0,socket_timeout=8)) as yt:
+                    info=yt.extract_info('https://vk.ru/'+link,download=False)
+                snapshot(db,k,'vk',dict(views=info.get('view_count'),likes=info.get('like_count')),now)
+            except Exception:
+                logging.warning("VK public counts unavailable")
+
+
+def audience_text(v,detail=False):
+    lines=['📈 Ролики за 7 дней · последние замеры']
+    since=time.time()-7*86400
+    for p,label in [('youtube','YouTube'),('instagram','Instagram'),('vk','VK Клипы')]:
+        rows=v.execute("""SELECT r.title,a.views,a.likes,a.seconds,a.percent,a.checked FROM audience a
+            JOIN reels r ON r.id=a.id LEFT JOIN vk_queue q ON q.id=r.id
+            WHERE a.platform=? AND (CASE WHEN a.platform='vk' THEN q.slot ELSE r.slot END)>?
+            AND a.bucket=(SELECT max(b.bucket) FROM audience b WHERE b.platform=a.platform AND b.id=a.id)
+            ORDER BY a.views DESC""",(p,since)).fetchall()
+        if not rows:
+            lines.append(label+' · нет замеров')
+            continue
+        def total(i):
+            values=[r[i] for r in rows if r[i] is not None]
+            return str(sum(values)) if values else '—'
+        pairs=[r for r in rows if r[1] and r[2] is not None]
+        rate=f"{100*sum(r[2] for r in pairs)/sum(r[1] for r in pairs):.1f}%" if pairs else '—'
+        lines.append(f"{label} · {len(rows)} шт. · 👁 {total(1)} · ❤ {total(2)} · {rate}")
+        if detail:
+            for title,views,likes,sec,pct,stamp in rows[:5]:
+                watch=f'{sec:.1f} с' if sec else '—'
+                if pct: watch+=f' ({pct:.0f}%)'
+                lines.append(f"  {title.removeprefix('MLBB · ')[:58]} · 👁 {views if views!=None else '—'} · ❤ {likes if likes!=None else '—'} · ⏱ {watch}")
+        else:
+            times=[r[3] for r in rows if r[3]]
+            if times: lines.append(f'Среднее по {len(times)} роликам · {sum(times)/len(times):.1f} с')
+    if detail:
+        lines.append("По каждой площадке показаны до 5 лидеров по просмотрам. Процент рядом с ❤ — лайки на просмотр. ⏱ — среднее время и доля длины ролика. Повторы могут дать больше 100%. Знак — означает отсутствие данных. YouTube может задерживать время просмотра на 3 дня.")
+    else: lines.append('Подробности · /analytics')
+    return '\n'.join(lines)
+
+
 def video_db():
     db=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True,timeout=10)
     db.executescript("""
@@ -983,6 +1118,7 @@ def video_db():
         CREATE TABLE IF NOT EXISTS ml_metrics(id INTEGER,h INTEGER,views INTEGER,checked REAL,PRIMARY KEY(id,h));
         CREATE TABLE IF NOT EXISTS ml_scans(bucket INTEGER PRIMARY KEY);
     """)
+    audience_schema(db)
     return db
 
 
@@ -1042,6 +1178,7 @@ def report(db):
             batches=v.execute("SELECT slot,count(*) FROM vk_queue WHERE state='queued' GROUP BY slot ORDER BY slot LIMIT 6").fetchall()
             lines.append("VK · МСК · "+(", ".join(dt.datetime.fromtimestamp(t,MSK).strftime("%d.%m %H:%M")+f" × {n}" for t,n in batches) or "пусто"))
             lines.append("VK требуют проверки · %d"%v.execute("SELECT count(*) FROM vk_queue WHERE state='check'").fetchone()[0])
+        lines.append(audience_text(v))
         scores=v.execute("""SELECT r.title,m.h,m.views FROM ml_metrics m JOIN reels r ON r.id=m.id
             WHERE m.checked>? ORDER BY m.checked DESC LIMIT 6""",(time.time()-86400,)).fetchall()
         lines.append('YouTube · просмотры после заявки')
@@ -1066,6 +1203,8 @@ def research(owner,api):
             scan_tg(db,json.loads(CONFIG.read_text())['channel'])
             v=video_db()
             try:
+                try: audience_sync(v,json.loads(CONFIG.read_text())["zernio"])
+                except Exception as exc: logging.warning("Audience %s",type(exc).__name__)
                 measurements(v,json.loads(CONFIG.read_text())["zernio"])
                 try: scout(v)
                 except Exception as exc: logging.warning("MLBB scout %s",type(exc).__name__)
