@@ -42,20 +42,60 @@ jobs:
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
           cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
+          umask 077
+          sender=$(mktemp)
+          trap 'rm -f "$sender"' EXIT
+          cat > "$sender" <<'PY'
+          import sys,requests,shlex
+          cfg={}
+          for line in open('/etc/metro-bot.env'):
+              k,_,v=line.strip().partition('=')
+              if k in ('OWNER_ID','BOT_TOKEN'): cfg[k]=shlex.split(v)[0]
+          owner=int(cfg['OWNER_ID'])
+          assert owner>0
+          def send(method,**kw):
               try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+                  return requests.post('https://api.telegram.org/bot'+cfg['BOT_TOKEN']+'/'+method,data={'chat_id':owner,**kw.pop('data',{})},timeout=15,**kw).json()['result']
+              except Exception:
+                  raise RuntimeError('Telegram error') from None
+          for line in sys.stdin.buffer:
+              if line.startswith(b'PNG '):
+                  import base64
+                  img=base64.b64decode(line[4:])
+                  m=send('sendPhoto',files={'photo':('login.png',img,'image/png')},data={'caption':'Вход в TikTok на сервере бота через Firefox. Подтверди в TikTok только свой запрос. Не пересылай QR-код.'})
+                  print('Studio delivered',flush=True)
+              elif line.strip() in (b'connected',b'timeout'):
+                  print('Studio',line.decode().strip(),flush=True)
+                  if 'm' in globals():send('deleteMessage',data={'message_id':m['message_id']})
+                  send('sendMessage',data={'text':'TikTok Studio открыта, видео не публиковалось.' if line.strip()==b'connected' else 'Вход в TikTok не подтверждён. Понадобится новый QR-код.'})
+          PY
+          set -o pipefail
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python -u - <<'PY' | /opt/metro-bot/venv/bin/python "$sender"
+          from playwright.sync_api import sync_playwright
+          import base64,re
+          with sync_playwright() as p:
+              c=p.firefox.launch_persistent_context('/var/lib/arvi-clips/tiktok-profile',headless=True,locale='en-US',accept_downloads=False,device_scale_factor=2)
+              try:
+                  page=c.new_page()
+                  page.goto('https://www.tiktok.com/tiktokstudio/upload',wait_until='domcontentloaded',timeout=45000)
+                  page.wait_for_timeout(6000)
+                  def ready():
+                      return any(f.locator('input[type=file]').count() for f in page.frames)
+                  if not ready():
+                      page.get_by_text(re.compile('use qr code',re.I)).first.click(timeout=15000)
+                      page.wait_for_timeout(3500)
+                      for loc in page.locator('canvas,img,svg').all():
+                          b=loc.bounding_box()
+                          if b and 125<=b['width']<=330 and abs(b['width']-b['height'])<6:
+                              print('PNG '+base64.b64encode(page.screenshot(clip=dict(x=b['x']-10,y=b['y']-10,width=b['width']+20,height=b['height']+20))).decode())
+                              break
+                      else:
+                          raise RuntimeError('QR not rendered')
+                      for i in range(90):
+                          page.wait_for_timeout(2000)
+                          if ready():break
+                  print('connected' if ready() else 'timeout')
               finally:
-                  browser.close()
+                  c.close()
           PY
           PROVISION
