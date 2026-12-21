@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: af6a17eb7bceffeb55c91bfffc89c87218431480
+          ref: 7889ef916d6556061bbdc217166737d93006b302
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,7 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx af6a17eb7bceffeb55c91bfffc89c87218431480 /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 7889ef916d6556061bbdc217166737d93006b302 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -153,7 +153,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo af6a17eb7bceffeb55c91bfffc89c87218431480 > "$base/release"
+          echo 7889ef916d6556061bbdc217166737d93006b302 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
@@ -191,6 +191,7 @@ jobs:
               if result and result[0]: break
               time.sleep(5)
           print("MLBB feeds",result)
+          print("MLBB blocked active",db.execute("select count(*) from news where state in ('ready','review') and (code glob 'TG_mlbb_[0-9]*' or code glob 'TG_team_yandex_mlbb_*')").fetchone()[0])
           print("MLBB menu verified",db.execute("select count(*) from menu_setup").fetchone()[0],"feeds",len(n.TG_BASE))
           print("MLBB preview",db.execute("select state,count(*) from news where code glob 'TG_*' group by state").fetchall())
           print("MLBB report length",len(n.report(db)))
