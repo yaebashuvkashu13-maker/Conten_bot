@@ -378,6 +378,7 @@ def deliver(db, owner):
             OUT.mkdir(exist_ok=True)
             shutil.copyfile(output,OUT/f"{keys[0]}.mp4")
             keyboard.append(choices(keys[0],"new"))
+            keyboard.append(download_row(keys[0]))
         with output.open("rb") as stream:
             receipt=api(
                 "sendVideo",
@@ -697,12 +698,53 @@ def vk_loop(owner):
         time.sleep(5)
 
 
+def download_row(key):
+    return [dict(text="📥 Скачать файл", callback_data=f"reel:download:{key}")]
+
+
+_download_lock = threading.Lock()
+
+
+def send_mp4(owner, key, msg):
+    try:
+        try:
+            stream = (OUT / f"{key}.mp4").open("rb")
+        except FileNotFoundError:
+            import io
+            path = api("getFile", json={"file_id": msg["video"]["file_id"]})["file_path"]
+            response = requests.get(f"https://api.telegram.org/file/bot{os.environ['BOT_TOKEN']}/{path}", timeout=60)
+            response.raise_for_status()
+            stream = io.BytesIO(response.content)
+        with stream:
+            api("sendDocument", data={"chat_id": owner, "reply_to_message_id": msg["message_id"],
+                                      "disable_content_type_detection": "true"},
+                files={"document": (f"MLBB-{key}.mp4", stream, "application/octet-stream")})
+    except Exception:
+        try:
+            api("sendMessage", json={"chat_id": owner, "text": "Не удалось отправить MP4. Открой исходное видео → ⋮ → Сохранить в галерею."})
+        except Exception:
+            logging.warning("MP4 delivery notification failed")
+    finally:
+        _download_lock.release()
+
+
 def reel_action(db,q,owner):
     msg=q.get("message",{})
-    m=re.fullmatch(r"reel:(like|skip|publish|postvk|postall|info):(\d+)",q.get("data",""))
+    m=re.fullmatch(r"reel:(like|skip|publish|postvk|postall|info|download):(\d+)",q.get("data",""))
     if not m or owner<=0 or q["from"]["id"]!=owner or msg["chat"]["id"]!=owner:
         return "Недоступно"
     action,k=m.groups()
+    if action=="download":
+        if not db.execute("SELECT 1 FROM reels WHERE id=? AND msg=?", (k,msg["message_id"])).fetchone():
+            return "Видео не найдено"
+        if not _download_lock.acquire(blocking=False):
+            return "Дождись отправки предыдущего файла"
+        try:
+            threading.Thread(target=send_mp4,args=(owner,k,msg),daemon=True).start()
+        except Exception:
+            _download_lock.release()
+            raise
+        return "Отправляю MP4 файлом"
     with db:
         db.execute("BEGIN IMMEDIATE")
         row=db.execute("SELECT state,slot FROM reels WHERE id=? AND msg=?", (k,msg["message_id"])).fetchone()
@@ -729,6 +771,7 @@ def reel_action(db,q,owner):
             rows.append([dict(text=dt.datetime.fromtimestamp(slot,MSK).strftime(("YT + IG + TikTok" if db.execute("SELECT 1 FROM tiktok_queue WHERE id=?",(k,)).fetchone() else "YouTube + Instagram")+" · %d.%m %H:%M"),callback_data=f"reel:info:{k}")])
     else:
         rows.append(choices(k,state,slot))
+    rows.append(download_row(k))
     if rows!=msg["reply_markup"]["inline_keyboard"]:
         api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=msg["message_id"],reply_markup=dict(inline_keyboard=rows)))
     if vk:
