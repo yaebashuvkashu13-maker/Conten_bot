@@ -14,6 +14,23 @@ import pubg_auto as bot
 
 
 class VideoTimes(unittest.TestCase):
+    def test_download(self):
+        import sqlite3
+        db=sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE reels(id INTEGER,msg INTEGER,state TEXT)")
+        db.execute("INSERT INTO reels VALUES(3,4,'new')")
+        msg=dict(chat=dict(id=7),message_id=4)
+        q={"from":{"id":7},"message":msg,"data":bot.download_row(3)[0]["callback_data"]}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bot,"OUT",Path(tmp)), patch.object(bot,"api") as api, patch.object(bot.threading,"Thread") as thread:
+            (Path(tmp)/"3.mp4").write_bytes(b"video")
+            self.assertEqual(bot.reel_action(db,q,8),"Недоступно")
+            thread.assert_not_called()
+            thread.return_value.start.side_effect=lambda: bot.send_mp4(7,"3",msg)
+            api.side_effect=lambda method,**kw: self.assertEqual((method,kw["files"]["document"][1].read()),("sendDocument",b"video"))
+            self.assertIn("MP4",bot.reel_action(db,q,7))
+            api.assert_called_once()
+            self.assertEqual(db.execute("SELECT state FROM reels").fetchone()[0],"new")
+
     def test_vk_limits(self):
         import sqlite3
         db=sqlite3.connect(':memory:')
