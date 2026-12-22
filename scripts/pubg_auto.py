@@ -680,6 +680,8 @@ def vk_step(db,owner):
             db.execute("UPDATE vk_queue SET state=?,link=? WHERE id=?",("published" if ok else "check",result if ok else None,k))
             if ok: db.execute("UPDATE reels SET state='vk_done' WHERE id=? AND state='vk_only'",(k,))
         note="VK · https://vk.ru/"+result if ok else "⚠️ Проверь VK Клипы. Публикация не подтверждена, автоматического повтора нет."
+        if result=="not_ready":
+            note="⚠️ ВК не активировал кнопку за 2 минуты. Бот не нажимал «Опубликовать». Клип сохранён для проверки."
     api("sendMessage",json=dict(chat_id=owner,text=note,reply_parameters=dict(message_id=msg,allow_sending_without_reply=True)))
 
 
