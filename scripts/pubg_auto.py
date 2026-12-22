@@ -675,11 +675,15 @@ def vk_step(db,owner):
     else:
         try: result=vk_send(k,title)
         except Exception: result="check"
+        accepted=re.fullmatch(r"vk_accepted(?::(clip-234820335_\d+))?",result)
         ok=bool(re.fullmatch(r"clip-234820335_\d+",result))
         with db:
-            db.execute("UPDATE vk_queue SET state=?,link=? WHERE id=?",("published" if ok else "check",result if ok else None,k))
+            db.execute("UPDATE vk_queue SET state=?,link=? WHERE id=?",("published" if ok else "accepted" if accepted else "check",result if ok else (accepted[1] if accepted else None),k))
             if ok: db.execute("UPDATE reels SET state='vk_done' WHERE id=? AND state='vk_only'",(k,))
         note="VK · https://vk.ru/"+result if ok else "⚠️ Проверь VK Клипы. Публикация не подтверждена, автоматического повтора нет."
+        if accepted:
+            note="ВК сообщил о публикации. В списке клипов сообщества пока не видно. Повтора не будет."
+            if accepted[1]:note+="\nhttps://vk.ru/"+accepted[1]
         if result=="not_ready":
             note="⚠️ ВК не активировал кнопку за 2 минуты. Бот не нажимал «Опубликовать». Клип сохранён для проверки."
     api("sendMessage",json=dict(chat_id=owner,text=note,reply_parameters=dict(message_id=msg,allow_sending_without_reply=True)))
@@ -792,12 +796,19 @@ def tiktok_step(db,k,title):
     with db:
         if not db.execute("UPDATE tiktok_queue SET state='sending' WHERE id=? AND state='queued'",(k,)).rowcount:
             return ""
+    result=None
     try:
-        ok=vk_send(k,title,"tiktok")=="submitted"
+        result=vk_send(k,title,"tiktok")
+        if result=="preclick":
+            time.sleep(8)
+            result=None
+            result=vk_send(k,title,"tiktok")
+        ok=result=="submitted"
     except Exception:
         ok=False
     with db:
         db.execute("UPDATE tiktok_queue SET state=? WHERE id=?",("submitted" if ok else "check",k))
+    if result=="preclick":return "\nTikTok · не удалось подготовить ролик. Кнопка публикации не нажата."
     return "\nTikTok · "+("передано на обработку" if ok else "проверь вручную, автоповтор отключён")
 
 
