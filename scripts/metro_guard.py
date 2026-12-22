@@ -71,7 +71,7 @@ def send(api, owner, text, button=BUTTON):
 
 
 def timeout(stage):
-    return {"search": 300, "download": 600, "analysis": 1500, "delivery": 240}.get(
+    return {"search": 300, "download": 600, "analysis": 1500, "delivery": 540}.get(
         stage, 300
     )
 
