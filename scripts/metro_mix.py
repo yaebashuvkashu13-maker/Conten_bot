@@ -16,7 +16,7 @@ def probe(path):
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration:stream=codec_type,width,height,duration",
+                "format=duration:stream=codec_type,width,height,duration,avg_frame_rate",
                 "-of",
                 "json",
                 str(path),
@@ -27,6 +27,16 @@ def probe(path):
 
 
 def render(path, target, start, duration, *, lead_in=0):
+    fps = "30"
+    if lead_in:
+        from fractions import Fraction
+        video = next(v for v in probe(path)["streams"] if v["codec_type"] == "video")
+        try:
+            rate = Fraction(video["avg_frame_rate"])
+            if rate > 0:
+                fps = str(min(60, rate.limit_denominator(1001)))
+        except (ValueError, KeyError, ZeroDivisionError):
+            pass
     subprocess.run(
         [
             "ffmpeg",
@@ -45,7 +55,7 @@ def render(path, target, start, duration, *, lead_in=0):
             "-map",
             "0:a:0",
             "-vf",
-            "fps=30,scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            f"fps={fps},scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1",
             "-c:v",
             "libx264",
             "-threads",
@@ -55,11 +65,11 @@ def render(path, target, start, duration, *, lead_in=0):
             "-preset",
             "veryfast",
             "-crf",
-            "20",
+            "16" if lead_in else "20",
             "-maxrate",
-            "4700k",
+            "18M" if lead_in else "4700k",
             "-bufsize",
-            "6M",
+            "24M" if lead_in else "6M",
             "-c:a",
             "aac",
             "-ar",
@@ -150,6 +160,18 @@ def join(paths, target, flexible=False):
             timeout=120,
         )
     duration = float(probe(target)["format"]["duration"])
+    if flexible and target.stat().st_size > 49_000_000 and 0 < duration <= 85:
+        # Keep the same full-resolution file for Telegram documents and publishers.
+        fitted = target.with_suffix(".fit.mp4")
+        rate = int(46_000_000 * 8 / duration / 1000) - 160
+        try:
+            subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(target),
+                "-c:v","libx264","-threads","3","-preset","veryfast","-crf","17",
+                "-maxrate",f"{rate}k","-bufsize",f"{rate}k","-c:a","copy",
+                "-movflags","+faststart",str(fitted)],check=True,timeout=420)
+            fitted.replace(target)
+        finally:
+            fitted.unlink(missing_ok=True)
     if (
         not (12 * len(paths) - 0.1 if flexible else 35)
         <= duration
@@ -233,3 +255,9 @@ def window(
         if render(path, target, a, b - a):
             selected.append((a, b, x, target))
     return selected
+
+def make_preview(source, target):
+    subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-i",str(source),
+        "-vf","fps=30,scale=540:960","-c:v","libx264","-threads","2",
+        "-preset","veryfast","-crf","24","-maxrate","1600k","-bufsize","2M",
+        "-c:a","copy","-movflags","+faststart",str(target)],check=True,timeout=240)
