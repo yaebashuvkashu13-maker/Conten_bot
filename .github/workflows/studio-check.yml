@@ -3,7 +3,6 @@ on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -19,8 +18,7 @@ jobs:
           ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
       - name: Prepare SSH client
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y sshpass
+          which sshpass || sudo apt-get install -y sshpass
       - name: Verify server and install
         shell: bash
         env:
@@ -41,21 +39,33 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          cd /var/lib/metro-bot
+          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python - <<'PY'
+          import sqlite3,json,requests,time,datetime as dt,re
+          from pathlib import Path
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          token=json.loads(Path('/etc/metro-news.json').read_text())['zernio']
+          def get(path,**params):
+           r=requests.get('https://zernio.com/api/v1/'+path,params=params,headers={'Authorization':'Bearer '+token},timeout=12,allow_redirects=False)
+           return r.json() if r.ok else {}
+          print('Studio time',dt.datetime.now(dt.timezone.utc))
+          posts=get('analytics',source='late',limit=100,fromDate=(dt.date.today()-dt.timedelta(days=10)).isoformat()).get('posts',[])
+          for i,(k,slot,title,ref,state) in enumerate(db.execute("select id,slot,title,ref,state from reels where ref is not null order by slot desc limit 9")):
+           try:
+              t=next(t for t in get("posts/"+ref)["post"]["platforms"] if t["platform"]=="youtube")
+              vid=t.get('platformPostId','')
+              a=next((x for x in posts if (x.get('latePostId') or x.get('_id'))==ref),{})
+              e=next((y for y in (a.get('platformAnalytics') or a.get('platforms') or []) if y.get('platform')=='youtube'),{})
+              if i==0:print('Studio keys',list(e),list(e.get('analytics') or {})[:30])
+              m=e.get('analytics') or e
+              print('Studio row',k,round((time.time()-slot)/3600,1),t.get('status'),vid if re.fullmatch('[a-zA-Z0-9_-]{11}',vid) else '-',title[:44],{x:m.get(x) for x in ('views','likes','impressions','reach','engagedViews','shares') if x in m},db.execute("select views,likes from audience where id=? and platform='youtube' order by checked desc limit 1",(k,)).fetchone())
+              if i<3 and vid:
+                  account=t['accountId']
+                  daily=get('analytics/youtube/daily-views',videoId=vid,accountId=account['_id'] if isinstance(account,dict) else account)
+                  print('Studio daily',str(daily.get('dailyViews',[])[-2:])[:190])
+                  res=requests.get('https://www.youtube.com/oembed',params={'url':'https://www.youtube.com/watch?v='+vid,'format':'json'},timeout=8)
+                  print('Studio embed',res.status_code)
+           except Exception as e:print('Studio issue',type(e).__name__)
           PY
+          grep -hoE '^[A-Za-z_]*(YOUTUBE|YT_)[A-Z_]+' /etc/metro-bot.env |head |sed 's/^/Studio variable /' || :
           PROVISION
