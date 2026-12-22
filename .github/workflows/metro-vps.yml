@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: f241ae9a597a82ad483852bbb67006a70cd10d2d
+          ref: 9762903def2d1252f6dc517cd23670f66ad21fd2
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -45,7 +45,7 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          if ! remote "test -f /opt/metro-bot/release && grep -qx f241ae9a597a82ad483852bbb67006a70cd10d2d /opt/metro-bot/release"; then
+          if ! remote "test -f /opt/metro-bot/release && grep -qx 9762903def2d1252f6dc517cd23670f66ad21fd2 /opt/metro-bot/release"; then
           dir=$(remote 'umask 077; mktemp -d /root/metro.XXXXXXXXXX')
           [[ "$dir" =~ ^/root/metro\.[a-zA-Z0-9]+$ ]]
           remote "cd $dir && tar xf -" < "$RUNNER_TEMP/metro.tar"
@@ -164,7 +164,7 @@ jobs:
           assert db.execute("select count(*) from activity where stamp>=strftime('%s','now')-60").fetchone()[0]==4
           print("Video delivery paused:", db.execute("SELECT note FROM activity WHERE role='delivery'").fetchone()[0]=="отправка видео приостановлена")
           PY
-          echo f241ae9a597a82ad483852bbb67006a70cd10d2d > "$base/release"
+          echo 9762903def2d1252f6dc517cd23670f66ad21fd2 > "$base/release"
           trap - ERR
           if journalctl "_SYSTEMD_INVOCATION_ID=$invocation" -o cat --no-pager | grep -q 'Control notification failed'; then
             echo "Probe button failed"
