@@ -1,8 +1,9 @@
-name: Owner Full HD sample
+name: TikTok Studio availability
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -40,18 +41,21 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p WorkingDirectory=/var/lib/metro-bot -p EnvironmentFile=/etc/metro-bot.env -E HIGHLIGHT_GAME=mlbb -E PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -u - <<'PY'
-          from pathlib import Path
-          import os,sqlite3,tempfile,shutil,time
-          import metro_mix as mix,pubg_auto as bot
-          owner=int(os.environ['OWNER_ID'])
-          assert owner>0
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          import yt_dlp,subprocess
-          print("Studio",yt_dlp.version.__version__,db.execute('select state,count(*) from jobs group by state').fetchall(),len(list(Path('mlbb-cache').glob("*.media"))))
-          rows=db.execute("select b.source,c.start from batches b join clips c on c.id=b.first_id join ml_dates m on m.id=b.source where m.uploaded>='20260101' and b.source not in (select source from rejected_recordings) group by b.source order by max(b.stamp) desc limit 6").fetchall()
-          for key,start in rows:
-              r=subprocess.run(['/opt/metro-bot/venv/bin/yt-dlp','--no-playlist','--retries','1','-F','https://www.youtube.com/watch?v='+key],capture_output=True,text=True,timeout=60)
-              print('Studio',r.returncode,r.stderr.replace('\n',' ')[-220:].split('https:')[0],sorted(set(__import__('re').findall(r'\d+x\d+',r.stdout)))[-12:])
+          cd /tmp
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
+              try:
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
           PY
           PROVISION
