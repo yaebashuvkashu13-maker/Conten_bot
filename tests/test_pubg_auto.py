@@ -862,6 +862,7 @@ class MlbbTests(unittest.TestCase):
             patch.object(bot.shutil,"copyfile"),
             patch.object(bot.shutil,"disk_usage",return_value=type("Disk",(),{"free":10**11})()),
             patch.object(bot, "join", return_value=14),
+            patch.object(bot, "make_preview") as preview,
             patch.object(Path, "open", create=True),
             patch.object(Path, "is_file", return_value=True),
             patch.object(Path, "unlink"),
@@ -885,6 +886,8 @@ class MlbbTests(unittest.TestCase):
                 d.execute("INSERT INTO ml_dates VALUES(?,'20260101')", (key,))
                 self.assertTrue(bot.deliver(d, 123))
                 data = api.call_args.kwargs["data"]
+                self.assertEqual(preview.call_count,i)
+                self.assertIn("1080p",data["caption"])
                 self.assertIn("Ling", data["caption"])
                 self.assertEqual(json.loads(data["reply_markup"])["inline_keyboard"][-1][0]["text"], "📥 Скачать файл")
                 self.assertEqual(
