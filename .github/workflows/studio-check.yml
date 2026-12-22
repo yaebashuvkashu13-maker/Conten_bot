@@ -48,7 +48,7 @@ jobs:
           d=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True)
           with d:
            d.execute('begin immediate')
-           k,=d.execute("select id from vk_queue where state='check' and id=1000000073").fetchone()
+           k,=d.execute("select id from vk_queue where state='check' and id=1000000067").fetchone()
            assert pathlib.Path('social-review/'+str(k)+'.mp4').is_file()
            d.execute("update vk_queue set state='check' where id=?",(k,))
            print(k)
@@ -129,15 +129,37 @@ jobs:
                               urls=parent.locator('a').evaluate_all('els=>els.map(e=>e.href)')
                               print('Studio toast',depth,re.findall(r'(?:clip|video)-?\d+_\d+',str(urls))[:4],len(urls),parent.inner_text()[:100] if len(urls)<3 else '-')
                               if urls:break
-                          if len(urls)==1 and re.match(r'https://(?:www\.)?vk\.(ru|com)/(?:clip|video)-?\d+_\d+',urls[0]):
-                              tab.goto(urls[0],wait_until='domcontentloaded')
-                          elif tab.get_by_text('Посмотреть',exact=True).count()==1:
-                              tab.get_by_text('Посмотреть',exact=True).click()
-                          tab.wait_for_timeout(5500)
+                          from urllib.parse import urlsplit
+                          print('Studio href',[(urlsplit(x).hostname,urlsplit(x).path[:60]) for x in urls])
+                          if len(urls)==1:
+                              parent.locator('a').first.click(timeout=4500)
+                          tab.wait_for_timeout(12000)
                           for page in c.pages:
-                              print('Studio destination',re.findall(r'(?:clip|video)-?\d+_\d+',page.url),title in page.locator('body').inner_text())
+                              print('Studio destination',urlsplit(page.url).hostname,urlsplit(page.url).path[:60],re.findall(r'(?:clip|video)-?\d+_\d+',page.url),title in page.locator('body').inner_text())
+                              print('Studio links',re.findall(r'(?:clip|video)-?\d+_\d+',str(page.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)')))[:5])
                           break
-                  print('Studio delta',sorted(clips()-before)[:3])
+              finally:c.close()
+          PY
+          cd /var/lib/arvi-clips
+          :
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import re,time
+          with sync_playwright() as p:
+              c=p.firefox.launch_persistent_context('tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
+              try:
+                  page=c.new_page()
+                  page.goto('https://www.tiktok.com/tiktokstudio/content',wait_until='domcontentloaded',timeout=45000)
+                  page.wait_for_timeout(10000)
+                  for f in page.frames:
+                      for a in f.locator('a[href*="7722011659849469192"]').all()[:1]:
+                          row=a.locator("xpath=ancestor::div[string-length(normalize-space(.))>50][1]").first
+                          if row.count():print("Studio status",[w for w in ["everyone","under review","private","processing","public"] if w in row.inner_text().lower()])
+                      text=f.locator('body').inner_text().lower()
+                      print('Studio content', [s for s in ['processing','under review','published','public','everyone','private','just now','minutes ago','mlbb'] if s in text])
+                      for link in f.locator('a[href*="/video/"]').all()[:5]:
+                          m=re.search(r'/video/(\d{17,21})',link.get_attribute('href') or '')
+                          if m and abs(time.time()-(int(m[1])>>32))<1800:print('Studio recent',m[1])
               finally:c.close()
           PY
           PROVISION
