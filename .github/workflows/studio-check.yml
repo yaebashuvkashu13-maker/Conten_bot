@@ -27,6 +27,8 @@ jobs:
                   try:
                       r=urllib.request.urlopen(url,timeout=10)
                       data=r.read().decode()
+                      if 'shorts/' in url:
+                          print('::notice::Studio details',vid,re.findall(r'"(?:isUnlisted|viewCount|lengthSeconds|isPrivate|isShortsEligible|publishDate)":(?:"[^"]{1,32}"|true|false)',data)[:10])
                       print('::notice::Studio web',vid,r.status,'embed' if 'oembed' in url else 'shorts','MLBB' in data, re.findall(r'"playabilityStatus":\{"status":"([A-Z_]+)"',data)[:1])
                   except Exception as err:print('::notice::Studio web',vid,getattr(err,'code','error'))
           PY
@@ -48,35 +50,8 @@ jobs:
           import sqlite3,json,requests,time,datetime as dt,re
           from pathlib import Path
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          token=json.loads(Path('/etc/metro-news.json').read_text())['zernio']
-          def get(path,**params):
-           r=requests.get('https://zernio.com/api/v1/'+path,params=params,headers={'Authorization':'Bearer '+token},timeout=12,allow_redirects=False)
-           return r.json() if r.ok else {}
-          print('Studio time',dt.datetime.now(dt.timezone.utc))
-          posts=get('analytics',source='late',limit=100,fromDate=(dt.date.today()-dt.timedelta(days=10)).isoformat()).get('posts',[])
-          for i,(k,slot,title,ref,state) in enumerate(db.execute("select id,slot,title,ref,state from reels where ref is not null order by slot desc limit 9")):
-           try:
-              t=next(t for t in get("posts/"+ref)["post"]["platforms"] if t["platform"]=="youtube")
-              vid=t.get('platformPostId','')
-              a=next((x for x in posts if (x.get('latePostId') or x.get('_id'))==ref),{})
-              e=next((y for y in (a.get('platformAnalytics') or a.get('platforms') or []) if y.get('platform')=='youtube'),{})
-              print('Studio yt',vid, t.get('platformSpecificData',{}).get('visibility'),e.get('syncStatus'),(e.get('analytics') or {}).get('impressionSources',[])[:3],db.execute('select seconds,percent from watch_yt where id=?',(k,)).fetchone())
-              print('Studio history',db.execute("select round((checked-?)/3600,1),views from audience where id=? and platform='youtube' order by checked limit 6",(slot,k)).fetchall())
-           except Exception as err: print("Studio err",type(err).__name__)
-          import cv2,numpy as np
-          frames=[]
-          for k in [1000000064,1000000066,1000000067]:
-           v=cv2.VideoCapture('social-review/'+str(k)+'.mp4')
-           if not v.isOpened():continue
-           a=[]
-           for i in range(1,int(v.get(7)/v.get(5))):
-              v.set(0,i*1000)
-              ok,img=v.read()
-              if ok:a.append(cv2.resize(cv2.cvtColor(img[770:1150,210:870],cv2.COLOR_BGR2GRAY),(48,32),interpolation=cv2.INTER_AREA).astype(float).flatten())
-           v.release()
-           for old,arr in frames:
-              matrix=np.corrcoef(np.array(a+arr))[:len(a),len(a):]
-              print('Studio match',old,k,round(float(matrix.max()),3),int((matrix.max(axis=1)>.90).sum()),len(a))
-           frames.append((k,a))
+          for k,slot,title in db.execute("select id,slot,title from reels where ref is not null order by slot desc limit 4"):
+              print('Studio history',k,db.execute("select round((checked-?)/3600,1),views from audience where id=? and platform='youtube' order by checked limit 7",(slot,k)).fetchall())
+              print('Studio length',db.execute("select seconds from video_length where id=?",(k,)).fetchone())
           PY
           PROVISION
