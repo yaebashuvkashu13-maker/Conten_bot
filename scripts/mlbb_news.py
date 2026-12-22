@@ -1310,6 +1310,7 @@ def report(db):
         if v.execute("SELECT 1 FROM sqlite_master WHERE name='vk_queue'").fetchone():
             batches=v.execute("SELECT slot,count(*) FROM vk_queue WHERE state='queued' GROUP BY slot ORDER BY slot LIMIT 6").fetchall()
             lines.append("VK · МСК · "+(", ".join(dt.datetime.fromtimestamp(t,MSK).strftime("%d.%m %H:%M")+f" × {n}" for t,n in batches) or "пусто"))
+            lines.append("VK приняли без подтверждения видимости · %d"%v.execute("SELECT count(*) FROM vk_queue WHERE state='accepted'").fetchone()[0])
             lines.append("VK требуют проверки · %d"%v.execute("SELECT count(*) FROM vk_queue WHERE state='check'").fetchone()[0])
         lines.append(audience_text(v))
         scores=v.execute("""SELECT r.title,m.h,m.views FROM ml_metrics m JOIN reels r ON r.id=m.id
