@@ -38,6 +38,10 @@ class VideoTimes(unittest.TestCase):
                 for _ in range(2):bot.tiktok_step(db,2,'Title')
                 self.assertEqual(upload.call_count,1)
                 self.assertEqual(db.execute("SELECT state FROM tiktok_queue WHERE id=2").fetchone(),('check',))
+            with patch.object(bot,'vk_send',side_effect=['preclick','submitted']) as upload,patch.object(bot.time,'sleep'):
+                bot.tiktok_step(db,0,'Title')
+                self.assertEqual(upload.call_count,2)
+                self.assertEqual(db.execute("SELECT state FROM tiktok_queue WHERE id=0").fetchone(),('submitted',))
             bot.more_videos(db,7)
             bot.more_videos(db,7)
             self.assertEqual(db.execute("SELECT target FROM video_requests").fetchone()[0],26)
