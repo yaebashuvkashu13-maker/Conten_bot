@@ -15,7 +15,7 @@ import metro_pipeline as pipeline
 import sys
 import numpy as np
 import requests
-from metro_mix import collect, join
+from metro_mix import collect, join, make_preview
 from pubg_metro_royale_gate import title_metro_hint
 from yt_dlp import YoutubeDL
 
@@ -333,6 +333,10 @@ def deliver(db, owner):
                     (source, "ошибка монтажа"),
                 )
             raise
+        if pipeline.MLBB:
+            guard.progress("delivery")
+            preview = Path(tmp) / "preview.mp4"
+            make_preview(output, preview)
         keys, keyboard, links = [], [], []
         with db:
             for i, (source, file, start, end, features) in enumerate(rows, 1):
@@ -379,14 +383,14 @@ def deliver(db, owner):
             shutil.copyfile(output,OUT/f"{keys[0]}.mp4")
             keyboard.append(choices(keys[0],"new"))
             keyboard.append(download_row(keys[0]))
-        with output.open("rb") as stream:
+        with (preview if pipeline.MLBB else output).open("rb") as stream:
             receipt=api(
                 "sendVideo",
                 files={"video": stream},
                 data={
                     "chat_id": owner,
                     "supports_streaming": "true",
-                    "caption": f"{title} • {duration:.1f} с\n" + "\n".join(links),
+                    "caption": ("Превью · файл 1080p ↓\n" if pipeline.MLBB else "") + f"{title} • {duration:.1f} с\n" + "\n".join(links),
                     "reply_markup": json.dumps({"inline_keyboard": keyboard}),
                 },
             )
@@ -710,6 +714,9 @@ def send_mp4(owner, key, msg):
         try:
             stream = (OUT / f"{key}.mp4").open("rb")
         except FileNotFoundError:
+            if msg.get("caption","").startswith("Превью ·"):
+                api("sendMessage",json={"chat_id":owner,"text":"Файл 1080p уже удалён при очистке. В чате осталось только превью."})
+                return
             import io
             path = api("getFile", json={"file_id": msg["video"]["file_id"]})["file_path"]
             response = requests.get(f"https://api.telegram.org/file/bot{os.environ['BOT_TOKEN']}/{path}", timeout=60)
@@ -721,7 +728,7 @@ def send_mp4(owner, key, msg):
                 files={"document": (f"MLBB-{key}.mp4", stream, "application/octet-stream")})
     except Exception:
         try:
-            api("sendMessage", json={"chat_id": owner, "text": "Не удалось отправить MP4. Открой исходное видео → ⋮ → Сохранить в галерею."})
+            api("sendMessage", json={"chat_id": owner, "text": "Не удалось отправить MP4. Попробуй скачать файл ещё раз."})
         except Exception:
             logging.warning("MP4 delivery notification failed")
     finally:
