@@ -48,7 +48,7 @@ jobs:
           d=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True)
           with d:
            d.execute('begin immediate')
-           k,=d.execute("select id from vk_queue where state='check' and id=1000000075").fetchone()
+           k,=d.execute("select id from vk_queue where state='check' and id=1000000073").fetchone()
            assert pathlib.Path('social-review/'+str(k)+'.mp4').is_file()
            d.execute("update vk_queue set state='check' where id=?",(k,))
            print(k)
@@ -119,36 +119,25 @@ jobs:
                       sys.exit()
                   marker.touch(exist_ok=False)
                   awaitable.click(timeout=10000)
-                  for sec in (1,3,7,15,32,55):
-                      tab.wait_for_timeout(1000*(sec-locals().get('prev',0)))
-                      prev=sec
-                      text=tab.locator('body').inner_text().lower()
-                      print('Studio VK',sec,'form',field.is_visible(),re.findall(r'.{0,14}(?:ошибк|опубликован|опубликовать|добавлен|провер|не удалось|позже|наруш|загруж|обработ|огранич|подтверд|продолж|лимит|капч|ожида|доступ|запрещ|отправлен|успеш|отложен|музык|авторск).{0,32}',text)[-7:])
-                      for e in tab.locator('[role=alert]:visible,[role=dialog]:visible,[class*=Snackbar]:visible,[class*=Toast]:visible').all()[:3]:
-                          print("Studio feedback",re.findall(r".{0,15}(?:публик|сообществ|клип|ошиб|провер|видео|добав|доступ|загруз|сохран|позже|правил|отказ|сейчас|лимит|подтвер|огранич|согласи|продолж|повтор).{0,45}",e.inner_text().lower())[:5])
-                      print('Studio diff',sorted(clips()-before)[:3])
-                  for i in range(3):
-                      tab.goto('https://vk.ru/clips-234820335',wait_until='domcontentloaded')
-                      tab.wait_for_timeout(12000)
-                      for link in sorted(clips()-before,reverse=True)[:3]:
-                          tab.goto('https://vk.ru/'+link,wait_until='domcontentloaded')
-                          tab.wait_for_timeout(5000)
-                          text=tab.locator('body').inner_text()
-                          meta=' '.join(tab.locator('meta[property^=og]').evaluate_all('els=>els.map(e=>e.content)'))
-                          if link in tab.url and ' '.join(title.split()) in ' '.join((text+' '+meta).split()) and 'Mlbb нарезки' in text+meta:
-                              (d/"result").write_text(link); print("Studio confirmed",link,flush=True)
-                              sys.exit()
-              finally: c.close()
+                  for i in range(24):
+                      tab.wait_for_timeout(500)
+                      note=tab.get_by_text(re.compile('опубликовано в разделе',re.I)).first
+                      if note.is_visible():
+                          print('Studio VK accepted')
+                          for depth in (1,2,3,4):
+                              parent=note.locator('xpath='+'../'*depth+'.')
+                              urls=parent.locator('a').evaluate_all('els=>els.map(e=>e.href)')
+                              print('Studio toast',depth,re.findall(r'(?:clip|video)-?\d+_\d+',str(urls))[:4],len(urls),parent.inner_text()[:100] if len(urls)<3 else '-')
+                              if urls:break
+                          if len(urls)==1 and re.match(r'https://(?:www\.)?vk\.(ru|com)/(?:clip|video)-?\d+_\d+',urls[0]):
+                              tab.goto(urls[0],wait_until='domcontentloaded')
+                          elif tab.get_by_text('Посмотреть',exact=True).count()==1:
+                              tab.get_by_text('Посмотреть',exact=True).click()
+                          tab.wait_for_timeout(5500)
+                          for page in c.pages:
+                              print('Studio destination',re.findall(r'(?:clip|video)-?\d+_\d+',page.url),title in page.locator('body').inner_text())
+                          break
+                  print('Studio delta',sorted(clips()-before)[:3])
+              finally:c.close()
           PY
-          cd /var/lib/metro-bot
-          if test -f "$dir/result"; then
-          runuser -u metro-bot -- python3 - "$k" "$(cat "$dir/result")" <<'PY'
-          import sqlite3,sys,re
-          k,link=sys.argv[1:]
-          assert re.fullmatch('clip-234820335_[0-9]+',link)
-          with sqlite3.connect('mlbb-only.sqlite3') as d:
-           d.execute("update vk_queue set state='published',link=? where id=?",(link,k))
-           d.execute("update reels set state='vk_done' where state='vk_only' and id=?",(k,))
-          PY
-          fi
           PROVISION
