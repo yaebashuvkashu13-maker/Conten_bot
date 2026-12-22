@@ -3,6 +3,7 @@ on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -18,7 +19,8 @@ jobs:
           ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
       - name: Prepare SSH client
         run: |
-          which sshpass || sudo apt-get install -y sshpass
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
       - name: Verify server and install
         shell: bash
         env:
@@ -39,29 +41,21 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/arvi-clips
+          cd /tmp
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          import re,fcntl
           from playwright.sync_api import sync_playwright
-          lock=open('session.lock','a')
-          fcntl.flock(lock,fcntl.LOCK_EX)
+          from urllib.parse import urlsplit
           with sync_playwright() as p:
-           c=p.firefox.launch_persistent_context('profile',headless=True,locale='ru-RU')
-           try:
-              t=c.new_page()
-              t.goto('https://vk.ru/clips-234820335',wait_until='domcontentloaded')
-              t.wait_for_timeout(11000)
-              print('Studio publish',t.get_by_text('Опубликовать',exact=True).count())
-              links=list(dict.fromkeys(re.findall(r'clip-234820335_\d+', ' '.join(t.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)')))))
-              print('Studio clips',links[:12])
-              for mode in range(2):
-                  text=t.locator('body').inner_text().lower()
-                  print('Studio visible',mode,len(links),[w for w in ['черновики','отложенные','архив','модерац','огранич','запланированные','проверке','публикации','загруженные','опубликованные','обработк','нарушени','лимит','недоступны','заблокирован','ошибка','сначала новые','новые','популярные','закреплён','сохранённые'] if w in text])
-                  print('Studio max',sorted(set(links),reverse=True)[:11])
-                  if mode==0:
-                      t.goto('https://vk.ru/club234820335',wait_until='domcontentloaded')
-                      t.wait_for_timeout(8000)
-                      links=re.findall(r'clip-234820335_\d+',' '.join(t.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)')))
-           finally:c.close()
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
+              try:
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
           PY
           PROVISION
