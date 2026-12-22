@@ -1,4 +1,4 @@
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
 from pathlib import Path
 import re
 import sys,json,fcntl,tempfile,shutil,os
@@ -134,7 +134,12 @@ with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
         assert "Сейчас" in tab.locator("body").inner_text()
         awaitable=tab.get_by_role('button',name='Опубликовать',exact=True)
         assert awaitable.count()==1
-        awaitable.click(trial=True,timeout=20000)
+        # VK keeps Post disabled while transcoding. Only reserve after it is actionable.
+        try:
+            awaitable.click(trial=True,timeout=120000)
+        except PlaywrightTimeout:
+            print("not_ready",flush=True)
+            sys.exit()
         marker.touch(exist_ok=False)
         awaitable.click(timeout=10000)
         tab.wait_for_timeout(15000)
