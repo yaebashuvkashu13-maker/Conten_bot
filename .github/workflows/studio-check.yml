@@ -39,61 +39,33 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          journalctl -u 'arvi-upload@*' --since '1 hour ago' -o cat |grep -Eo 'not enabled|not visible|not stable|disabled|intercepts pointer events|detached from DOM'|sort|uniq -c|sed 's/^/Studio /' || :
-          cd /var/lib/arvi-clips
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - 3</var/lib/metro-bot/social-review/1000000064.mp4 <<'PY'
-          from playwright.sync_api import sync_playwright
-          from pathlib import Path
-          import re
-          import sys,json,fcntl,tempfile,shutil,os
-          source=os.fdopen(3,'rb')
-          title="MLBB · Fanny · Savage"
-          lock=open("session.lock","a")
-          fcntl.flock(lock,fcntl.LOCK_EX)
-          with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
-              shutil.copyfileobj(source,video)
-              video.flush()
-              if not video.tell(): sys.exit(1)
-              c=p.firefox.launch_persistent_context('profile',headless=True,locale='ru-RU',accept_downloads=False)
-              try:
-                  tab=c.new_page()
-                  tab.goto('https://vk.ru/clips-234820335',wait_until='domcontentloaded')
-                  tab.wait_for_timeout(5000)
-                  def clips():
-                      return set(re.findall(r'clip-234820335_\d+', ' '.join(tab.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)'))))
-                  tab.wait_for_timeout(6000)
-                  before=clips()
-                  tab.get_by_text('Опубликовать',exact=True).click(timeout=10000)
-                  modal=tab.locator('.vkitInternalModalBox').filter(has_text='Mlbb нарезки')
-                  modal.locator('input[type=file]').wait_for(state='attached',timeout=8000)
-                  assert modal.get_by_text('Mlbb нарезки',exact=True).count()==1
-                  modal.locator('input[type=file]').set_input_files(video.name)
-                  tab.wait_for_timeout(15000)
-                  field=tab.get_by_placeholder('О чём ваш клип?')
-                  assert field.is_visible()
-                  import os
-                  field.fill(title+" #MLBB #MobileLegends")
-                  rows=tab.locator('input[type=checkbox]:visible')
-                  share=0
-                  for row in rows.all():
-                      label=row.evaluate("""e=>{for(let p=e.parentElement;p;p=p.parentElement){if(p.innerText?.trim())return p.innerText.trim().slice(0,90)}return ''}""")
-                      if "истории" in label or "главной сообщества" in label:
-                          if row.is_checked(): row.evaluate("e=>e.click()"); tab.wait_for_timeout(500)
-                          assert not row.is_checked()
-                          share+=1
-                  assert share==2
-                  assert 'mlbb нарезки' in tab.locator('body').inner_text().lower()
-                  assert "Сейчас" in tab.locator("body").inner_text()
-                  awaitable=tab.get_by_role('button',name='Опубликовать',exact=True)
-                  assert awaitable.count()==1
-                  for sec in range(0,101,10):
-                      text=tab.locator('body').inner_text().lower()
-                      print('Studio',sec,awaitable.is_enabled(),re.findall(r'\d+%',text)[:4],[w for w in ['обработк','загрузк','ошиб','позже','провер','огранич','подтверд','лимит','недоступ','слишком','загружен','наруш','дождит','не удалось'] if w in text],flush=True)
-                      if awaitable.is_enabled():
-                          awaitable.click(trial=True,timeout=5000)
-                          print('Studio ready')
-                          break
-                      tab.wait_for_timeout(10000)
-              finally:c.close()
+          cd /var/lib/metro-bot
+          systemctl is-active --quiet metro
+          grep -q 'trial=True,timeout=120000' /opt/arvi-clips/worker.py
+          runuser -u root -- python3 - <<'PY'
+          import sqlite3,pathlib,time
+          d=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          keys=[]
+          for k in (1000000064,1000000067,1000000073,1000000075):
+              if not pathlib.Path(f'/var/lib/arvi-clips/posted-{k}').exists() and pathlib.Path(f'social-review/{k}.mp4').is_file():keys.append(k)
+          if keys:
+              import subprocess
+              subprocess.run(['runuser','-u','metro-bot','--','python3','-c',"""
+          import sqlite3,time,sys
+          d=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True,timeout=15)
+          with d:
+              for key in sys.argv[1:]:
+                  d.execute("update vk_queue set state='queued' where id=? and state='check' and link is null and slot>? and slot<=?",(key,time.time()-1800,time.time()))
+              print('Studio restored',d.total_changes)
+          """,*map(str,keys)],check=True)
+          PY
+          runuser -u metro-bot -- python3 -u - <<'PY'
+          import sqlite3,time
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          for _ in range(75):
+              rows=db.execute('select id,state,link from vk_queue where id in (1000000064,1000000066,1000000067,1000000073,1000000075)').fetchall()
+              if not any(s in ('sending','queued') for _,s,l in rows):break
+              time.sleep(8)
+          for row in rows:print('Studio result',*row)
           PY
           PROVISION
