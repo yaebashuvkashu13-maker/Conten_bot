@@ -512,7 +512,12 @@ def download(db, bot):
                     skip_unavailable_fragments=False,
                     match_filter=filter_record,
                     max_filesize=budget,
-                    format="bv[height=720][vcodec^=avc1]+ba/b[height<=720]/bv[height<=720]+ba",
+                    format=(
+                        f"bv[height>=1080][height<=1440][fps>=50][filesize<?{int(budget*.85)}]+ba/"
+                        f"bv[height>=1080][height<=1440][filesize<?{int(budget*.85)}]+ba/"
+                        "bv[height<=720]+ba/b[height<=1080]"
+                        if MLBB else "bv[height=720][vcodec^=avc1]+ba/b[height<=720]/bv[height<=720]+ba"
+                    ),
                     progress_hooks=[hook],
                     outtmpl=str(folder / "src.%(ext)s"),
                 )
