@@ -3,6 +3,7 @@ on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -18,7 +19,8 @@ jobs:
           ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
       - name: Prepare SSH client
         run: |
-          which sshpass || sudo apt-get install -y sshpass
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
       - name: Verify server and install
         shell: bash
         env:
@@ -39,33 +41,21 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          systemctl is-active --quiet metro
-          grep -q 'trial=True,timeout=120000' /opt/arvi-clips/worker.py
-          runuser -u root -- python3 - <<'PY'
-          import sqlite3,pathlib,time
-          d=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          keys=[]
-          for k in (1000000064,1000000067,1000000073,1000000075):
-              if not pathlib.Path(f'/var/lib/arvi-clips/posted-{k}').exists() and pathlib.Path(f'social-review/{k}.mp4').is_file():keys.append(k)
-          if keys:
-              import subprocess
-              subprocess.run(['runuser','-u','metro-bot','--','python3','-c',"""
-          import sqlite3,time,sys
-          d=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True,timeout=15)
-          with d:
-              for key in sys.argv[1:]:
-                  d.execute("update vk_queue set state='queued' where id=? and state='check' and link is null and slot>? and slot<=?",(key,time.time()-1800,time.time()))
-              print('Studio restored',d.total_changes)
-          """,*map(str,keys)],check=True)
-          PY
-          runuser -u metro-bot -- python3 -u - <<'PY'
-          import sqlite3,time
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          for _ in range(75):
-              rows=db.execute('select id,state,link from vk_queue where id in (1000000064,1000000066,1000000067,1000000073,1000000075)').fetchall()
-              if not any(s in ('sending','queued') for _,s,l in rows):break
-              time.sleep(8)
-          for row in rows:print('Studio result',*row)
+          cd /tmp
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
+              try:
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
           PY
           PROVISION
