@@ -89,7 +89,13 @@ if len(request)==3 and request[2]=='tiktok':
     if type(key)==int and key>0 and isinstance(title,str) and title.strip():
         with open('tt.lock','a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            tiktok_upload(key,title,source)
+            try:
+                tiktok_upload(key,title,source)
+            except Exception:
+                if Path(f"tt-posted-{key}").exists():
+                    raise
+            if not Path(f"tt-posted-{key}").exists():
+                print("preclick",flush=True)
     sys.exit()
 key,title=request
 if type(key)!=int or key<=0 or not isinstance(title,str) or not title.strip():
@@ -115,6 +121,18 @@ with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
         modal=tab.locator('.vkitInternalModalBox').filter(has_text='Mlbb нарезки')
         modal.locator('input[type=file]').wait_for(state='attached',timeout=8000)
         assert modal.get_by_text('Mlbb нарезки',exact=True).count()==1
+        uploaded=set()
+        def remember_upload(response):
+            if response.request.method!="POST" or not re.match(r"https://(?:[\w-]+\.)*vk\.(?:ru|com)/",response.url):
+                return
+            try:
+                data=response.json()
+                payload=data.get("response",data)
+                if isinstance(payload,dict) and str(payload.get("owner_id"))=="-234820335" and str(payload.get("video_id","")).isdigit():
+                    uploaded.add("clip-234820335_"+str(payload["video_id"]))
+            except Exception:
+                pass
+        tab.on("response",remember_upload)
         modal.locator('input[type=file]').set_input_files(video.name)
         tab.wait_for_timeout(15000)
         field=tab.get_by_placeholder('О чём ваш клип?')
@@ -142,16 +160,26 @@ with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
             sys.exit()
         marker.touch(exist_ok=False)
         awaitable.click(timeout=10000)
-        tab.wait_for_timeout(15000)
+        accepted=False
+        for _ in range(24):
+            tab.wait_for_timeout(500)
+            if tab.get_by_text(re.compile("опубликовано в разделе «клипы»",re.I)).first.is_visible():
+                accepted=True
+                break
+        tab.wait_for_timeout(10000)
         for i in range(3):
             tab.goto('https://vk.ru/clips-234820335',wait_until='domcontentloaded')
             tab.wait_for_timeout(12000)
-            for link in sorted(clips()-before,reverse=True)[:3]:
+            listed=clips()-before
+            candidates=(uploaded if len(uploaded)==1 else listed)-before
+            for link in sorted(candidates,reverse=True)[:3]:
                 tab.goto('https://vk.ru/'+link,wait_until='domcontentloaded')
                 tab.wait_for_timeout(5000)
                 text=tab.locator('body').inner_text()
                 meta=' '.join(tab.locator('meta[property^=og]').evaluate_all('els=>els.map(e=>e.content)'))
-                if link in tab.url and ' '.join(title.split()) in ' '.join((text+' '+meta).split()) and 'Mlbb нарезки' in text+meta:
+                if link in tab.url and tab.locator('video').count() and ' '.join(title.split()) in ' '.join((text+' '+meta).split()) and 'Mlbb нарезки' in text+meta:
                     print(link,flush=True)
                     sys.exit()
+        if accepted:
+            print("vk_accepted"+(":"+next(iter(uploaded)) if len(uploaded)==1 else ""),flush=True)
     finally: c.close()
