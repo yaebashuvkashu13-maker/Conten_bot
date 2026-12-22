@@ -3,6 +3,7 @@ on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -12,7 +13,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Check public availability and analytics
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
         shell: bash
         env:
           HOST: ${{ secrets.SERVER_HOST }}
@@ -20,19 +29,6 @@ jobs:
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
           PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
         run: |
-          python3 - <<'PY'
-          import urllib.request,json,re
-          for vid in ['o80QEdrS-TQ','y__FlN5xqyI','qNNDhsRV1zs','zyGDFhk3MTw']:
-              for url in ['https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v='+vid+'&format=json','https://www.youtube.com/shorts/'+vid]:
-                  try:
-                      r=urllib.request.urlopen(url,timeout=10)
-                      data=r.read().decode()
-                      if 'shorts/' in url:
-                          print('::notice::Studio details',vid,re.findall(r'"(?:isUnlisted|viewCount|lengthSeconds|isPrivate|isShortsEligible|publishDate)":(?:"[^"]{1,32}"|true|false)',data)[:10])
-                      print('::notice::Studio web',vid,r.status,'embed' if 'oembed' in url else 'shorts','MLBB' in data, re.findall(r'"playabilityStatus":\{"status":"([A-Z_]+)"',data)[:1])
-                  except Exception as err:print('::notice::Studio web',vid,getattr(err,'code','error'))
-          PY
-          which sshpass || sudo apt-get install -y sshpass
           set -euo pipefail
           umask 077
           [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
@@ -45,13 +41,21 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python - <<'PY'
-          import sqlite3,json,requests,time,datetime as dt,re
-          from pathlib import Path
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          for k,slot,title in db.execute("select id,slot,title from reels where ref is not null order by slot desc limit 4"):
-              print('Studio history',k,db.execute("select round((checked-?)/3600,1),views from audience where id=? and platform='youtube' order by checked limit 7",(slot,k)).fetchall())
-              print('Studio length',db.execute("select seconds from video_length where id=?",(k,)).fetchone())
+          cd /tmp
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
+              try:
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
           PY
           PROVISION
