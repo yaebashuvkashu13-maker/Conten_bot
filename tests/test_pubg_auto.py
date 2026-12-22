@@ -886,8 +886,9 @@ class MlbbTests(unittest.TestCase):
                 self.assertTrue(bot.deliver(d, 123))
                 data = api.call_args.kwargs["data"]
                 self.assertIn("Ling", data["caption"])
+                self.assertEqual(json.loads(data["reply_markup"])["inline_keyboard"][-1][0]["text"], "📥 Скачать файл")
                 self.assertEqual(
-                    len(json.loads(data["reply_markup"])["inline_keyboard"]), i+1
+                    len(json.loads(data["reply_markup"])["inline_keyboard"]), i+2
                 )
             self.assertEqual(
                 d.execute("SELECT count(*) FROM clips WHERE sent").fetchone()[0], 6
