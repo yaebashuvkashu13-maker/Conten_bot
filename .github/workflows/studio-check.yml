@@ -48,7 +48,7 @@ jobs:
           d=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True)
           with d:
            d.execute('begin immediate')
-           k,=d.execute("select id from vk_queue where state='check' and id=1000000066").fetchone()
+           k,=d.execute("select id from vk_queue where state='check' and id=1000000064").fetchone()
            assert pathlib.Path('social-review/'+str(k)+'.mp4').is_file()
            d.execute("update vk_queue set state='check' where id=?",(k,))
            print(k)
@@ -101,6 +101,7 @@ jobs:
                           if len(payload)>400000:return
                           for m in re.findall(r'(?:clip|video)?(-?\d+_45624\d{4})',payload):
                               if m.startswith('-234820335_'):captured.add(m)
+                          if 'owner_id' in payload and '234820335' in payload and len(payload)<50000:print('Studio flags',re.findall(r'"(?:[a-z_]*(?:privacy|publish|deleted|block|process|pending|clip|hidden|restriction|moderation|visibility|is_private|can_view|date)[a-z_]*)":(?:[0-9]+|true|false|"[a-z]+")',payload)[:12])
                           if re.search(r'(?i)clip|video',r.url):
                               print('Studio VK status',r.status,re.findall(r'"(?:video_id|clip_id|owner_id|error_code|error|id|status|success|is_published)"\s*:\s*(?:-?\d+|true|false)',payload)[:8],re.findall(r'45624\d{4}',payload)[:4])
                       except Exception:pass
@@ -140,6 +141,12 @@ jobs:
                           break
                   tab.wait_for_timeout(9000)
                   print('Studio ids',sorted(captured,reverse=True)[:6])
+                  for page in [tab,p.firefox.launch(headless=True).new_page(locale='ru-RU')]:
+                      page.goto('https://vk.ru/clip-234820335_456240268',wait_until='domcontentloaded')
+                      page.wait_for_timeout(8000)
+                      text=page.locator('body').inner_text().lower()
+                      print('Studio direct',page==tab,'match',title.lower() in text,'video',page.locator('video').count(),re.findall(r'.{0,14}(?:недоступ|обработ|удален|удалён|заблок|огранич|наруш|войти|скрыт|провер|запрещ|модерац|опублик|доступен|ошибк|жалоб|повтор).{0,38}',text)[:6])
+                      print('Studio meta',re.findall(r'mlbb · [\w ]+ · [\w, ]{3,42}',str(page.locator('meta[property^=og]').evaluate_all('els=>els.map(e=>e.content)')).lower())[:3])
               finally:c.close()
           PY
           PROVISION
