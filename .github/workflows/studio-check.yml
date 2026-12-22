@@ -39,114 +39,23 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          umask 077
-          dir=$(mktemp -d)
-          trap 'rm -rf "$dir"' EXIT
-          runuser -u metro-bot -- python3 - <<'PY' > "$dir/key"
-          import sqlite3,time,pathlib
-          d=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True)
-          with d:
-           d.execute('begin immediate')
-           k,=d.execute("select id from vk_queue where state='check' and id=1000000064").fetchone()
-           assert pathlib.Path('social-review/'+str(k)+'.mp4').is_file()
-           d.execute("update vk_queue set state='check' where id=?",(k,))
-           print(k)
-          PY
-          k=$(cat "$dir/key")
-          echo "Studio chosen $k"
-          cp social-review/$k.mp4 "$dir/in.mp4"
-          python3 - "$k" <<'PY' > "$dir/title"
-          import sqlite3,sys
-          print(sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True).execute('select title from reels where id=?',(sys.argv[1],)).fetchone()[0])
-          PY
-          chown arvi-clips "$dir" "$dir/"*
           cd /var/lib/arvi-clips
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python -u - "$dir" <<'PY'
-          from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
-          from pathlib import Path
-          import re
-          import sys,json,fcntl,tempfile,shutil,os
-          d=Path(sys.argv[1])
-          key=int((d/'key').read_text())
-          title=(d/'title').read_text().strip()
-          source=(d/'in.mp4').open('rb')
-          lock=open("session.lock","a")
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          import re,fcntl
+          from playwright.sync_api import sync_playwright
+          lock=open('session.lock','a')
           fcntl.flock(lock,fcntl.LOCK_EX)
-          marker=Path(f"retry22-{key}")
-          if marker.exists(): sys.exit(1)
-          with tempfile.NamedTemporaryFile(suffix=".mp4") as video,sync_playwright() as p:
-              shutil.copyfileobj(source,video)
-              video.flush()
-              if not video.tell(): sys.exit(1)
-              c=p.firefox.launch_persistent_context('profile',headless=True,locale='ru-RU',accept_downloads=False)
-              try:
-                  tab=c.new_page()
-                  tab.goto('https://vk.ru/clips-234820335',wait_until='domcontentloaded')
-                  tab.wait_for_timeout(5000)
-                  def clips():
-                      return set(re.findall(r'clip-234820335_\d+', ' '.join(tab.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)'))))
-                  tab.wait_for_timeout(6000)
-                  before=clips()
-                  tab.get_by_text('Опубликовать',exact=True).click(timeout=10000)
-                  modal=tab.locator('.vkitInternalModalBox').filter(has_text='Mlbb нарезки')
-                  modal.locator('input[type=file]').wait_for(state='attached',timeout=8000)
-                  assert modal.get_by_text('Mlbb нарезки',exact=True).count()==1
-                  import json
-                  captured=set()
-                  def observe(r):
-                      if r.request.method!='POST' or not re.match(r'https://(?:[\w-]+\.)*vk\.(?:ru|com)/',r.url):return
-                      try:
-                          payload=r.text()
-                          if len(payload)>400000:return
-                          for m in re.findall(r'(?:clip|video)?(-?\d+_45624\d{4})',payload):
-                              if m.startswith('-234820335_'):captured.add(m)
-                          if 'owner_id' in payload and '234820335' in payload and len(payload)<50000:print('Studio flags',re.findall(r'"(?:[a-z_]*(?:privacy|publish|deleted|block|process|pending|clip|hidden|restriction|moderation|visibility|is_private|can_view|date)[a-z_]*)":(?:[0-9]+|true|false|"[a-z]+")',payload)[:12])
-                          if re.search(r'(?i)clip|video',r.url):
-                              print('Studio VK status',r.status,re.findall(r'"(?:video_id|clip_id|owner_id|error_code|error|id|status|success|is_published)"\s*:\s*(?:-?\d+|true|false)',payload)[:8],re.findall(r'45624\d{4}',payload)[:4])
-                      except Exception:pass
-                  tab.on('response',observe)
-                  modal.locator('input[type=file]').set_input_files(video.name)
-                  tab.wait_for_timeout(15000)
-                  field=tab.get_by_placeholder('О чём ваш клип?')
-                  assert field.is_visible()
-                  import os
-                  field.fill(title+" #MLBB #MobileLegends")
-                  rows=tab.locator('input[type=checkbox]:visible')
-                  share=0
-                  for row in rows.all():
-                      label=row.evaluate("""e=>{for(let p=e.parentElement;p;p=p.parentElement){if(p.innerText?.trim())return p.innerText.trim().slice(0,90)}return ''}""")
-                      if "истории" in label or "главной сообщества" in label:
-                          if row.is_checked(): row.evaluate("e=>e.click()"); tab.wait_for_timeout(500)
-                          assert not row.is_checked()
-                          share+=1
-                  assert share==2
-                  assert 'mlbb нарезки' in tab.locator('body').inner_text().lower()
-                  assert "Сейчас" in tab.locator("body").inner_text()
-                  awaitable=tab.get_by_role('button',name='Опубликовать',exact=True)
-                  assert awaitable.count()==1
-                  # VK keeps Post disabled while transcoding. Only reserve after it is actionable.
-                  try:
-                      awaitable.click(trial=True,timeout=120000)
-                  except PlaywrightTimeout:
-                      print("not_ready",flush=True)
-                      sys.exit()
-                  marker.touch(exist_ok=False)
-                  awaitable.click(timeout=10000)
-                  for i in range(24):
-                      tab.wait_for_timeout(500)
-                      note=tab.get_by_text(re.compile('опубликовано в разделе',re.I)).first
-                      if note.is_visible():
-                          print('Studio VK accepted')
-                          break
-                  tab.wait_for_timeout(9000)
-                  print('Studio ids',sorted(captured,reverse=True)[:6])
-                  for page in [tab,p.firefox.launch(headless=True).new_page(locale='ru-RU')]:
-                      page.goto('https://vk.ru/clip-234820335_456240268',wait_until='domcontentloaded')
-                      page.wait_for_timeout(8000)
-                      text=page.locator('body').inner_text().lower()
-                      print('Studio direct',page==tab,'match',title.lower() in text,'video',page.locator('video').count(),re.findall(r'.{0,14}(?:недоступ|обработ|удален|удалён|заблок|огранич|наруш|войти|скрыт|провер|запрещ|модерац|опублик|доступен|ошибк|жалоб|повтор).{0,38}',text)[:6])
-                      print('Studio meta',re.findall(r'mlbb · [\w ]+ · [\w, ]{3,42}',str(page.locator('meta[property^=og]').evaluate_all('els=>els.map(e=>e.content)')).lower())[:3])
-              finally:c.close()
+          with sync_playwright() as p:
+           c=p.firefox.launch_persistent_context('profile',headless=True,locale='ru-RU')
+           try:
+              t=c.new_page()
+              for i in range(456240265,456240270):
+                  url=f'https://vk.ru/clip-234820335_{i}'
+                  t.goto(url,wait_until='domcontentloaded',timeout=40000)
+                  t.wait_for_timeout(8000)
+                  text=t.locator('body').inner_text()
+                  print('Studio clip',i,url in t.url,re.findall(r'MLBB · [\w ]+ · [\w, ]{3,42}',text)[:2],t.locator('video').count(),re.findall(r'.{0,7}(?:недоступ|обработ|огранич|проверке|удалён|заблок|наруш|только|скрыт|черновик).{0,27}',text.lower())[:3])
+                  print('Studio media',t.locator('video').evaluate_all('els=>els.map(e=>[e.readyState,Math.round(e.duration),Math.round(e.currentTime)])')[:5])
+           finally:c.close()
           PY
           PROVISION
