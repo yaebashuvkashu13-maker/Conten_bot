@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: Owner Full HD sample
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -41,21 +40,38 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p WorkingDirectory=/var/lib/metro-bot -p EnvironmentFile=/etc/metro-bot.env -E HIGHLIGHT_GAME=mlbb -E PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -u - <<'PY'
+          from pathlib import Path
+          import os,sqlite3,tempfile,shutil,time
+          import metro_mix as mix,pubg_auto as bot
+          owner=int(os.environ['OWNER_ID'])
+          assert owner>0
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              full=Path(tmp)/'MLBB-FullHD.mp4'
+              preview=Path(tmp)/'preview.mp4'
+              files=list(Path('social-review').glob('*.mp4'))+list(Path('mlbb-queue').glob('*.mp4'))
+              for p in sorted(files,key=lambda x:x.stat().st_mtime,reverse=True):
+                  if p.stat().st_mtime<1797965083 or p.stat().st_size>49000000:continue
+                  try:
+                      if p.parent.name=='mlbb-queue' and not db.execute('select 1 from pending where file=?',(str(p),)).fetchone():continue
+                      shutil.copyfile(p,full)
+                      if mix.probe(full)['streams'][0]['width']==1080:break
+                  except Exception:continue
+              else:
+                  for source,start,end in db.execute('select source,start,end from pending union all select source,start,end from clips where id>=1000000000'):
+                      src=Path('mlbb-cache')/(source+'.media')
+                      if src.is_file() and src.parent==Path('mlbb-cache') and mix.render(src,full,start,end-start,lead_in=4) and full.stat().st_size<=49000000:break
+                  else:
+                      print('Studio no fresh scenes',len(files))
+                      raise SystemExit(1)
+              mix.make_preview(full,preview)
+              for f,method,field,label in [(preview,'sendVideo','video','Превью'),(full,'sendDocument','document','Скачать оригинал · Full HD')]:
+                  v=mix.probe(f)['streams'][0]
+                  from fractions import Fraction
+                  info=f"{v['width']}×{v['height']} · {float(Fraction(v['avg_frame_rate'])):.1f} FPS · {f.stat().st_size/1e6:.1f} МБ"
+                  with f.open('rb') as stream:
+                      result=bot.api(method,data=dict(chat_id=owner,caption='Пример MLBB · '+label+'\n'+info,**({'supports_streaming':'true'} if field=='video' else {'disable_content_type_detection':'true'})),files={field:(f.name,stream,'video/mp4' if field=='video' else 'application/octet-stream')})
+                      print('Studio delivered',field,info,result[field]['file_size'])
           PY
           PROVISION
