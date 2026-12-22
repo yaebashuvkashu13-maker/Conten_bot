@@ -39,35 +39,6 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /var/lib/metro-bot
-          python3 - <<'PY'
-          import sqlite3,pathlib,time
-          d=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          for k,s,state,tt,title in d.execute("select r.id,r.slot,r.state,t.state,r.title from reels r left join tiktok_queue t using(id) where r.slot is not null order by r.slot desc limit 8"):
-           print("Studio",k,int(time.time()-s),state,tt,title[:46],pathlib.Path(f'/var/lib/arvi-clips/tt-posted-{k}').exists(),pathlib.Path(f'social-review/{k}.mp4').exists())
-          PY
-          cd /var/lib/arvi-clips
-          :
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          import re,time
-          with sync_playwright() as p:
-              c=p.firefox.launch_persistent_context('tiktok-profile',headless=True,locale='en-US',accept_downloads=False)
-              try:
-                  page=c.new_page()
-                  page.goto('https://www.tiktok.com/tiktokstudio/content',wait_until='domcontentloaded',timeout=45000)
-                  page.wait_for_timeout(10000)
-                  for f in page.frames:
-                      for a in f.locator('a[href*="7721839291797736711"]').all()[:1]:
-                          row=a.locator("xpath=ancestor::div[string-length(normalize-space(.))>50][1]").first
-                          if row.count():print("Studio status",[w for w in ["everyone","under review","private","processing","public"] if w in row.inner_text().lower()])
-                      text=f.locator('body').inner_text().lower()
-                      print('Studio content', [s for s in ['processing','under review','published','public','everyone','private','just now','minutes ago','mlbb'] if s in text])
-                      for link in f.locator('a[href*="/video/"]').all()[:5]:
-                          m=re.search(r'/video/(\d{17,21})',link.get_attribute('href') or '')
-                          if m and abs(time.time()-(int(m[1])>>32))<86400:print('Studio recent',m[1])
-              finally:c.close()
-          PY
           cd /var/lib/arvi-clips
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           import re,fcntl
@@ -80,17 +51,13 @@ jobs:
               t=c.new_page()
               t.goto('https://vk.ru/clips-234820335',wait_until='domcontentloaded')
               t.wait_for_timeout(11000)
-              print('Studio publish',t.get_by_text('Опубликовать',exact=True).count())
-              links=list(dict.fromkeys(re.findall(r'clip-234820335_\d+', ' '.join(t.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)')))))
-              print('Studio clips',links[:12])
-              for mode in range(2):
+              for url in ('https://vk.ru/clips-234820335','https://vk.ru/videos-234820335','https://vkvideo.ru/@club234820335/clips'):
+                  if url!=t.url:t.goto(url,wait_until='domcontentloaded')
+                  t.wait_for_timeout(6500)
                   text=t.locator('body').inner_text().lower()
-                  print('Studio visible',mode,len(links),[w for w in ['черновики','отложенные','архив','модерац','огранич','запланированные','проверке','публикации','загруженные','опубликованные','обработк','нарушени','лимит','недоступны','заблокирован','ошибка','сначала новые','новые','популярные','закреплён','сохранённые'] if w in text])
-                  print('Studio max',sorted(set(links),reverse=True)[:11])
-                  if mode==0:
-                      t.goto('https://vk.ru/club234820335',wait_until='domcontentloaded')
-                      t.wait_for_timeout(8000)
-                      links=re.findall(r'clip-234820335_\d+',' '.join(t.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)')))
+                  print('Studio',url.split('/')[2],len(text),re.findall(r'.{0,7}(?:отложенн|загруженн|проверке|модераци|обработк|ограничен|черновик|управлен|архив|опубликован|не опубликован|не удалось|популярн|недавн|добавлен).{0,14}',text)[:12])
+                  print('Studio links',sorted(set(re.findall(r'(?:clip|video)-234820335_\d+',' '.join(t.locator('a[href]').evaluate_all('els=>els.map(e=>e.href)')))),reverse=True)[:6])
+                  print('Studio titles',re.findall(r'mlbb · [\w ]+ · [\w, ]{3,42}',text)[:5])
            finally:c.close()
           PY
           PROVISION
