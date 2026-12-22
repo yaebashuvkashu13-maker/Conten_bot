@@ -39,6 +39,18 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
+          cd /var/lib/metro-bot
+          runuser -u metro-bot -- python3 - <<'PY'
+          import sqlite3
+          with sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True,timeout=10) as d:
+           for k,i in [(75,265),(73,266),(67,267),(66,268),(64,269)]:
+              link='clip-234820335_456240'+str(i)
+              key=1000000000+k
+              if d.execute("update vk_queue set state='published',link=? where id=? and state='check' and link is null",(link,key)).rowcount:
+                  d.execute("update reels set state='vk_done' where id=? and state='vk_only'",(key,))
+           print('Studio confirmed',d.execute("select count(*) from vk_queue where state='published' and id in (1000000075,1000000073,1000000067,1000000066,1000000064)").fetchone()[0])
+           print('Studio noon',d.execute('select r.state,t.state from reels r join tiktok_queue t using(id) where id=1000000066').fetchone())
+          PY
           cd /var/lib/arvi-clips
           runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
           import re,fcntl
@@ -49,10 +61,10 @@ jobs:
            c=p.firefox.launch_persistent_context('profile',headless=True,locale='ru-RU')
            try:
               t=c.new_page()
-              for i in range(456240265,456240270):
+              for i in [456240256,456240267,456240268,456240269]:
                   url=f'https://vk.ru/clip-234820335_{i}'
                   t.goto(url,wait_until='domcontentloaded',timeout=40000)
-                  t.wait_for_timeout(8000)
+                  t.wait_for_timeout(13500)
                   text=t.locator('body').inner_text()
                   print('Studio clip',i,url in t.url,re.findall(r'MLBB · [\w ]+ · [\w, ]{3,42}',text)[:2],t.locator('video').count(),re.findall(r'.{0,7}(?:недоступ|обработ|огранич|проверке|удалён|заблок|наруш|только|скрыт|черновик).{0,27}',text.lower())[:3])
                   print('Studio media',t.locator('video').evaluate_all('els=>els.map(e=>[e.readyState,Math.round(e.duration),Math.round(e.currentTime)])')[:5])
