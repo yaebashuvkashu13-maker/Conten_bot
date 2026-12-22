@@ -12,14 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
-      - name: Prepare SSH client
-        run: |
-          which sshpass || sudo apt-get install -y sshpass
-      - name: Verify server and install
+      - name: Check public availability and analytics
         shell: bash
         env:
           HOST: ${{ secrets.SERVER_HOST }}
@@ -27,6 +20,17 @@ jobs:
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
           PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
         run: |
+          python3 - <<'PY'
+          import urllib.request,json,re
+          for vid in ['o80QEdrS-TQ','y__FlN5xqyI','qNNDhsRV1zs','zyGDFhk3MTw']:
+              for url in ['https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v='+vid+'&format=json','https://www.youtube.com/shorts/'+vid]:
+                  try:
+                      r=urllib.request.urlopen(url,timeout=10)
+                      data=r.read().decode()
+                      print('::notice::Studio web',vid,r.status,'embed' if 'oembed' in url else 'shorts','MLBB' in data, re.findall(r'"playabilityStatus":\{"status":"([A-Z_]+)"',data)[:1])
+                  except Exception as err:print('::notice::Studio web',vid,getattr(err,'code','error'))
+          PY
+          which sshpass || sudo apt-get install -y sshpass
           set -euo pipefail
           umask 077
           [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
@@ -56,16 +60,23 @@ jobs:
               vid=t.get('platformPostId','')
               a=next((x for x in posts if (x.get('latePostId') or x.get('_id'))==ref),{})
               e=next((y for y in (a.get('platformAnalytics') or a.get('platforms') or []) if y.get('platform')=='youtube'),{})
-              if i==0:print('Studio keys',list(e),list(e.get('analytics') or {})[:30])
-              m=e.get('analytics') or e
-              print('Studio row',k,round((time.time()-slot)/3600,1),t.get('status'),vid if re.fullmatch('[a-zA-Z0-9_-]{11}',vid) else '-',title[:44],{x:m.get(x) for x in ('views','likes','impressions','reach','engagedViews','shares') if x in m},db.execute("select views,likes from audience where id=? and platform='youtube' order by checked desc limit 1",(k,)).fetchone())
-              if i<3 and vid:
-                  account=t['accountId']
-                  daily=get('analytics/youtube/daily-views',videoId=vid,accountId=account['_id'] if isinstance(account,dict) else account)
-                  print('Studio daily',str(daily.get('dailyViews',[])[-2:])[:190])
-                  res=requests.get('https://www.youtube.com/oembed',params={'url':'https://www.youtube.com/watch?v='+vid,'format':'json'},timeout=8)
-                  print('Studio embed',res.status_code)
-           except Exception as e:print('Studio issue',type(e).__name__)
+              print('Studio yt',vid, t.get('platformSpecificData',{}).get('visibility'),e.get('syncStatus'),(e.get('analytics') or {}).get('impressionSources',[])[:3],db.execute('select seconds,percent from watch_yt where id=?',(k,)).fetchone())
+              print('Studio history',db.execute("select round((checked-?)/3600,1),views from audience where id=? and platform='youtube' order by checked limit 6",(slot,k)).fetchall())
+           except Exception as err: print("Studio err",type(err).__name__)
+          import cv2,numpy as np
+          frames=[]
+          for k in [1000000064,1000000066,1000000067]:
+           v=cv2.VideoCapture('social-review/'+str(k)+'.mp4')
+           if not v.isOpened():continue
+           a=[]
+           for i in range(1,int(v.get(7)/v.get(5))):
+              v.set(0,i*1000)
+              ok,img=v.read()
+              if ok:a.append(cv2.resize(cv2.cvtColor(img[770:1150,210:870],cv2.COLOR_BGR2GRAY),(48,32),interpolation=cv2.INTER_AREA).astype(float).flatten())
+           v.release()
+           for old,arr in frames:
+              matrix=np.corrcoef(np.array(a+arr))[:len(a),len(a):]
+              print('Studio match',old,k,round(float(matrix.max()),3),int((matrix.max(axis=1)>.90).sum()),len(a))
+           frames.append((k,a))
           PY
-          grep -hoE '^[A-Za-z_]*(YOUTUBE|YT_)[A-Z_]+' /etc/metro-bot.env |head |sed 's/^/Studio variable /' || :
           PROVISION
