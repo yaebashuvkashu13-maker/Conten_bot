@@ -189,6 +189,19 @@ def poll(owner):
                         db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
                     more_videos(db,owner)
                     continue
+                if pipeline.MLBB and owner>0 and pipeline.mlbb_mode.ready.ACTIVE:
+                    query=update.get("callback_query",{})
+                    origin=query.get("message",msg)
+                    if origin.get("chat",{}).get("id")==owner== (query or msg).get("from",{}).get("id"):
+                        if msg.get("text")=="/review_video" or query.get("data","").startswith("kda:"):
+                            with db:
+                                db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
+                            if query:
+                                answer=pipeline.mlbb_mode.ready.decide(db,query["data"])
+                                api("answerCallbackQuery",json=dict(callback_query_id=query["id"],text=answer))
+                            else:
+                                pipeline.mlbb_mode.ready.send_review(db,api,owner)
+                            continue
                 if mlbb_news.handle(update, owner, api):
                     with db:
                         db.execute("UPDATE cursor_state SET offset=?", (update["update_id"] + 1,))
@@ -629,6 +642,8 @@ def more_videos(db,owner):
         else:
             db.execute("INSERT OR REPLACE INTO video_requests VALUES(1,?)",(count+10,))
             note="Готовлю ещё 10 видео. Пришлю по мере готовности."
+    if pipeline.MLBB and pipeline.mlbb_mode.ready.ACTIVE:
+        note=f"Готово в резерве: {pipeline.mlbb_mode.ready.count(db)}. Отправлю доступные, остальные — после проверки."
     api("sendMessage",json=dict(chat_id=owner,text=note))
 
 

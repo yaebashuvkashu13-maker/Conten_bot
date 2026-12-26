@@ -11,27 +11,19 @@ from yt_dlp import YoutubeDL
 from mlbb_kill_banner import classify_banner_text
 from metro_mix import render
 
-# Closed list: fighters, marksmen and assassins only. Never expand via search tags.
-POOL = (
-    "Argus",
-    "Alucard",
-    "Moskov",
-    "Hanabi",
-    "Hayabusa",
-    "Ling",
-    "Fanny",
-    "Lancelot",
-    "Gusion",
-    "Miya",
-)
+import mlbb_ready as ready
+
+POOL = ready.HEROES
 BLOCK = re.compile(
-    r"\b(?:tank\w*|support\w*|roam\w*|танк\w*|саппорт\w*|franco|johnson|tigreal|mathilda|floryn|angela|estes|diggie|atlas|edith|fredrinn|hylos|grock|khufra|akai|gatotkaca|lolita|minotaur|belerick|carmilla|baxia|chip|rafaela|kaja|faramis|khaleed|chou|compilation|montage|reaction|shorts|vs|highlights|spectator|mpl|guide|tutorial)\b",
+    r"\b(?:tank\w*|support\w*|roam\w*|танк\w*|саппорт\w*|franco|johnson|tigreal|floryn|angela|estes|diggie|atlas|edith|fredrinn|hylos|grock|khufra|akai|gatotkaca|lolita|minotaur|belerick|carmilla|baxia|chip|rafaela|kaja|faramis|khaleed|chou|compilation|montage|reaction|shorts|vs|highlights|spectator|mpl|guide|tutorial)\b",
     re.I,
 )
 
 
 def hero(title):
     title = title.replace("_", " ")
+    if any(re.search(r"\b"+re.escape(n)+r"\b",title,re.I) for n in ready.CFG["exclude"]):
+        return None
     if BLOCK.search(title) or not re.search(
         r"\b(?:mlbb|mobile legends?|mobilelegends\w*|млбб)\b", title, re.I
     ):
@@ -129,7 +121,10 @@ def eligible(info):
 
 
 def discover(db, bot):
-    if db.execute("SELECT count(*) FROM jobs WHERE state='new'").fetchone()[0] >= 60:
+    if ready.ACTIVE and (ready.count(db)>=ready.check_target(db) or db.execute("SELECT 1 FROM pauses WHERE platform='YouTube' AND until>?",(time.time(),)).fetchone()):
+        return 90,"пауза поиска"
+    queued=sum(n for h,n in db.execute("SELECT h.name,count(*) FROM jobs j JOIN ml_heroes h ON j.id=h.id WHERE state='new' GROUP BY h.name") if h in POOL)
+    if queued >= 60:
         return 90, "очередь заполнена"
     n = db.execute("SELECT value FROM ml_state WHERE name='turn'").fetchone()[0]
     with db:
@@ -170,6 +165,7 @@ def streak(text):
     ):
         return 0
     hit = classify_banner_text(text)
+    if ready.ACTIVE and hit and hit.label=="double":return 2
     if hit and hit.label in ("triple", "maniac", "savage"):
         return hit.tier
     return 0
@@ -297,10 +293,12 @@ def stats(db, roles):
     counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
     one = lambda sql: db.execute(sql).fetchone()[0]
     lines = [
-        "Mobile Legends · 10 героев",
+        f"Mobile Legends · {len(POOL)} героев",
         f"В очереди {counts.get('new',0)} · загружено {counts.get('ready',0)} · обработано {counts.get('done',0)}",
         f"Сцен {one('SELECT coalesce(sum(found),0) FROM jobs')} · отправлено {one('SELECT count(*) FROM deliveries')} · оценок {one('SELECT count(*) FROM clips WHERE sent AND vote!=0')}",
     ]
+    if ready.ACTIVE:
+        lines.append(f"Готово {ready.count(db)}/{ready.CFG['target']} к {ready.CFG['ready_by']} МСК · спорные {ready.count(db,'review')} /review_video · не подтверждена отправка {ready.count(db,'sending')}")
     lines.extend(
         f"{roles[r]} · {note}"
         for r, note in db.execute("SELECT role,note FROM activity")
@@ -341,13 +339,13 @@ def pick_hero(db,n):
             JOIN batches b ON b.first_id=r.id JOIN ml_heroes h ON h.id=b.source
             WHERE r.state!='new' AND b.stamp>? GROUP BY h.name""",(time.time()-30*86400,)).fetchall()
         weights={name:0.6+(yes+2)/(total+5) for name,total,yes in votes}
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_metrics'").fetchone():
+        if not ready.ACTIVE and db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_metrics'").fetchone():
             scores=db.execute("""SELECT h.name,avg(m.views) FROM ml_metrics m JOIN batches b ON b.first_id=m.id
                 JOIN ml_heroes h ON h.id=b.source WHERE m.h=24 AND m.checked>? GROUP BY h.name HAVING count(*)>=3""",(time.time()-30*86400,)).fetchall()
             if len(scores)>=2:
                 baseline=1+sum(s for _,s in scores)/len(scores)
                 for name,score in scores:
                     weights[name]=weights.get(name,1)*min(1.5,max(.65,math.sqrt((1+score)/baseline)))
-        if not weights: return default
+        for h in POOL: weights[h]=weights.get(h,1)*ready.WEIGHTS.get(h,1)
         return random.choices(POOL,[weights.get(h,1) for h in POOL])[0]
     except sqlite3.OperationalError: return default

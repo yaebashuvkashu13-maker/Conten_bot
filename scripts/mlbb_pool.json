@@ -1,0 +1,124 @@
+{
+  "active": false,
+  "target": 30,
+  "capacity": 40,
+  "ready_by": "09:00",
+  "min_free_gb": 6,
+  "min_score": 52,
+  "review_limit": 12,
+  "exclude": [
+    "Miya",
+    "Hanabi"
+  ],
+  "weights": {
+    "Ling": 2,
+    "Lancelot": 2,
+    "Fanny": 1.35,
+    "Hayabusa": 1.35,
+    "Gusion": 1.35
+  },
+  "heroes": {
+    "Hirara": [
+      "Assassin"
+    ],
+    "Sora": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Suyou": [
+      "Assassin",
+      "Fighter"
+    ],
+    "Nolan": [
+      "Assassin"
+    ],
+    "Arlott": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Joy": [
+      "Assassin"
+    ],
+    "Julian": [
+      "Assassin",
+      "Fighter"
+    ],
+    "Yin": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Aamon": [
+      "Assassin"
+    ],
+    "Paquito": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Mathilda": [
+      "Support",
+      "Assassin"
+    ],
+    "Benedetta": [
+      "Assassin",
+      "Fighter"
+    ],
+    "Ling": [
+      "Assassin"
+    ],
+    "Kadita": [
+      "Mage",
+      "Assassin"
+    ],
+    "Hanzo": [
+      "Assassin"
+    ],
+    "Selena": [
+      "Assassin",
+      "Mage"
+    ],
+    "Gusion": [
+      "Assassin"
+    ],
+    "Lesley": [
+      "Marksman",
+      "Assassin"
+    ],
+    "Helcurt": [
+      "Assassin"
+    ],
+    "Lancelot": [
+      "Assassin"
+    ],
+    "Harley": [
+      "Assassin",
+      "Mage"
+    ],
+    "Yi Sun-shin": [
+      "Assassin",
+      "Marksman"
+    ],
+    "Natalia": [
+      "Assassin"
+    ],
+    "Hayabusa": [
+      "Assassin"
+    ],
+    "Fanny": [
+      "Assassin"
+    ],
+    "Zilong": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Karina": [
+      "Assassin"
+    ],
+    "Alucard": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Saber": [
+      "Assassin"
+    ]
+  }
+}

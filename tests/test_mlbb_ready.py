@@ -1,0 +1,111 @@
+import os,sys,sqlite3,tempfile,unittest,subprocess
+from pathlib import Path
+from unittest.mock import patch,Mock
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+import numpy as np
+import cv2
+import mlbb_counter as c
+import mlbb_mode as m
+import mlbb_ready as r
+import pubg_auto as bot
+
+
+class Counter(unittest.TestCase):
+    def series(self,layout="live"):
+        return [(i/2,{layout:(4+(i>=6)+(i>=11)+(i>=16),2,3)},False) for i in range(22)]
+    def test_both(self):
+        for layout in c.REGIONS:
+            e=c.verify(self.series(layout),8,3)
+            self.assertEqual((e.state,e.layout,e.times),("ready",layout,(3,5.5,8)))
+    def test_no_kills(self):
+        seq=[(t,{'live':(3,2,k['live'][0])},False) for t,k,_ in self.series()]
+        self.assertEqual(c.verify(seq,8,3).state,"reject")
+    def test_edits(self):
+        for replacement in [({},True),({"replay":(6,2,3)},False),({"live":(42,1,1)},False),({"live":(6,3,3)},False)]:
+            seq=self.series()
+            seq[13]=(6.5,*replacement)
+            self.assertEqual(c.verify(seq,8,3).state,"review")
+        self.assertEqual(c.verify([],8,3).state,"review")
+        self.assertEqual(c.verify(self.series(),8,5).state,"review")
+    def test_real_ocr(self):
+        for layout,(x,y,_,_) in c.REGIONS.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                path=Path(tmp)/"source.mp4"
+                vid=cv2.VideoWriter(str(path),cv2.VideoWriter_fourcc(*'mp4v'),2,(1280,720))
+                for i in range(36):
+                    frame=np.zeros((720,1280,3),np.uint8)
+                    k=5+(i>=14)+(i>=20)+(i>=26)
+                    cv2.putText(frame,f'{k} / 2 / 4',(int(1280*x)+32,int(720*y)+35),2,.9,(255,255,255),2,cv2.LINE_AA)
+                    cv2.putText(frame,f'{i} - 10',(570,34),2,.8,(255,255,255),2)
+                    vid.write(frame)
+                vid.release()
+                e,*_=c.inspect(path,13,3,lambda:None)
+                self.assertEqual((e.state,e.layout),("ready",layout),str(e))
+    def test_timing(self):
+        self.assertEqual(c.verify(self.series(),11,3).state,"review")
+    def test_score(self):
+        self.assertGreater(r.score(5,[0,1,2,3,4],[20]*10,1440,1)[0],r.score(2,[1,7],[1]*10,720,.8)[0])
+    def test_hash(self):
+        self.assertTrue(r.similar("fff0","fff1"))
+        self.assertFalse(r.similar("ffff","0000"))
+    def test_pool(self):
+        self.assertEqual(len(m.POOL),29)
+        for h in ["Miya","Hanabi","Ling Miya","Hanabi Lancelot"]:
+            self.assertIsNone(m.hero(h+" MLBB"))
+        with patch.object(r,"ACTIVE",True):
+            self.assertEqual(m.streak("Double Kill"),2)
+            self.assertEqual(m.streak("Enemy Double Kill"),0)
+
+
+class Queue(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home=Path(tmp.name)
+        for obj,key,value in [(bot.pipeline,"MLBB",True),(r,"ACTIVE",True),(bot,"DB",str(home/"test.db")),(bot,"OUT",home/"out"),(r,"ROOT",home),(bot,"api",Mock(return_value={"message_id":123})),(r,"room",lambda:True)]:
+            p=patch.object(obj,key,value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.db=bot.connect()
+        self.addCleanup(self.db.close)
+    def put(self,uid,hero="Ling",state="ready",score=74):
+        for p in r.files(uid):p.write_bytes(b"mp4")
+        with self.db:
+            self.db.execute("insert into ml_selection(uid,source,hero,start,end,tier,state,score,reason) values(?,?,?,2,16,3,?,?,'test')",(uid,uid,hero,state,score))
+            self.db.execute("insert into ml_dates values(?,'20260101')",(uid,))
+            self.db.execute("insert into ml_heroes values(?,?)",(uid,hero))
+    def test_reserve(self):
+        for i in range(30):self.put(str(i))
+        db=bot.connect()
+        try:
+            self.assertEqual(r.count(db),30)
+            self.assertEqual(r.check_target(db,r.dt.datetime(2026,1,1,8,tzinfo=r.MSK)),40)
+            self.assertEqual(r.check_target(db,r.dt.datetime(2026,1,1,9,tzinfo=r.MSK)),30)
+            with patch.object(r.mix,'make_preview',side_effect=AssertionError),patch.object(r.mix,'render',side_effect=AssertionError):
+                self.assertTrue(r.deliver(db,bot,123))
+            self.assertEqual(r.count(db),29)
+            self.assertEqual(r.count(db,"sent"),1)
+        finally:db.close()
+    def test_diversity(self):
+        self.put("a")
+        self.put("b")
+        self.put("c","Nolan",score=53)
+        self.assertTrue(r.deliver(self.db,bot,123))
+        self.assertEqual(r.choose(self.db)[2],"Nolan")
+    def test_uncertain(self):
+        self.put("a")
+        bot.api.side_effect=TimeoutError
+        with self.assertRaises(TimeoutError):r.deliver(self.db,bot,123)
+        self.assertFalse(r.deliver(self.db,bot,123))
+        self.assertEqual(r.count(self.db,"sending"),1)
+    def test_missing(self):
+        self.put("a")
+        r.files('a')[0].unlink()
+        r.cleanup(self.db)
+        self.assertFalse(r.choose(self.db))
+    def test_review(self):
+        self.put("a",state="review")
+        self.assertFalse(r.choose(self.db))
+        r.decide(self.db,"kda:yes:a")
+        r.decide(self.db,"kda:no:a")
+        self.assertTrue(r.choose(self.db))
