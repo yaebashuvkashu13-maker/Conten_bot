@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: Owner Full HD sample
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -40,22 +39,41 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          cat >"$RUNNER_TEMP/roi.crt" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIDDzCCAfegAwIBAgIUPp57A7pA59VvO+8Knd3zusu4TpcwDQYJKoZIhvcNAQEL
+          BQAwFzEVMBMGA1UEAwwMbG9jYWwtcmV2aWV3MB4XDTI2MTIyNjIwMTEzMFoXDTI2
+          MTIyODIwMTEzMFowFzEVMBMGA1UEAwwMbG9jYWwtcmV2aWV3MIIBIjANBgkqhkiG
+          9w0BAQEFAAOCAQ8AMIIBCgKCAQEA01JIxd8NjvSD8ixfGL4IGryS4suRbRigl8bS
+          RiS/bQkDasR79vk6M7wVgFD7+hjaRhD0qOZtw1MAsva0GvIkB8EKKtgDjwTlOzqT
+          NmsI9j3bVB/OKUcvi4NXtz3BYKwloO9wV+lOckIXxFLNwxx7xqouECfv9ofO5m72
+          eTxoSVSr4EunHVju5PwvMelLAFDyEyY/yRFBw2MI4GmzrKBXIAEoZ2Zf4FXKaidA
+          3exGavcolPVHVk2HlRdUev+YsQhYehIQ3Z2QoYgNmzxGPE0/N16UHH55F1nC7O8G
+          uHLYiIKxGx4vYwTpQ/fq5VzYi6aYms7Th5N6WValjTQL5Xn7iwIDAQABo1MwUTAd
+          BgNVHQ4EFgQUcH8J+aHH3sGbeA5FI0A3UZhkMNswHwYDVR0jBBgwFoAUcH8J+aHH
+          3sGbeA5FI0A3UZhkMNswDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOC
+          AQEAIhQxRKvA1zgjujeUPhVGH65vK0e8VECJJ8Fr+haho65JUSJOAg13nM0XBiXI
+          jAol/gOvb6l0p0xP/lIJv8yEEPCWTjwzD5oK0lt5UO12xU5LlOqS/2omuXxOfqq+
+          6E107I6qVCgIxuqcYkwLmg+a7X8QnOUUj2VCjPTNUM8WKwUVBSEo4eAxiFjH1oHr
+          rrGPfje7m4UJsO0JNE5iZB6vjVtM3zAA5K9Jsq2Qc/kehs7ixBqc0UcrIRxVM0Gv
+          EbQ7mV0BB7m/d440mcS4YcFDuD9i9IRiWoXV8frZWZbLxoDIyBVhoF/YLejj6+Jc
+          OHxdLyA3XhcNJRlKEnpcfhPpeg==
+          -----END CERTIFICATE-----
+          CERT
+          remote 'cd /var/lib/metro-bot && runuser -u metro-bot -- nice -n 15 /opt/metro-bot/venv/bin/python -' <<'PY' | openssl cms -encrypt -binary -aes256 -outform DER "$RUNNER_TEMP/roi.crt" | base64 -w 3000 | while read -r line;do echo "sealedROI=$line";done
+          import cv2,sqlite3,sys,numpy as np
+          cv2.setNumThreads(1)
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          rows=[]
+          for path, in db.execute("select file from pending order by rowid desc limit 10"):
+              cap=cv2.VideoCapture(path)
+              ok,f=cap.read()
+              cap.release()
+              if not ok:continue
+              gray=cv2.cvtColor(f,cv2.COLOR_BGR2GRAY)
+              ys=np.where(gray.mean(axis=1)>13)[0]
+              if len(ys)<100:continue
+              a=cv2.resize(gray[ys.min():ys.max()+1],(1280,720))
+              rows.append(np.hstack((a[:100,-360:],a[-100:,460:820])))
+          sys.stdout.buffer.write(cv2.imencode('.jpg',np.vstack(rows))[1].tobytes())
           PY
-          PROVISION
