@@ -429,10 +429,16 @@ def download(db, bot):
         return 3, "проверка даты загрузки"
     if not MLBB:
         history.schedule(db, now, room)
+    # Do not consume excluded jobs, even those discovered before the migration.
+    allowed=""
+    args=(now,now)
+    if MLBB and mlbb_mode.ready.ACTIVE:
+        allowed=" AND id IN (SELECT id FROM ml_heroes WHERE name IN ("+",".join("?" for _ in mlbb_mode.POOL)+")) "
+        args+=tuple(mlbb_mode.POOL)
     pick = db.execute(
-        """SELECT id,platform,url FROM jobs WHERE state='new' AND due<=? AND platform NOT IN
-    (SELECT platform FROM pauses WHERE until>?) ORDER BY priority DESC,attempts,rowid LIMIT 1""",
-        (now, now),
+        f"""SELECT id,platform,url FROM jobs WHERE state='new'  AND due<=? AND platform NOT IN
+    (SELECT platform FROM pauses WHERE until>?) {allowed} ORDER BY priority DESC,attempts,rowid LIMIT 1""",
+        args,
     ).fetchone()
     if not pick:
         return 15, "нет доступных записей"
@@ -681,7 +687,7 @@ def analyze(db, bot):
             db.execute("UPDATE jobs SET state='rejected' WHERE id=?", (blocked,))
         if platform != "Архив":
             original(blocked).unlink(missing_ok=True)
-    if shutil.disk_usage(".").free < 5 * GB or used(QUEUE) > 6 * GB:
+    if shutil.disk_usage(".").free < 5 * GB or (not active and used(QUEUE) > 6 * GB):
         return 30, "ожидание места для монтажа"
     row = next_recording(db, time.time())
     if not row:
@@ -710,7 +716,7 @@ def analyze(db, bot):
                 pos = min(upcoming)
         # Cover the longest extended scene on both sides.
         left = max(0, pos - mix.MAX_SCENE)
-        stop = min(duration, pos + STEP)
+        stop = min(duration, pos + (120 if active else STEP))
         span = min(duration, stop + mix.MAX_SCENE) - left
         with tempfile.TemporaryDirectory() as tmp:
 
@@ -784,13 +790,13 @@ def analyze(db, bot):
                     key,
                 ),
             )
-        if tries >= 2 and platform != "Архив":
+        if not active and tries >= 2 and platform != "Архив":
             path.unlink(missing_ok=True)
         logging.warning("Window failed %s", type(exc).__name__)
         return 5, "ошибка " + type(exc).__name__
     if finished and platform != "Архив":
         path.unlink(missing_ok=True)
-    return 1, f"отобрано {len(rows)}"
+    return 1, f"отобрано {n}"
 
 
 def cleanup(db):

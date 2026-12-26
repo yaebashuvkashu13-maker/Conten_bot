@@ -109,3 +109,36 @@ class Queue(unittest.TestCase):
         r.decide(self.db,"kda:yes:a")
         r.decide(self.db,"kda:no:a")
         self.assertTrue(r.choose(self.db))
+
+    def test_prepare_retry_duplicate_and_legacy_history(self):
+        src="source"
+        self.db.execute("insert into ml_heroes values(?,?)",(src,"Ling"))
+        self.db.commit()
+        img=np.arange(48*27,dtype=np.uint8).reshape((27,48))
+        stub=(c.Evidence("ready","KDA","live",(11,13,16),1),list(range(20)),[24]*20,[img]*20,[])
+        def render(path,full,*a,**kw):
+            full.write_bytes(b"mp4")
+            return True
+        def preview(path,dest):dest.write_bytes(b"preview")
+        with patch.object(r.mix,'probe',return_value={'streams':[dict(codec_type="video",height=1080)]}),patch.object(r,'inspect',return_value=stub),patch.object(r.mix,"render",side_effect=render) as renderer,patch.object(r.mix,"make_preview",side_effect=preview):
+            def run():
+                return r.prepare(self.db,src,"mock",0,120,0,120,-1,lambda:None,lambda *a:[(16,3),(66,3)],m.fights)
+            self.assertEqual(run()[0],1)
+            self.assertEqual(run()[0],0)
+            self.assertEqual(renderer.call_count,1)
+            self.assertEqual(r.count(self.db),1)
+            self.assertEqual(self.db.execute("select count(*) from ml_evidence").fetchone()[0],2)
+
+    def test_scarcity(self):
+        self.put("a","Ling")
+        with patch.object(r,"room",return_value=False):
+            self.assertFalse(r.deliver(self.db,bot,123))
+        self.assertEqual(r.count(self.db),1)
+
+    def test_requested_delivery(self):
+        self.put("a")
+        with patch.dict(os.environ,OWNER_ID="123",VIDEO_DELIVERY_PAUSED="0"),patch.object(bot.pipeline,"mlbb_mode",m,create=True):
+            bot.more_videos(self.db,123)
+            with patch.object(r.mix,"make_preview",side_effect=AssertionError):
+                self.assertEqual(bot.pipeline.send_next(self.db,bot)[0],1)
+        self.assertEqual(r.count(self.db,"sent"),1)

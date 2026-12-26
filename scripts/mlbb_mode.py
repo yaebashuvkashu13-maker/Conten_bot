@@ -22,6 +22,7 @@ BLOCK = re.compile(
 
 def hero(title):
     title = title.replace("_", " ")
+    title = re.sub(r"\byi[ -]?sun[ -]?shin\b", "Yi Sun-shin", title,flags=re.I)
     if any(re.search(r"\b"+re.escape(n)+r"\b",title,re.I) for n in ready.CFG["exclude"]):
         return None
     if BLOCK.search(title) or not re.search(
@@ -130,7 +131,9 @@ def discover(db, bot):
     with db:
         db.execute("UPDATE ml_state SET value=value+1 WHERE name='turn'")
     name = pick_hero(db,n)
+    broaden = ready.ACTIVE and ready.count(db)<ready.CFG["target"] and n%3==2
     term = ("savage", "maniac", "triple kill", "top global")[n // len(POOL) % 4]
+    if broaden:term=("ranked","gameplay","pro player")[(n//3)%3]
     with YoutubeDL(
         dict(quiet=True, extract_flat=True, socket_timeout=20, retries=1)
     ) as yt:
@@ -191,6 +194,16 @@ def ocr(rows):
 
 
 def banners(path, offset, span, pulse):
+    # Limit work per decode on 1440p AV1. Preserve the half-second sampling grid.
+    if ready.ACTIVE and span>45:
+        hits=[]
+        while span>0.001:
+            pulse()
+            step=min(span,45)
+            hits.extend(banners(path,offset,step,pulse))
+            offset+=step
+            span-=step
+        return hits
     # Top-center, below the permanent team score. Sample twice per second.
     data = subprocess.check_output(
         [
@@ -332,6 +345,14 @@ def remember(db,key,info):
 def pick_hero(db,n):
     # Half of searches are round-robin. Smoothed like rates and 24h views bias the others.
     default=POOL[n%len(POOL)]
+    if ready.ACTIVE:
+        # Seed priority heroes early, but keep exploration independent of feedback.
+        order=sorted(POOL,key=lambda name:-ready.WEIGHTS.get(name,1))
+        if n%3==0:return order[(n//3)%len(order)]
+        recent=[name for name, in db.execute("SELECT h.name FROM batches b JOIN ml_heroes h ON h.id=b.source ORDER BY b.stamp DESC LIMIT 10")]
+        stock=dict(db.execute("SELECT hero,count(*) FROM ml_selection WHERE state='ready' GROUP BY hero"))
+        weights=[ready.WEIGHTS.get(h,1)/(1+stock.get(h,0)+recent.count(h)) for h in POOL]
+        return random.choices(POOL,weights)[0]
     if (n//len(POOL))%2==0: return default
     import math,random,sqlite3
     try:
