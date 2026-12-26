@@ -1301,6 +1301,9 @@ def report(db):
             JOIN jobs j ON p.source=j.id JOIN ml_dates d ON d.id=j.id WHERE d.uploaded>='20260101'
             AND p.source NOT IN (SELECT source FROM holds) AND p.source NOT IN (SELECT source FROM rejected_recordings)
             GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed'))""").fetchone()[0]
+        if v.execute("SELECT 1 FROM sqlite_master WHERE name='ml_selection'").fetchone():
+            states=dict(v.execute("SELECT state,count(*) FROM ml_selection GROUP BY state"))
+            lines.append(f"Резерв v2 · готово {states.get('ready',0)} · на проверке {states.get('review',0)} /review_video · без подтверждения {states.get('sending',0)}")
         lines.append('Запас до монтажа · около %d роликов. Свободно %.1f ГБ' % (stock,shutil.disk_usage('.').free/1024**3))
         lines.append('За 24 ч · отправлено %d, опубликовано через Zernio %d' % (
             v.execute('SELECT count(*) FROM deliveries WHERE stamp>?',(time.time()-86400,)).fetchone()[0],

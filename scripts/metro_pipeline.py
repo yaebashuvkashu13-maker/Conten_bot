@@ -447,7 +447,7 @@ def download(db, bot):
     replay = db.execute("SELECT 1 FROM replay WHERE id=?", (key,)).fetchone()
     if (
         db.execute(
-            "SELECT count(*) FROM jobs WHERE state='ready' AND priority=0"
+            f"SELECT count(*) FROM jobs WHERE state='ready' AND priority=0 {allowed}", args[2:]
         ).fetchone()[0]
         >= 8
         and not db.execute("SELECT priority FROM jobs WHERE id=?", (key,)).fetchone()[0]
@@ -635,11 +635,17 @@ def rejected(db, key):
 
 
 def next_recording(db, now):
+    if MLBB:
+        import mlbb_mode
     dated = (
         "AND j.id IN (SELECT id FROM ml_dates WHERE uploaded>='20260101')"
         if MLBB
         else ""
     )
+    names=()
+    if MLBB and mlbb_mode.ready.ACTIVE:
+        names=tuple(mlbb_mode.POOL)
+        dated+=" AND j.id IN (SELECT id FROM ml_heroes WHERE name IN ("+",".join("?" for _ in names)+"))"
     # A cooldown changes order only. A lone stream can continue immediately.
     return db.execute(
         f"""
@@ -654,7 +660,7 @@ def next_recording(db, now):
           CASE WHEN duration>0 THEN duration-pos ELSE 999999 END,
           j.rowid LIMIT 1
     """,
-        (now, now),
+        (now, *names, now),
     ).fetchone()
 
 
@@ -727,8 +733,8 @@ def analyze(db, bot):
             options = {"observe": record, "training": bool(replay)} if verified else {}
             window = mlbb_mode.window if MLBB else mix.window
             if active:
-                n,last=ready.prepare(db,key,path,left,span,pos,stop,last,
-                    lambda:guard.progress("analysis",key),mlbb_mode.banners,mlbb_mode.fights)
+                n,last,stop=ready.prepare(db,key,path,left,span,pos,stop,last,
+                    lambda:guard.progress("analysis",key),mlbb_mode.banners,mlbb_mode.fights,checkpoint=True)
                 rows=[]
             else:
                 scenes = window(
