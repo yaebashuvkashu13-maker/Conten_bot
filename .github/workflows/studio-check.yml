@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: MLBB trial with rollback
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: 52e9fa1de41a6e61e027dfed77731d965533bfd7
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,22 +39,11 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          remote "cd /var/lib/metro-bot && systemctl is-active --quiet metro && grep -q '^52e9fa1d' /opt/metro-bot/release && runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -" <<'PY' | sed 's/^Studio/::notice::Studio/'
+          import sqlite3,time
+          d=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          print("Studio reserve",d.execute("select state,count(*) from ml_selection group by state").fetchall())
+          print("Studio evidence",d.execute("select count(*) from ml_evidence").fetchone())
+          print("Studio worker",[(k,int(time.time()-t),v if 'ошибка' in v or 'резерв' in v or 'ожидание' in v else 'running') for k,v,t in d.execute("select role,note,stamp from activity")])
+          print("Studio jobs",d.execute("select state,count(*) from jobs where id in (select id from ml_heroes where name in ('Ling','Fanny','Lancelot','Alucard','Hayabusa','Gusion')) group by state").fetchall())
           PY
-          PROVISION
