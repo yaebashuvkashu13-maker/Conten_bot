@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: Owner Full HD sample
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -41,21 +40,17 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p WorkingDirectory=/var/lib/metro-bot -p EnvironmentFile=/etc/metro-bot.env -E HIGHLIGHT_GAME=mlbb -E PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -u - <<'PY'
+          echo Studio release $(cat /opt/metro-bot/release) $(systemctl is-active metro) $(nproc)
+          echo Studio disk $(df -Pm /var/lib/metro-bot|tail -1|awk '{print $4}') mem $(free -m|awk '/Mem/{print $2,$7}')
+          cd /var/lib/metro-bot
+          runuser -u metro-bot -- python3 - <<'PY'
+          import sqlite3,pathlib
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          for t in ['jobs','pending','reels','audience','ml_metrics','batches','clips','holds','ml_market']:
+              print('Studio',t,db.execute('select count(*) from '+t).fetchone(),[x[1] for x in db.execute('pragma table_info('+t+')')])
+          print('Studio jobs',db.execute('select state,count(*) from jobs group by state').fetchall())
+          print('Studio files',len(list(pathlib.Path('mlbb-cache').glob('*.media'))))
+          print('Studio pauses',db.execute('select platform,until>unixepoch() from pauses').fetchall())
           PY
           PROVISION
