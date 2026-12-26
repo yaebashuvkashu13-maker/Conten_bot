@@ -643,7 +643,16 @@ def more_videos(db,owner):
             db.execute("INSERT OR REPLACE INTO video_requests VALUES(1,?)",(count+10,))
             note="Готовлю ещё 10 видео. Пришлю по мере готовности."
     if pipeline.MLBB and pipeline.mlbb_mode.ready.ACTIVE:
-        note=f"Готово в резерве: {pipeline.mlbb_mode.ready.count(db)}. Отправлю доступные, остальные — после проверки."
+        reserve=pipeline.mlbb_mode.ready
+        ready=reserve.count(db)
+        review=reserve.count(db,"review")
+        note=(f"Отбор v2 · готово {ready} · на проверке {review}\n"
+              "Отправлю до 10 новых роликов по мере готовности. "
+              "Чтобы проверить спорную серию, нажми /review_video.")
+        api("sendMessage",json=dict(chat_id=owner,text=note))
+        if not ready and review:
+            reserve.send_review(db,api,owner)
+        return
     api("sendMessage",json=dict(chat_id=owner,text=note))
 
 
