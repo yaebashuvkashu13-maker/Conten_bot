@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: Owner Full HD sample
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,11 +15,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: 4e17556cb7a6c957a823adb4a66d26ae262ed167
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y sshpass
+          sudo apt-get install -y --no-install-recommends sshpass ffmpeg python3-venv
       - name: Verify server and install
         shell: bash
         env:
@@ -41,21 +40,84 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          python3 -m venv "$RUNNER_TEMP/yt"
+          source "$RUNNER_TEMP/yt/bin/activate"
+          python3 -m pip install -q "yt-dlp[default]" 
+          remote "cd /var/lib/metro-bot && runuser -u metro-bot -- python3 -" <<'PY' > "$RUNNER_TEMP/picks"
+          import sqlite3
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          for key,start in db.execute("select b.source,c.start from batches b join clips c on c.id=b.first_id join ml_dates m on m.id=b.source where m.uploaded>='20260101' and b.source not in (select source from rejected_recordings) group by b.source order by max(b.stamp) desc limit 25"):
+              print(key,start)
+          PY
+          env -u SSHPASS python3 - <<'PY'
+          import yt_dlp,os,subprocess,re,pathlib
+          src=pathlib.Path("scripts/mlbb_mode.py").read_text()
+          import ast
+          pool=ast.literal_eval(next(n.value for n in ast.parse(src).body if isinstance(n,ast.Assign) and getattr(n.targets[0],'id','')=='POOL'))
+          class Log:
+              def debug(self,*a):pass
+              def warning(self,*a):pass
+              def error(self,s):print("::notice::Studio", "login" if "Sign in" in s else "unavailable")
+          opts=dict(quiet=True,logger=Log(),socket_timeout=15,retries=1,noplaylist=True,js_runtimes={'node':{}})
+          picks={k:float(t) for k,t in (s.split() for s in open(os.environ["RUNNER_TEMP"]+'/picks'))}
+          with yt_dlp.YoutubeDL(dict(opts,extract_flat=True)) as yt:
+              for term in ['MLBB 4K 60fps savage gameplay','Mobile legends 1440p gameplay Fanny Ling Hayabusa','MLBB 4k gameplay top global']:
+                  try:
+                      for x in yt.extract_info('ytsearch25:'+term+' after:2025-12-31',download=False)['entries']:
+                          if 300<=(x.get('duration') or 0)<=3600 and any(re.search(r'\b'+re.escape(h)+r'\b',x['title'],re.I) for h in pool):
+                              picks.setdefault(x['id'],None)
+                  except Exception:pass
+          print('::notice::Studio candidates',len(picks))
+          with yt_dlp.YoutubeDL(opts) as yt:
+              errors=0
+              for key in sorted(picks,key=lambda k:picks[k] is not None):
+                  if not re.fullmatch('[a-zA-Z0-9_-]{11}',key):continue
+                  url='https://www.youtube.com/watch?v='+key
+                  try:i=yt.extract_info(url,download=False)
+                  except Exception:
+                      errors+=1
+                      if errors>=5:break
+                      continue
+                  if not i or (i.get('upload_date') or '')<'20260101' or not i.get('uploader_id') or 'gameplayproplayer' in re.sub('[^a-z0-9]','',''.join(str(i.get(f)) for f in ['channel','uploader_id','uploader_url']).lower()):continue
+                  if not any(f.get('height')==1440 and f.get('width')==2560 for f in i['formats']):continue
+                  start=picks[key]
+                  cmd=['python3','-m','yt_dlp','--js-runtimes','node','--no-playlist','--retries','1','-f','bv[height=1440][width=2560]+ba','--download-sections',f'*{start}-{start+21}' if start is not None else '*60-240','--merge-output-format','mkv','-o','sample.%(ext)s',url]
+                  try:subprocess.run(cmd,check=True,timeout=240,capture_output=True)
+                  except Exception:continue
+                  pathlib.Path('known').write_text(str(int(start is not None)))
+                  print('::notice::Studio found 1440p')
+                  break
+              else:raise SystemExit(1)
+          PY
+          test -f known
+          dir=$(remote 'mktemp -d /tmp/quality.XXXXXXXX')
+          [[ "$dir" =~ ^/tmp/quality\.[a-zA-Z0-9]+$ ]]
+          trap 'remote "rm -f $dir/source; rmdir $dir"' EXIT
+          remote "cat > $dir/source && chmod 750 $dir && chgrp -R metro-bot $dir && chmod 640 $dir/source" <sample.mkv
+          remote "export SRC=$dir/source KNOWN=$(cat known); bash -se" <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
+          from pathlib import Path
+          import os,sqlite3,tempfile,shutil,time
+          import metro_mix as mix,pubg_auto as bot
+          owner=int(os.environ['OWNER_ID'])
+          assert owner>0
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          import mlbb_mode as ml
+          src=Path(os.environ['SRC'])
+          v=next(x for x in mix.probe(src)['streams'] if x['codec_type']=='video')
+          print('Studio source',v)
+          assert (v['width'],v['height'])==(2560,1440)
+          with tempfile.TemporaryDirectory() as tmp:
+              full=Path(tmp)/'MLBB-from-1440p.mp4'
+              start=0
+              if os.environ['KNOWN']=='0':
+                  hits=list(ml.fights(ml.banners(src,0,178,lambda:None)))
+                  start=max(0,min(160,max(hits,key=lambda x:x[1])[0]-12)) if hits else 115
+              assert mix.render(src,full,start,17,lead_in=4)
+              v=mix.probe(full)['streams'][0]
+              print('Studio final',v,full.stat().st_size)
+              assert v['width']==1080 and v['height']==1920 and full.stat().st_size<49000000
+              with full.open('rb') as f:
+                  result=bot.api('sendDocument',data=dict(chat_id=owner,caption='Тест качества MLBB · исходник 2560×1440 → 1080×1920 · 17 с',disable_content_type_detection='true'),files={'document':(full.name,f,'application/octet-stream')})
+                  print('Studio delivered',result['document']['file_size'])
           PY
           PROVISION
