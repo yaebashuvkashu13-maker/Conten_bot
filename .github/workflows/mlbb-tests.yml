@@ -1,0 +1,23 @@
+name: MLBB checks
+on:
+  push:
+    branches: [mlbb-production]
+  pull_request:
+    branches: [mlbb-production]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg tesseract-ocr tesseract-ocr-eng
+      - run: python3 -m pip install -r requirements-test.txt
+      - run: python3 -m unittest discover -s tests
+        env:
+          PYTHONPATH: scripts
+          OMP_THREAD_LIMIT: '1'

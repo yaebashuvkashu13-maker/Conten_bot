@@ -811,12 +811,13 @@ class MlbbTests(unittest.TestCase):
         for text in (
             "Enemy Triple kill",
             "Legendary",
-            "Double Kill",
             "Enemy Savage",
             "Ultra Kill",
             "Вражеский маньяк",
         ):
             self.assertEqual(m.streak(text), 0)
+        self.assertEqual(m.streak("Double Kill"), 2 if m.ready.ACTIVE else 0)
+        self.assertEqual(list(m.fights([(12, 2)])), [])
         self.assertEqual(
             list(m.fights([(12, 3), (15, 4), (18, 5), (48, 3)])), [(18, 5), (48, 3)]
         )
@@ -852,6 +853,9 @@ class MlbbTests(unittest.TestCase):
                     id="a", upload_date="20260101", uploader_id="@other"
                 )
                 self.assertTrue(m.recheck(d, None, 10))
+            if m.ready.ACTIVE:
+                self.assertIsNone(bot.pipeline.next_recording(d, 11))
+                d.execute("INSERT INTO ml_heroes VALUES(?,?)", ("a", "Ling"))
             self.assertEqual(bot.pipeline.next_recording(d, 11)[0], "a")
 
     def test_ml_delivery(self):

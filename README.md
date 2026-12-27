@@ -1,148 +1,44 @@
-# Conten_bot
+# Контент-бот Mobile Legends
 
-**PUBG Mobile Metro Royale** — [установка и запуск на Ubuntu](PUBG_AUTO.md). Для этой ветки используйте `sudo bash deploy/metro.sh`. Ниже описана прежняя сборка для нескольких игр.
+Рабочий набор для сопровождения MLBB на базе `mlbb-ready-v2@74d2d58`. Начинайте изменения в ветке `mlbb-production`. Push запускает тесты без выкладки на сервер. Автоматического переключения VPS на эту ветку нет.
 
+## Где менять поведение
 
-> **Для AI-агентов и новых разработчиков:** вся архитектура, VPS, Telegram, Smart Edit, данные и типичные ошибки — в **[docs/AGENT_HANDBOOK.md](docs/AGENT_HANDBOOK.md)**.  
-> VOD pipeline (MLBB / PUBG / multi-game): **[docs/MLBB_VOD_PIPELINE.md](docs/MLBB_VOD_PIPELINE.md)**  
-> Env-шаблон: **[config/video_bot.env.example](config/video_bot.env.example)**
+| Задача | Файлы в scripts |
+|---|---|
+| Telegram, обработка старых кнопок, слоты публикации | pubg_auto.py |
+| Запуск и контроль задач | metro_pipeline.py, metro_guard.py |
+| Поиск, ранги, авторы, герои | mlbb_mode.py, mlbb_pool.json |
+| Проверка личных убийств и баннеров | mlbb_counter.py, mlbb_kill_banner.py |
+| Отбор, спорные сцены, запас, выдача | mlbb_ready.py |
+| Монтаж и ручная правка времени | metro_mix.py, mlbb_trim.py |
+| Распределение времени и проверка границ через Qwen | mlbb_agent.py |
+| Telegram, Instagram, обработка новостей | mlbb_news.py |
+| Отдельный браузерный обработчик | vk_clip_worker.py |
+| Оценка на размеченных данных вне сервера | mlbb_shadow.py |
 
-## VOD pipeline (production)
+Служба metro запускает pubg_auto.py с HIGHLIGHT_GAME=mlbb. Имена сохранены для совместимости с systemd, импортами и дочерними процессами. Остальные модули в scripts включены по статическим импортам, в том числе условным. Два файла history-input нужны при импорте metro_history. Это не история текущих оценок владельца.
 
-Автоматическая нарезка teamfight/combat клипов из YouTube VOD → Telegram.
+В scripts/mlbb_pool.json включена очередь. Цель 30 к 09:00 МСК, ёмкость 40, резерв диска 6 ГБ. Цель не гарантирует наличие нужного числа сцен. В режиме MLBB Double Kill помогает установить начало серии. Сам по себе он не допускается к выдаче.
 
-| Компонент | Путь |
-|-----------|------|
-| MLBB feed | `scripts/mlbb_vod_segment_feed.py` |
-| PUBG / Standoff / Genshin / WoT | `scripts/shooter_vod_segment_feed.py` + `scripts/daily_cycle_runner.py` |
-| Highlight scoring | `scripts/highlight_scorer.py` |
-| Env (VPS) | `/root/.video_bot.env` |
-| State I/O | `scripts/vod_state_io.py` (atomic JSON + `.bak`) |
-| Deploy | `bash scripts/deploy_unified_production.sh` (единственный prod deploy) |
+## Проверка
 
-**Актуальная ветка:** `cursor/vod-unified-production-a016` (PR #94)
-
-```bash
-python3 -m pytest tests/ -q
-```
-
----
-
-## Instagram -> Telegram skeleton
-
-This repository now contains a minimal Python skeleton for pulling Instagram
-posts via `yt-dlp` and publishing them into a Telegram channel.
-
-### Files
-
-- `pyproject.toml` - project metadata and dependencies
-- `config.example.yaml` - example config with Telegram and Instagram sources
-- `content_bot/instagram_ingest.py` - fetches Instagram posts/profile entries
-- `content_bot/telegram_publisher.py` - publishes to Telegram Bot API
-- `content_bot/state.py` - stores published post IDs to avoid duplicates
-- `content_bot/main.py` - CLI entrypoint
-- `content_bot/tiktok_dataset.py` - collects TikTok profile datasets via `yt-dlp`
-- `content_bot/video_features.py` - extracts simple motion/visual features for ML
-- `content_bot/hero_classifier.py` - trains a weak baseline classifier from extracted video features
-
-### Quick start
-
-1. Copy the example config:
-
-   ```bash
-   cp config.example.yaml config.yaml
-   ```
-
-2. Fill in:
-   - Telegram bot token
-   - Telegram channel ID / `@channel_name`
-   - Instagram bloggers or post URLs
-   - optional `instagram_cookies_path` if Instagram blocks public scraping
-   - optional `proxy_url` if access should go through a proxy
-
-3. Install dependencies:
-
-   ```bash
-   python3 -m pip install -e .
-   ```
-
-4. Run:
-
-   ```bash
-   python3 -m content_bot.main --config config.yaml
-   ```
-
-### State, idempotency, and safety
-
-- `state_path` stores published Instagram `post_id` values — reposts are skipped.
-- State is written **atomically** (temp file + rename). A `.bak` copy is kept.
-- If JSON is corrupt, the bad file is renamed to `.corrupt.*` and `.bak` is restored when possible.
-- If Telegram publish succeeds but state save fails, IDs go to `.recovery.jsonl` and are merged on the next run (no duplicate send).
-- `config.yaml` and cookies are in `.gitignore` — **never commit bot tokens or session cookies**.
-- `dry_run: true` skips Telegram API calls; Instagram is still fetched (use sparingly).
-
-### Current limitations
-
-- Telegram: thumbnail via `sendPhoto` or text link — full Instagram Reels/video files are not uploaded yet.
-- Instagram carousels: first media item only.
-- Post order: after `reverse()`, **oldest entries publish first** (newest last in queue).
-
-### Notes
-
-- The current implementation is intentionally simple and public-source oriented.
-- Instagram profile extraction may require an authenticated cookies file depending
-  on the source account and current anti-bot behavior.
-- It is a foundation for later additions:
-  - Russian rewriting / translation
-  - media cleanup / redesign
-  - stickers / templates
-  - scheduling and moderation
-
-## TikTok dataset foundation
-
-Two helper scripts are included for ML/data work:
-
-### Collect TikTok profile data
+На Linux нужны Python 3.11+, FFmpeg, Tesseract с eng. В отдельном окружении выполните
 
 ```bash
-python3 -m content_bot.tiktok_dataset \
-  --profile-url "https://www.tiktok.com/@mlbbttofficial" \
-  --proxy-url "http://user:pass@host:port" \
-  --max-entries 20 \
-  --label "mlbb-official" \
-  --download-media
+python3 -m pip install -r requirements-test.txt
+PYTHONPATH=scripts python3 -m unittest discover -s tests
+METRO_RENDER_TEST=1 OMP_THREAD_LIMIT=1 PYTHONPATH=scripts python3 -m unittest discover -s tests
 ```
 
-### Extract simple ML features from videos
+Эти зависимости предназначены для тестов. Для сервера нужны также рабочие окружения OCR, браузера, локальных моделей и внешних сервисов. На VPS из корня отдельной копии ветки запустите `python3 deploy/verify.py` для сравнения файлов без чтения секретов. При отличиях сначала сверяйте файлы вручную.
 
-```bash
-python3 -m content_bot.video_features \
-  --input-dir datasets/tiktok \
-  --output-csv datasets/features/mlbb.csv \
-  --label hayabusa
-```
+## Восстановление
 
-This is the first layer for:
-- hero classification
-- skin classification
-- ranking clips by engagement and content pattern
-- scaling to PUBG / Genshin / WoT / Standoff 2
+Приватные данные остаются вне Git. Проверяйте снимок в /var/backups/mlbb-v3.* командой `sha256sum -c --quiet SHA256SUMS` из каталога снимка. Сначала восстановите копию в отдельный каталог без запуска служб. Проверьте PRAGMA integrity_check для каждой базы. Основные базы в /var/lib/metro-bot — mlbb-only.sqlite3 и news.sqlite3. Не подменяйте их metro-visual.sqlite3. Сверьте очередь публикаций и отметки уже отправленного до запуска. Не запускайте две копии Telegram-получателя одновременно.
 
-### Train weak hero classifier
+Снимок на том же диске не защищает от потери VPS. Храните зашифрованную копию отдельно. Снимок не включает весь сервер, сеансы браузеров и веса моделей. Проверяйте наличие внешних сервисов, настройки systemd, переменные окружения и права доступа отдельно. Не публикуйте конфигурацию из /etc, журналы, cookies или базы.
 
-```bash
-python3 -m content_bot.hero_classifier train \
-  --positive-dir /path/to/hayabusa_videos \
-  --negative-dir /path/to/non_hayabusa_videos \
-  --output-dir models/hayabusa_v1
-```
+## История
 
-### Score new videos with the trained model
-
-```bash
-python3 -m content_bot.hero_classifier score \
-  --model-dir models/hayabusa_v1 \
-  --input-dir /path/to/unlabeled_videos \
-  --output-csv reports/hayabusa_scores.csv
-```
-
+Старая структура, архивные данные, предыдущие установщики и дополнительные тесты доступны в исходном коммите 74d2d58dd541cefcf259b8881ff2b825115d9d18. Не используйте исторические deploy-скрипты для восстановления MLBB. Торговый симулятор ведётся отдельно в market-read-check.
