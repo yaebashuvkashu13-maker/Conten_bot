@@ -253,7 +253,8 @@ def panel_text(region):
     raw = subprocess.check_output(
         ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
         input=cv2.imencode(".png", img)[1].tobytes(),
-        timeout=15,
+        timeout=70,
+        env=dict(os.environ, OMP_THREAD_LIMIT="1"),
         stderr=subprocess.DEVNULL,
     ).decode()
     return [s.strip() for s in raw.splitlines() if s.strip()]
@@ -509,7 +510,11 @@ def convert(folder, src):
     if video["width"] * video["height"] > 4096 * 2160:
         raise Problem("Разрешение выше 4K.")
     if abs(video["width"] / video["height"] - 9 / 16) < 0.001:
-        filters = detect_patch(folder, src, float(stream["format"]["duration"]))
+        try:
+            filters = detect_patch(folder, src, float(stream["format"]["duration"]))
+        except (subprocess.SubprocessError, OSError):
+            logging.warning("Panel scan unavailable, using full frames")
+            filters = None
         if filters:
             return render(folder, src, [], {}, extra=filters)
     subprocess.run(
