@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 3a03830b6a3b9f7a59b59c252ae84d73df8304d6
+          ref: 73f3cbfcc54e86a34520a4bb8cacb7d87943212b
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -21,6 +21,7 @@ jobs:
       - name: Verify server and install
         shell: bash
         env:
+          TRADE_BOT: ${{ secrets.Btctradebot }}
           HOST: ${{ secrets.SERVER_HOST }}
           LOGIN: ${{ secrets.SERVER_USER }}
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
@@ -40,28 +41,36 @@ jobs:
           (cd paper && python3 -B -m unittest)
           dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
           [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
-          tar -cf - -C paper paper.py test_paper.py learner.py test_learning.py report.py feeds.py test_feeds.py | remote "tar xf - -C $dir"
+          [[ -n "$TRADE_BOT" ]] || { echo "Trading secret unavailable"; exit 1; }
+          tar -cf - -C paper report.py test_notify.py arvi-report.service arvi-report.timer | remote "tar xf - -C $dir"
+          printf '%s' "$TRADE_BOT" | remote 'umask 077; tmp=$(mktemp /etc/arvi-paper/.btc.XXXXXXXX); cat > "$tmp"; python3 - "$tmp" <<'"'"'PY'"'"'
+          import sys,pathlib,re,http.client,json
+          p=pathlib.Path(sys.argv[1])
+          tok=p.read_text().strip()
+          assert re.fullmatch(r"[0-9]+:[a-zA-Z0-9_-]+",tok)
+          assert tok.split(":")[0]!=p.with_name("bot").read_text().strip().split(":")[0]
+          c=http.client.HTTPSConnection("api.telegram.org",timeout=15)
+          c.request("GET","/bot"+tok+"/getMe")
+          data=json.loads(c.getresponse().read())
+          assert data.get("ok") and data["result"]["is_bot"]
+          print("::notice::Verified Telegram bot @"+data["result"]["username"])
+          p.replace(p.with_name("trade-bot"))
+          PY'
           remote "cd $dir && bash -se" <<'UP'
           set -eu
-          cd ..
-          test "$(sha256sum paper.py |cut -d' ' -f1)" = 4c3b18e103d60d438ffc66a07599786892efb22e12012f10ffe0f98d765c83c3
-          python3 -c "import websockets" || (apt-get update -qq && apt-get install -y --no-install-recommends python3-websockets)
-          dir=$OLDPWD
+          dir=$PWD
+          cd /opt/arvi-paper
+          echo "6589ed11561633d6d8c99efba5d4dd5ef5f3cd6941434c54d1e3762f4d986fc9  report.py" |sha256sum -c -
           mkdir "$dir/old"
-          cp paper.py test_paper.py report.py learner.py test_learning.py "$dir/old/"
-          trap 'cp "$dir"/old/*.py .; systemctl restart arvi-paper' ERR
+          cp report.py /etc/systemd/system/arvi-report.{service,timer} "$dir/old/"
+          systemctl stop arvi-report.timer
           install -m644 "$dir"/*.py .
+          install -m644 "$dir"/arvi-report.* /etc/systemd/system/
+          systemctl daemon-reload
           python3 -B -m unittest
-          systemctl restart arvi-paper
-          sleep 30
-          systemctl is-active --quiet arvi-paper
-          cd /var/lib/arvi-paper
-          python3 - <<'PY'
-          import sqlite3,time,json
-          db=sqlite3.connect('file:paper.db?mode=ro',uri=True)
-          s=json.loads(db.execute("select data from learning").fetchone()[0])
-          print("::notice::Market learning",s["n"],s.get("signals",0),round(time.time()-s.get("last",0)),db.execute("select venue, count(*),round(?-max(t)) from refs group by venue",(time.time(),)).fetchall())
-          print("::notice::Market feeds",db.execute("select venue,source,round(age,3),round(?-received,3) from feed_status",(time.time(),)).fetchall())
-          print("::notice::Market lag trades",db.execute('select round(?-max(t)),(select count(*) from trades) from quotes',(time.time(),)).fetchone())
-          PY
+          systemctl enable --now arvi-report.timer
+          systemctl start arvi-report.service || true
+          journalctl -u arvi-report.service -n 12 -o cat | grep -E '^Trading report delivered|^Telegram rejected' || true
+          systemctl is-active arvi-paper arvi-report.timer
+          systemctl show arvi-report.service -p Result
           UP
