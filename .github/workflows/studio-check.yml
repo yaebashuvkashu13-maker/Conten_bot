@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: MLBB trial with rollback
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: 1751f2f9b29445c2089d20ce4e9a255182dde9dc
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,22 +39,18 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
-          PY
-          PROVISION
+          remote 'bash -se' <<'UP' | while read -r line;do case "$line" in Studio*) echo "::notice::$line";; esac;done
+          cd /var/lib/metro-bot
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p WorkingDirectory=/var/lib/metro-bot -p EnvironmentFile=/etc/metro-bot.env -E HIGHLIGHT_GAME=mlbb -E PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -u - <<'POST'
+          import sqlite3,os,time,mlbb_ready as r,pubg_auto as bot
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          import mlbb_agent as a
+          now=time.time()
+          print("Studio remaining",r.remaining(db),"ready",r.count(db),"review unsent",db.execute("select count(*) from ml_selection where state='review' and uid not in(select uid from ml_shown)").fetchone()[0],"period",a.period(db),"room",r.room())
+          print("Studio activity",[(k,int(now-t),v[:45] if any(x in v for x in ('пауза','ошибка','монтаж','YouTube','анализ','резерв','ожид','обработ')) else 'other') for k,v,t in db.execute("select role,note,stamp from activity")])
+          print("Studio pauses",db.execute("select cast(until-? as int) from pauses where platform='YouTube' and until>?",(now,now)).fetchall())
+          print("Studio jobs",db.execute("select state,count(*),sum(due<=?),sum(error='DownloadError'),sum(attempts>0) from jobs where platform='YouTube' group by state",(now,)).fetchall())
+          print("Studio clips",db.execute("select state,count(*) from ml_selection group by state").fetchall(),"evidence",db.execute("select count(*) from ml_evidence").fetchone(),"titles",db.execute("select count(*) from ml_title_scores").fetchone())
+          POST
+          journalctl -u metro --since '15 minutes ago' --no-pager | grep -oE 'HTTP Error 403|HTTP Error 429|Requested format is not available|Stage [a-z]+ failed [a-zA-Z]+|Download YouTube [a-zA-Z]+|Telegram polling: [a-zA-Z]+' | sort | uniq -c | sed 's/^/Studio /' || true
+          UP
