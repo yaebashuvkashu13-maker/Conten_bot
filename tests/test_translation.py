@@ -196,6 +196,28 @@ class PatchNotes(unittest.TestCase):
             ],
         )
 
+    def test_freya_fixed_panel(self):
+        import numpy as np
+        from unittest.mock import patch
+
+        frames = np.zeros((5, 1280, 720), dtype=np.uint8)
+        for i, frame in enumerate(frames):
+            frame[360:920] = 90 + 20 * i
+            frame[922:1138, 28:692] = 245
+        head = ["FREYA ADJUST", "PATCH 2.2.44"]
+        body = ["[Freya] (~)", "[Pasif] (1)", "[Ultimate] (1)"]
+        self.assertEqual(tr.patch_labels(head, body)[0], ["FREYA — изменения", "Патч 2.2.44"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            tr, "panel_text", side_effect=[head, body]
+        ) as ocr:
+            filters = tr.patch_filter(Path(tmp), frames)
+            self.assertEqual(ocr.call_count, 2)
+            self.assertEqual(sum(f.startswith("drawbox") for f in filters), 2)
+            self.assertFalse(any("enable=" in f for f in filters))
+            self.assertEqual((Path(tmp) / "patch1_1.txt").read_text(), "Пассивный навык")
+        frames[3, 922:1138] = 0
+        self.assertIsNone(tr.patch_filter(None, frames))
+
     def test_dynamic(self):
         import numpy as np
 

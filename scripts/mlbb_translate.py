@@ -403,7 +403,9 @@ def patch_layout(gray):
     if h < w * 1.25:
         return
     top = np.flatnonzero((gray < 45).mean(axis=1) < 0.45)
-    if not len(top) or not 0.07 * h < top[0] < 0.28 * h:
+    # A bright title can fill one row. Require a sustained gameplay region.
+    top = top[np.isin(top + max(1, h // 30), top)]
+    if not len(top) or not 0.07 * h < top[0] < 0.36 * h:
         return
     white = np.flatnonzero((gray > 205).mean(axis=1) > 0.55)
     white = white[white > h * 0.55]
@@ -434,14 +436,18 @@ def panel_text(region):
 def patch_labels(head, body):
     titles = []
     for line in head:
-        hit = re.fullmatch(r"([\w .'-]+?)\s+(buff|nerf)", line, re.I)
+        hit = re.fullmatch(r"([\w .'-]+?)\s+(buff|nerf|adjust(?:ment)?)", line, re.I)
         if hit:
             titles.append(
                 (
                     hit[1].strip(),
-                    "усиление" if hit[2].lower() == "buff" else "ослабление",
+                    {"buff": "усиление", "nerf": "ослабление"}.get(hit[2].lower(), "изменения"),
                 )
             )
+    if not titles and body and any(re.search(r"\bpatch\b", line, re.I) for line in head):
+        hero = re.match(r"^\[([A-Za-z][A-Za-z .'-]{1,24})\]", body[0])
+        if hero and any(re.search(r"\b(?:pasif|passive|ultimate|skill)\b", line, re.I) for line in body):
+            titles.append((hero[1], "изменения"))
     if not titles or len(titles) > 4 or not 2 <= len(body) <= 16:
         return
     rows = []
@@ -462,6 +468,9 @@ def patch_labels(head, body):
         skill = re.search(r"skill\s*(\d)", key)
         if skill and len(line) < 20:
             rows.append("Навык " + skill[1])
+            continue
+        if re.search(r"\b(pasif|passive)\b", key) and len(line) < 20:
+            rows.append("Пассивный навык")
             continue
         if "ultimate" in key and len(line) < 20:
             rows.append("Ультимейт")
@@ -496,7 +505,13 @@ def patch_labels(head, body):
         for (i, line), out in zip(pending, translate([s for _, s in pending])):
             if out and re.findall(r"\d+", line) == re.findall(r"\d+", out):
                 rows[i] = out
-    return [name + " — " + kind for name, kind in titles], rows
+    headings = [name + " — " + kind for name, kind in titles]
+    for line in head:
+        version = re.search(r"\bpatch\s+(\d+(?:\.\d+){1,3})\b", line, re.I)
+        if version:
+            headings.append("Патч " + version[1])
+            break
+    return headings, rows
 
 
 def patch_filter(folder, frames):
@@ -504,6 +519,7 @@ def patch_filter(folder, frames):
 
     if len(frames) < 3:
         return
+    # Read a single stable panel, independent of gameplay and per-frame OCR misses.
     layout = patch_layout(frames[0])
     if not layout:
         return
@@ -515,7 +531,9 @@ def patch_filter(folder, frames):
             for a, c in [(frames[0][:top], g[:top]), (frames[0][y:b, x:r], g[y:b, x:r])]
         ):
             return
-    labels = patch_labels(panel_text(frames[0][:top]), panel_text(frames[0][y:b, x:r]))
+    header = np.median([g[:top] for g in frames], axis=0).astype(np.uint8)
+    panel = np.median([g[y:b, x:r] for g in frames], axis=0).astype(np.uint8)
+    labels = patch_labels(panel_text(header), panel_text(panel))
     if not labels:
         return
     filters = []
