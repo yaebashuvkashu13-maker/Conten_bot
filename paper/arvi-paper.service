@@ -1,0 +1,22 @@
+[Unit]
+Description=Read-only Neo Bitcoin paper simulation
+After=network-online.target
+[Service]
+User=arvi-paper
+StateDirectory=arvi-paper
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/arvi-paper
+LoadCredential=token:/etc/arvi-paper/token
+ExecStart=/usr/bin/python3 -B /opt/arvi-paper/paper.py
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=150M
+CPUQuota=12%
+Nice=10
+Restart=always
+RestartSec=45
+UMask=0027
+[Install]
+WantedBy=multi-user.target
