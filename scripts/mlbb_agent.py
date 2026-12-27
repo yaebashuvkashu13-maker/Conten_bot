@@ -19,6 +19,7 @@ def period(db, now=None):
         return "editor"
     if (
         reserve < 10
+        and not ready.count(db, "review")
         and db.execute(
             "SELECT 1 FROM video_requests WHERE target>(SELECT count(*) FROM reels)"
         ).fetchone()
@@ -35,7 +36,9 @@ def ask(prompt, images=None):
         stream=False,
         think=False,
         keep_alive=0,
-        options=dict(num_thread=2, num_ctx=4096, num_predict=170, temperature=0),
+        options=dict(
+            num_thread=2, num_ctx=4096, num_predict=48 if images else 110, temperature=0
+        ),
     )
     if images:
         payload["images"] = images
@@ -44,7 +47,7 @@ def ask(prompt, images=None):
         response = session.post(
             "http://127.0.0.1:11439/api/generate",
             json=payload,
-            timeout=(3, 220),
+            timeout=(3, 390),
             allow_redirects=False,
         )
         response.raise_for_status()
@@ -70,7 +73,7 @@ def visual(path, duration):
                 "-i",
                 str(path),
                 "-vf",
-                "crop=iw:ih/3,scale=560:-2",
+                "crop=iw:ih/3,scale=256:144",
                 "-frames:v",
                 "1",
                 "-f",
@@ -83,10 +86,13 @@ def visual(path, duration):
         )
         if not data:
             raise ValueError("no image")
-        images.append(base64.b64encode(data).decode())
+        import cv2, numpy as np
+
+        images.append(cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR))
+    sheet = cv2.imencode(".jpg", np.vstack(images))[1]
     return ask(
-        "Три кадра MLBB из начала, середины и конца. Кратко по-русски укажи, виден ли уже бой в начале и продолжается ли он в конце. Не считай убийства. Если неясно, скажи об этом.",
-        images,
+        "Сверху вниз начало, середина и конец боя MLBB. Идёт бой в начале и конце? Ответь кратко по-русски или напиши «неясно».",
+        [base64.b64encode(sheet).decode()],
     )
 
 
