@@ -24,7 +24,9 @@ ACTIVE = CFG["active"] is True
 HEROES = tuple(
     n
     for n, roles in CFG["heroes"].items()
-    if "Assassin" in roles and n not in CFG["exclude"]
+    if set(roles) & {"Assassin", "Fighter", "Mage", "Marksman"}
+    and not set(roles) & {"Tank", "Support"}
+    and n not in CFG["exclude"]
 )
 WEIGHTS = CFG["weights"]
 ROOT = Path("mlbb-ready-v2")

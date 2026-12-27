@@ -15,8 +15,14 @@ from metro_mix import render
 import mlbb_ready as ready
 
 POOL = ready.HEROES
+EXCLUDED = set(ready.CFG["exclude"]) | (set(ready.CFG["heroes"]) - set(POOL))
+NAME_MAP = {h.casefold(): h for h in POOL}
+NAME_PATTERN = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, sorted(POOL, key=len, reverse=True))) + r")\b",
+    re.I,
+)
 BLOCK = re.compile(
-    r"\b(?:tank\w*|support\w*|roam\w*|танк\w*|саппорт\w*|franco|johnson|tigreal|floryn|angela|estes|diggie|atlas|edith|fredrinn|hylos|grock|khufra|akai|gatotkaca|lolita|minotaur|belerick|carmilla|baxia|chip|rafaela|kaja|faramis|khaleed|chou|compilation|montage|reaction|shorts|vs|highlights|spectator|mpl|guide|tutorial)\b",
+    r"\b(?:tank\w*|support\w*|roam\w*|танк\w*|саппорт\w*|franco|johnson|tigreal|floryn|angela|estes|diggie|atlas|edith|fredrinn|hylos|grock|khufra|akai|gatotkaca|lolita|minotaur|belerick|carmilla|baxia|chip|rafaela|kaja|faramis|compilation|montage|reaction|shorts|vs|highlights|spectator|mpl|guide|tutorial)\b",
     re.I,
 )
 
@@ -24,16 +30,19 @@ BLOCK = re.compile(
 def hero(title):
     title = title.replace("_", " ")
     title = re.sub(r"\byi[ -]?sun[ -]?shin\b", "Yi Sun-shin", title, flags=re.I)
-    if any(
-        re.search(r"\b" + re.escape(n) + r"\b", title, re.I)
-        for n in ready.CFG["exclude"]
-    ):
+    if any(re.search(r"\b" + re.escape(n) + r"\b", title, re.I) for n in EXCLUDED):
         return None
     if BLOCK.search(title) or not re.search(
         r"\b(?:mlbb|mobile legends?|mobilelegends\w*|млбб)\b", title, re.I
     ):
         return None
-    names = [h for h in POOL if re.search(r"\b" + h + r"\b", title, re.I)]
+    names = list(
+        dict.fromkeys(
+            NAME_MAP[v.casefold()]
+            for v in NAME_PATTERN.findall(title)
+            if v.casefold() in NAME_MAP
+        )
+    )
     return names[0] if len(names) == 1 else None
 
 
@@ -73,7 +82,7 @@ def verify_date(db, key, info):
         return False
     with db:
         remember(db, key, info)
-        remember_title(db,key,info.get("title"))
+        remember_title(db, key, info.get("title"))
         db.execute(
             "INSERT OR REPLACE INTO ml_dates VALUES(?,?)", (key, info["upload_date"])
         )
@@ -207,13 +216,25 @@ def discover(db, bot):
         )[n % 8]
     if broaden:
         term = ("ranked", "gameplay", "pro player")[(n // 3) % 3]
-    with YoutubeDL(
-        dict(quiet=True, extract_flat=True, socket_timeout=20, retries=1)
-    ) as yt:
-        entries = yt.extract_info(
-            f"ytsearch20:{name} MLBB {term} full gameplay after:2025-12-31",
-            download=False,
-        )["entries"]
+    try:
+        with YoutubeDL(
+            dict(quiet=True, extract_flat=True, socket_timeout=20, retries=1)
+        ) as yt:
+            entries = yt.extract_info(
+                f"ytsearch20:{name} MLBB {term} full gameplay after:2025-12-31",
+                download=False,
+            )["entries"]
+    except Exception as exc:
+        if not ready.ACTIVE or "HTTP Error 403" not in str(exc):
+            raise
+        with db:
+            db.execute(
+                """INSERT INTO pauses VALUES('YouTube',?,'HTTP 403')
+                ON CONFLICT(platform) DO UPDATE SET until=excluded.until,reason=excluded.reason
+                WHERE pauses.until<excluded.until""",
+                (time.time() + 600,),
+            )
+        return 60, "YouTube 403 · пауза 10 мин"
     count = 0
     with db:
         for item in entries:
@@ -225,7 +246,7 @@ def discover(db, bot):
             ):
                 continue
             key = item["id"]
-            remember_title(db,key,item.get("title"))
+            remember_title(db, key, item.get("title"))
             count += db.execute(
                 "INSERT OR IGNORE INTO jobs(id,platform,url) VALUES(?,'YouTube',?)",
                 (key, "https://www.youtube.com/watch?v=" + key),

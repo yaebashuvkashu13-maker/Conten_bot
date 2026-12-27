@@ -84,7 +84,7 @@ class Counter(unittest.TestCase):
         self.assertFalse(r.similar("ffff", "0000"))
 
     def test_pool(self):
-        self.assertEqual(len(m.POOL), 27)
+        self.assertEqual(len(m.POOL), 95)
         for h in ["Zilong", "Lesley", "Miya", "Hanabi", "Ling Miya", "Hanabi Lancelot"]:
             self.assertIsNone(m.hero(h + " MLBB"))
         with patch.object(r, "ACTIVE", True):
@@ -230,6 +230,34 @@ class Queue(unittest.TestCase):
             self.assertEqual(
                 self.db.execute("select count(*) from ml_evidence").fetchone()[0], 2
             )
+
+    def test_expanded_pool(self):
+        for h in m.POOL:
+            self.assertFalse({"Tank", "Support"}.intersection(r.CFG["heroes"][h]))
+            self.assertEqual(m.hero(h + " MLBB Mythical Immortal"), h)
+        for h in ("Mathilda", "Alice", "Estes", "Chip", "Masha", "Hilda", "Zilong"):
+            self.assertIsNone(m.hero(h + " Ling MLBB"))
+        for h in ("Claude", "Yu Zhong", "Xavier", "Chou", "Fanny"):
+            self.assertIn(h, m.POOL)
+        with (
+            patch.object(m, "YoutubeDL") as yt,
+            patch.object(m, "pick_hero", return_value="Claude"),
+        ):
+            yt.return_value.__enter__.return_value.extract_info.return_value = {
+                "entries": [
+                    dict(title=h + " MLBB Savage", id=str(i) * 11, duration=700)
+                    for i, h in enumerate(("Claude", "Mathilda", "Zilong"))
+                ]
+            }
+            m.discover(self.db, bot)
+            self.assertEqual(
+                self.db.execute("select name from ml_heroes").fetchall(), [("Claude",)]
+            )
+            yt.return_value.__enter__.return_value.extract_info.side_effect = (
+                RuntimeError("HTTP Error 403")
+            )
+            self.assertIn("403", m.discover(self.db, bot)[1])
+            self.assertEqual(m.discover(self.db, bot)[0], 90)
 
     def test_title_order(self):
         for title, points in [
