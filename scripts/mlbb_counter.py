@@ -175,7 +175,7 @@ def verify(samples, event, tier):
 
 
 def inspect(path, event, tier, pulse):
-    start = max(0, event - min(22, 6 * tier + 1))
+    start = max(0, event - (45 if tier >= 4 else 9 * (tier - 1) + 7))
     # Decode once at 2 Hz. Keep only the two KDA crops and small motion samples.
     width, height = 1280, 720
     command = [
@@ -232,7 +232,22 @@ def inspect(path, event, tier, pulse):
             for j, value in enumerate(read_sheet(images[i : i + 10])):
                 reads[i + j][name] = value
     times = [start + 0.25 + i / 2 for i in range(len(reads))]
-    result = verify(
-        [(t, r, m > 50) for t, r, m in zip(times, reads, motion)], event, tier
-    )
+    samples = [(t, r, m > 50) for t, r, m in zip(times, reads, motion)]
+    # Walk back from the banner. Ignore unrelated fights before the lead-in.
+    result = verify(samples, event, tier)
+    for name in REGIONS:
+        later = None
+        changes = []
+        for t, row, cut in reversed(samples):
+            value = row.get(name)
+            if value is None:
+                continue
+            if later and later[1] == value[0] + 1:
+                changes.append(later[0])
+                if len(changes) == tier:
+                    window = [s for s in samples if s[0] >= changes[-1] - 4.5]
+                    if window and window[0][0] <= changes[-1] - 4:
+                        result = verify(window, event, tier)
+                    break
+            later = t, value[0]
     return result, times, motion, tiny, reads

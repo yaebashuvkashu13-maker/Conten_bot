@@ -302,7 +302,7 @@ def fights(hits):
         groups[-1].append((t, tier))
     for group in groups:
         t, tier = max(group, key=lambda e: e[1])
-        if group[-1][0] - group[0][0] <= 20:
+        if ready.ACTIVE or group[-1][0] - group[0][0] <= 20:
             yield t, tier
 
 

@@ -176,6 +176,32 @@ def score(tier, times, motion, height, coverage):
     )
 
 
+def frames_present(path, start, changes, times, thumbs, source):
+    # Compare each confirmed kill against the same instant in the encoded master.
+    cap = cv2.VideoCapture(str(path))
+    try:
+        for t in changes:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (t - start) * 1000)
+            ok, frame = cap.read()
+            if not ok:
+                return False
+            h, w = frame.shape[:2]
+            fh = min(h, round(w * source["height"] / source["width"]))
+            top = (h - fh) // 2
+            gray = cv2.cvtColor(
+                cv2.resize(frame[top : top + fh], (1280, 720)), cv2.COLOR_BGR2GRAY
+            )
+            thumb = cv2.resize(
+                gray[100:620, 180:1100], (48, 27), interpolation=cv2.INTER_AREA
+            )
+            ref = thumbs[min(range(len(times)), key=lambda i: abs(times[i] - t))]
+            if cv2.absdiff(thumb, ref).mean() > 26:
+                return False
+        return True
+    finally:
+        cap.release()
+
+
 def prepare(
     db,
     key,
@@ -194,9 +220,8 @@ def prepare(
     hero = db.execute("SELECT name FROM ml_heroes WHERE id=?", (key,)).fetchone()
     if not hero or hero[0] not in HEROES:
         return (0, last, stop) if checkpoint else (0, last)
-    height = next(
-        v["height"] for v in mix.probe(path)["streams"] if v["codec_type"] == "video"
-    )
+    source = next(v for v in mix.probe(path)["streams"] if v["codec_type"] == "video")
+    height = source["height"]
     ROOT.mkdir(exist_ok=True)
     added = 0
     for event, tier in fights(banners(path, offset, span, pulse)):
@@ -211,12 +236,21 @@ def prepare(
             continue
         evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse)
         state = evidence.state
-        first = evidence.times[0] if evidence.times else event - 7
+        first = (
+            evidence.times[0]
+            if evidence.times
+            else max(0, event - (41 if tier >= 4 else 9 * (tier - 1) + 2))
+        )
         a = max(0, last + 1, first - 4)
-        b = min(event + 5, offset + span)
+        b = min(
+            max(event, evidence.times[-1] if evidence.times else event) + 5,
+            offset + span,
+        )
         a = max(0, last + 1, min(a, b - 12.4))
         reason = evidence.reason
-        if b - a > 28 or b - a < 12 or a > first - 2 or b - event < 2:
+        if state == "review" and a > max(0, first - 4):
+            a = max(0, first - 4)
+        if b - a > 55 or b - a < 12 or a > max(0, first - 4) + 0.01 or b - event < 2:
             state, reason = "reject", "недостаточно контекста"
         if state != "reject":
             motion = [m for t, m in zip(ts, motion) if a < t < b]
@@ -262,18 +296,36 @@ def prepare(
             uid = hashlib.sha256(f"{key}:{event}".encode()).hexdigest()[:24]
             full, preview = files(uid)
             pulse()
-            if not mix.render(path, full, a, b - a, lead_in=4):
+            if not mix.render(path, full, a, b - a, lead_in=4, long_series=True):
                 raise ValueError("bad MLBB cut")
             if full.stat().st_size > 49_000_000:
                 temp = full.with_suffix(".limited.mp4")
-                mix.join([full], temp, flexible=True)
+                mix.join([full], temp, flexible=True, long_series=True)
                 temp.replace(full)
             if not 0 < full.stat().st_size <= 49_000_000:
                 raise ValueError("bad master size")
+            if state == "ready" and not frames_present(
+                full, a, evidence.times, ts, thumbs, source
+            ):
+                state = "review"
+                reason = "Кадры серии требуют проверки после монтажа"
+                details.update(state=state, reason=reason)
+                if count(db, "review") >= CFG["review_limit"]:
+                    details["state"] = "deferred"
+                    with db:
+                        db.execute(
+                            "INSERT INTO ml_evidence VALUES(?,?,?,?)",
+                            (key, event, tier, json.dumps(details)),
+                        )
+                    continue
             pulse()
             mix.make_preview(full, preview)
             if not 0 < preview.stat().st_size < 49_000_000:
                 raise ValueError("bad MLBB preview")
+            for output in (full, preview):
+                info = mix.probe(output)
+                if abs(float(info["format"]["duration"]) - (b - a)) > 0.35:
+                    raise ValueError("truncated MLBB series")
             with db:
                 db.execute(
                     """INSERT INTO ml_selection(uid,source,hero,start,end,tier,state,score,reason,fingerprint,created)
@@ -315,6 +367,12 @@ def send_review(db, api, owner):
         api("sendMessage", json=dict(chat_id=owner, text="Нет спорных сцен"))
         return
     uid, hero, tier, why = row
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_ai'").fetchone():
+        note = db.execute(
+            "SELECT answer FROM ml_ai WHERE kind='video' AND ref=?", (uid,)
+        ).fetchone()
+        if note:
+            why += "\nQwen · мнение по трём кадрам\n" + note[0][:400]
     with files(uid)[1].open("rb") as f:
         api(
             "sendVideo",

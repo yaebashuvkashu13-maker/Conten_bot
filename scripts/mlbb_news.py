@@ -1023,7 +1023,7 @@ def m8_draft(db,msg,owner,api,channel):
                      VALUES(?,?,?,?,'review',?,?)""",(code,time.time(),f"M8 {a} {b}",body,sent["message_id"],channel))
 
 
-MENU = [('m8','M8 · матчи и сборки MVP'),('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+MENU = [('ai','Qwen · заметки редактора'),('review_video','Проверить спорную серию'),('m8','M8 · матчи и сборки MVP'),('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
         ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
 
 
@@ -1054,6 +1054,13 @@ def handle(update, owner, api):
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
     if owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+        if cmd[:1]==["/ai"]:
+            import mlbb_agent
+            v=video_db()
+            try: body=mlbb_agent.report(v)
+            finally: v.close()
+            api("sendMessage",json=dict(chat_id=owner,text=body,link_preview_options={"is_disabled":True}))
+            return True
         if cmd[:1]==["/m8"]:
             m8_menu(owner,api)
             return True

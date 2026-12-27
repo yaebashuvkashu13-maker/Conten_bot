@@ -721,9 +721,9 @@ def analyze(db, bot):
             if upcoming:
                 pos = min(upcoming)
         # Cover the longest extended scene on both sides.
-        left = max(0, pos - mix.MAX_SCENE)
+        left = max(0, pos - (50 if active else mix.MAX_SCENE))
         stop = min(duration, pos + (120 if active else STEP))
-        span = min(duration, stop + mix.MAX_SCENE) - left
+        span = min(duration, stop + (45 if active else mix.MAX_SCENE)) - left
         with tempfile.TemporaryDirectory() as tmp:
 
             def record(t, x):
@@ -887,7 +887,11 @@ def worker(role, db, bot):
             if role == "delivery" and time.monotonic() >= next_cleanup:
                 next_cleanup = time.monotonic() + 3600
                 sweep_finished(db)
-            delay, message = functions[role](db, bot)
+            if MLBB and mlbb_mode.ready.ACTIVE and role in ("analysis","download","search"):
+                import mlbb_agent
+                delay,message=mlbb_agent.run_stage(role,db,bot,functions[role])
+            else:
+                delay, message = functions[role](db, bot)
         except Exception as exc:
             logging.warning("Stage %s failed %s", role, type(exc).__name__)
             delay, message = 30, "ошибка " + type(exc).__name__

@@ -26,7 +26,7 @@ def probe(path):
     )
 
 
-def render(path, target, start, duration, *, lead_in=0):
+def render(path, target, start, duration, *, lead_in=0, long_series=False):
     fps = "30"
     if lead_in:
         from fractions import Fraction
@@ -86,7 +86,7 @@ def render(path, target, start, duration, *, lead_in=0):
     )
     streams = probe(target)["streams"]
     return len(streams) == 2 and all(
-        12 <= float(s.get("duration", 0)) <= MAX_SCENE + lead_in + 0.2 for s in streams
+        12 <= float(s.get("duration", 0)) <= (55 if long_series else MAX_SCENE + lead_in) + 0.2 for s in streams
     )
 
 
@@ -127,7 +127,7 @@ def collect(path, folder, settings, count=3, accept=None):
     return selected
 
 
-def join(paths, target, flexible=False):
+def join(paths, target, flexible=False, *, long_series=False):
     if not (1 if flexible else 3) <= len(paths) <= 3:
         raise ValueError("Need three scenes")
     # Only use internal numeric names in the concat manifest.
@@ -175,7 +175,7 @@ def join(paths, target, flexible=False):
     if (
         not (12 * len(paths) - 0.1 if flexible else 35)
         <= duration
-        <= len(paths) * (MAX_SCENE + (4 if flexible else 0)) + 0.5
+        <= (55 if long_series and len(paths)==1 else len(paths)*(MAX_SCENE+(4 if flexible else 0))) + 0.5
         or target.stat().st_size > 49_000_000
     ):
         raise ValueError("Invalid montage")

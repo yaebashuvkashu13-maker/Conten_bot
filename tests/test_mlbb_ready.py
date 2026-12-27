@@ -197,9 +197,13 @@ class Queue(unittest.TestCase):
             patch.object(
                 r.mix,
                 "probe",
-                return_value={"streams": [dict(codec_type="video", height=1080)]},
+                return_value={
+                    "format": {"duration": 14},
+                    "streams": [dict(codec_type="video", height=1080)],
+                },
             ),
             patch.object(r, "inspect", return_value=stub),
+            patch.object(r, "frames_present", return_value=True),
             patch.object(r.mix, "render", side_effect=render) as renderer,
             patch.object(r.mix, "make_preview", side_effect=preview),
         ):
@@ -323,6 +327,75 @@ class Queue(unittest.TestCase):
         self.assertTrue(all(f.stat().st_size > 1000 for f in r.files(uid)))
         self.assertTrue(r.deliver(self.db, bot, 123))
 
+    @unittest.skipUnless(os.getenv("METRO_RENDER_TEST"), "FFmpeg integration")
+    def test_complete_savage(self):
+        src = r.ROOT / "source.mp4"
+        vid = cv2.VideoWriter(
+            str(src), cv2.VideoWriter_fourcc(*"mp4v"), 10, (1280, 720)
+        )
+        for i in range(455):
+            frame = np.full((720, 1280, 3), 20 + 24 * ((i // 5) % 2), np.uint8)
+            k = 3 + sum(i >= v for v in [70, 150, 230, 310, 390])
+            cv2.putText(
+                frame,
+                f"{k} / 2 / 4",
+                (954, 35),
+                2,
+                0.9,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            vid.write(frame)
+        vid.release()
+        path = r.ROOT / "sound.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(src),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc",
+                "-shortest",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                str(path),
+            ],
+            check=True,
+            timeout=30,
+        )
+        self.db.execute("insert into ml_heroes values('vod','Ling')")
+        self.db.execute("insert into ml_dates values('vod','20260101')")
+        self.db.commit()
+        self.assertEqual(
+            r.prepare(
+                self.db,
+                "vod",
+                path,
+                0,
+                45.5,
+                0,
+                45.5,
+                -1,
+                lambda: None,
+                lambda *a: [(15, 2), (23, 3), (31, 4), (39, 5)],
+                m.fights,
+            )[0],
+            1,
+        )
+        uid = r.choose(self.db)[0]
+        self.assertTrue(all(f.stat().st_size > 1000 for f in r.files(uid)))
+        start, end = self.db.execute("SELECT start,end FROM ml_selection").fetchone()
+        self.assertLessEqual(start, 3.5)
+        self.assertGreaterEqual(end, 44)
+        self.assertTrue(r.deliver(self.db, bot, 123))
+
     def test_blind_report(self):
         import mlbb_shadow
 
@@ -339,3 +412,21 @@ class Queue(unittest.TestCase):
         self.assertEqual(report["banner_only_false"], 1)
         self.assertEqual(report["review"], 2)
         self.assertEqual(report["accepted_true"], 0)
+
+    def test_schedule(self):
+        import mlbb_agent as agent
+
+        def at(h, minute):
+            return agent.period(
+                self.db, r.dt.datetime(2026, 1, 1, h, minute, tzinfo=r.MSK)
+            )
+
+        self.assertEqual(at(8, 59), "video")
+        self.assertEqual(at(9, 0), "editor")
+        self.assertEqual(at(9, 15), "video")
+        self.db.execute("insert into video_requests values(1,10)")
+        self.assertEqual(at(11, 0), "video")
+        for i in range(30):
+            self.put(str(i))
+        self.assertEqual(at(17, 55), "editor")
+        self.assertEqual(at(0, 0), "video")
