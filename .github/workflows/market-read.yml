@@ -3,13 +3,17 @@ on:
   push:
     branches: [market-read-check]
     paths: [.github/workflows/market-read.yml]
-permissions: {}
+permissions: {contents: read}
 jobs:
   quotes:
     if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: cdbc2801e5d63854247dc1f3f39cbcfacec9a16c
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -21,6 +25,7 @@ jobs:
           LOGIN: ${{ secrets.SERVER_USER }}
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
           PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+          TKEY: ${{ secrets.TbankApiKey }}
         run: |
           set -euo pipefail
           umask 077
@@ -33,18 +38,12 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'UP'
-          set -e
-          python3 -V
-          systemctl --version|head -1
-          test -f /etc/metro-bot.env
-          test ! -e /opt/arvi-paper
-          test ! -e /etc/arvi-paper
-          echo "::notice::Market preflight $(python3 -V) $(systemctl --version|head -1)"
-          python3 - <<'PY'
-          import urllib.request as u
-          for host,path in [('api.binance.com','/api/v3/ticker/bookTicker?symbol=BTCUSDT'),('api.exchange.coinbase.com','/products/BTC-USD/ticker'),('api.kraken.com','/0/public/Ticker?pair=XBTUSD')]:
-              try: print('::notice::Market',host,u.urlopen('https://'+host+path,timeout=5).status)
-              except Exception as e: print('::notice::Market',host,type(e).__name__)
-          PY
-          UP
+          test -n "$TKEY"
+          remote 'install -d -m755 /opt/arvi-paper; install -d -m700 /etc/arvi-paper'
+          tar cf - -C paper . | remote 'tar xf - -C /opt/arvi-paper; chmod 755 /opt/arvi-paper'
+          printf '%s' "$TKEY" | remote 'umask 077; cat > /etc/arvi-paper/token'
+          unset TKEY
+          remote 'bash /opt/arvi-paper/install.sh' || {
+            remote 'journalctl -u arvi-paper --since "2 minutes ago" --no-pager | grep -oE "(stopped|book|candles) [A-Za-z0-9]+" |tail -4|sed "s/^/::notice::Market /"'
+            exit 1
+          }
