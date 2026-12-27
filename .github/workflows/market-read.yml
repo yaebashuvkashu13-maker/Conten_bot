@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 73f3cbfcc54e86a34520a4bb8cacb7d87943212b
+          ref: d36add3c61e44e23c88420a655fb57d80e98c3e7
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -37,11 +37,24 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'UP'
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper stats_bot.py test_stats_bot.py arvi-stats.service | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
           set -eu
-          systemctl is-active arvi-paper arvi-report.timer
-          systemctl show arvi-report.timer -p NextElapseUSecRealtime
-          if ! test -s /var/lib/arvi-report/btc-report.json; then systemctl start arvi-report.service || true; fi
-          journalctl -u arvi-report.service -n 15 -o cat | grep -E '^Trading report delivered|^Telegram rejected' |tail -1 || true
-          test -s /var/lib/arvi-report/btc-report.json && echo '::notice::Delivery confirmed' || echo '::notice::Awaiting Telegram activation'
+          install -m644 *.py /opt/arvi-paper/
+          install -m644 arvi-stats.service /etc/systemd/system/
+          cd /opt/arvi-paper
+          python3 -B -m unittest
+          runuser -u arvi-report -- python3 -B -c 'from stats_bot import snapshot;assert 0<len(snapshot())<4000'
+          systemctl daemon-reload
+          systemctl enable --now arvi-stats
+          if ! test -s /var/lib/arvi-report/btc-report.json; then systemctl start arvi-report.service; fi
+          sleep 10
+          systemctl is-active arvi-stats arvi-paper arvi-report.timer
+          journalctl -u arvi-stats -o cat -n 10|grep -E '^Statistics keyboard delivered|^Stats retry' || true
+          test -s /var/lib/arvi-report/btc-report.json
+          test -s /var/lib/arvi-report/stats-offset
+          echo '::notice::Report and statistics keyboard delivered'
           UP
