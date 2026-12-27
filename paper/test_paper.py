@@ -62,3 +62,12 @@ class Test(unittest.TestCase):
     def test_forbidden(self):
         with self.assertRaises(KeyError):
             market("dummy", "PostOrder")
+
+    def test_training_after_losses(self):
+        for cash, opening, expected in [(9976,10000,1),(9900,10000,0),(9500,9510,0)]:
+            s=dict(cash=cash,opening=opening,side=0,last=0,losses=3,day="2026-01-01")
+            self.db.execute("update models set state=? where name='Тренд'",(json.dumps(s),))
+            self.tick(0)
+            self.tick(2)
+            self.assertEqual(self.model()["side"],expected)
+            self.db.execute("delete from quotes")

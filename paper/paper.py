@@ -190,7 +190,6 @@ def step(db, t, ts, bids, asks):
             not cutoff
             and s["cash"] > 9500
             and s["cash"] > s["opening"] - 100
-            and s["losses"] < 3
             and ask / bid - 1 <= 0.0004
         ):
             if pending and 0 < t - s["signal"] <= 8:
