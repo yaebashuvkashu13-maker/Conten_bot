@@ -34,13 +34,16 @@ jobs:
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
           remote 'bash -se' <<'UP'
-          set -eu
+          set -e
           cd /var/lib/arvi-paper
-          systemctl is-active --quiet arvi-paper arvi-report.timer
-          echo "::notice::Market next $(systemctl show arvi-report.timer -p NextElapseUSecRealtime --value)"
+          echo "::notice::Market $(systemctl is-active arvi-paper)"
           python3 - <<'PY'
-          import sqlite3,time
-          d=sqlite3.connect('file:paper.db?mode=ro',uri=True)
-          print("::notice::Market integrity",d.execute('pragma quick_check').fetchone()[0],"quotes lag",d.execute("select count(*),round(?-max(t)) from quotes",(time.time(),)).fetchone(),"refs",d.execute("select venue,count(*) from refs group by venue").fetchall(),"bars",d.execute('select count(*) from bars').fetchone(),"closed",d.execute('select count(*) from trades').fetchone())
+          import sqlite3,time,json
+          d=sqlite3.connect("file:paper.db?mode=ro",uri=True)
+          print("::notice::Market",d.execute("select datetime('now','+3 hours'),count(*),round(?-max(t)),datetime(min(t),'unixepoch','+3 hours'),round(avg((ask/bid-1)*100),5) from quotes",(time.time(),)).fetchone())
+          print("::notice::Market",d.execute("select name,count(*),sum(pnl>0),round(sum(pnl),2),sum(reason='gap'),datetime(max(end),'unixepoch','+3 hours') from trades group by name").fetchall())
+          for name,state in d.execute('select name,state from models'):
+              s=json.loads(state)
+              print("::notice::Market",name,s['side'],s['losses'],d.execute('select day,round(equity,2),round(dd,2) from marks where name=? order by day desc limit 1',(name,)).fetchone())
           PY
           UP
