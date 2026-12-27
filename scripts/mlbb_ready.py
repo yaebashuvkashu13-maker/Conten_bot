@@ -313,7 +313,13 @@ def prepare(
             uid = hashlib.sha256(f"{key}:{event}".encode()).hexdigest()[:24]
             full, preview = files(uid)
             pulse()
-            if not mix.render(path, full, a, b - a, lead_in=4, long_series=True):
+            overlay = ""
+            if state == "ready" and len(evidence.times) == tier:
+                overlay = mix.series_overlay(uid, hero[0], evidence.times, a, b-a,
+                                             source["width"], source["height"])
+            details["intro"] = "series_v1" if overlay else "plain"
+            if not mix.render(path, full, a, b - a, lead_in=4, long_series=True,
+                              **({"overlay": overlay} if overlay else {})):
                 raise ValueError("bad MLBB cut")
             if full.stat().st_size > 49_000_000:
                 temp = full.with_suffix(".limited.mp4")

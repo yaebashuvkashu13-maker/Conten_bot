@@ -26,7 +26,32 @@ def probe(path):
     )
 
 
-def render(path, target, start, duration, *, lead_in=0, long_series=False):
+def series_overlay(uid, hero, times, start, duration, width, height):
+    """Stable 50/50 comparison; never cover the horizontal playfield."""
+    import re
+    font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    if (not uid or int(uid[0], 16) % 2 or width < height or
+            not re.fullmatch(r"[A-Za-z0-9 .-]{1,20}", hero) or
+            not Path(font).is_file() or not 3 <= len(times) <= 5):
+        return ""
+    points = [t-start for t in times]
+    if not (2 <= points[0] and points[-1] < duration) or any(
+        not 0 < b-a <= 9 for a,b in zip(points,points[1:])
+    ):
+        return ""
+    def label(text, y, size, color, a, b):
+        return (f",drawtext=fontfile={font}:text='{text}':expansion=none:"
+                f"fontcolor={color}:fontsize={size}:x=(w-tw)/2:y={y}:"
+                f"enable='gte(t,{a:.3f})*lt(t,{b:.3f})'")
+    end = min(points[0], 3.2)
+    result = label(hero.upper(), 215, 54, "0x67E8F9", 0, end)
+    result += label("Сколько успеет забрать?", 290, 62, "white", 0, end)
+    for n, (a,b) in enumerate(zip(points, points[1:]+[duration]), 1):
+        result += label(f"СЕРИЯ  ×{n}", 1450, 68, "0x67E8F9", a, b)
+    return result
+
+
+def render(path, target, start, duration, *, lead_in=0, long_series=False, overlay=""):
     fps = "30"
     if lead_in:
         from fractions import Fraction
@@ -55,7 +80,7 @@ def render(path, target, start, duration, *, lead_in=0, long_series=False):
             "-map",
             "0:a:0",
             "-vf",
-            f"fps={fps},scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            f"fps={fps},scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1{overlay}",
             "-c:v",
             "libx264",
             "-threads",
