@@ -1,0 +1,64 @@
+name: Read-only market check
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/market-read.yml]
+permissions: {}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Read public market fields only
+        env:
+          TOKEN: ${{ secrets.TbankApiKey }}
+        run: |
+          python3 -I - <<'PY'
+          import os,http.client,json,datetime as dt,time,ssl
+          token=os.environ.pop("TOKEN","").strip()
+          def log(*a): print("::notice::Market",*a,flush=True)
+          if not token: log("secret unavailable");exit(1)
+          def call(method,**body):
+              service="InstrumentsService" if method in ("FindInstrument","GetInstrumentBy","Futures") else "MarketDataService"
+              conn=http.client.HTTPSConnection("invest-public-api.tbank.ru",timeout=12)
+              try:
+                  conn.request("POST","/rest/tinkoff.public.invest.api.contract.v1."+service+"/"+method,json.dumps(body),{"Authorization":"Bearer "+token,"Content-Type":"application/json"})
+                  r=conn.getresponse()
+                  if r.status!=200: log(method,r.status);return {}
+                  return json.loads(r.read())
+              except Exception as e: log(method,type(e).__name__,getattr(e,"verify_code",0));return {}
+              finally: conn.close()
+          ticker="BTCUSDPERPA"
+          for query in ["BTCUSDperpA","Neo Bitcoin","BTC"]:
+              d=call("FindInstrument",query=query)
+              if not d: exit(1)
+              matches=[i for i in d.get("instruments",[]) if i.get("ticker","").upper()==ticker]
+              log("exact",len(matches))
+              if matches:break
+          if not matches:
+              d=call("Futures",instrumentStatus="INSTRUMENT_STATUS_ALL")
+              matches=[i for i in d.get("instruments",[]) if i.get("ticker","").upper()==ticker]
+              log("futures",len(d.get("instruments",[])),len(matches))
+          if len(matches)!=1:exit(1)
+          uid=matches[0]["uid"]
+          i=call("GetInstrumentBy",idType="INSTRUMENT_ID_TYPE_UID",id=uid).get("instrument",matches[0])
+          log("api buy sell",*[i.get(k) for k in ("apiTradeAvailableFlag","buyAvailableFlag","sellAvailableFlag")])
+          def market(method,**kw):return call(method,instrumentId=uid,**kw)
+          s=market("GetTradingStatus")
+          log("api limit market",*[s.get(k) for k in ("apiTradeAvailableFlag","limitOrderAvailableFlag","marketOrderAvailableFlag")])
+          stamps=set()
+          for _ in range(4):
+              b=market("GetOrderBook",depth=10)
+              log("depth",len(b.get("bids",[])),len(b.get("asks",[])))
+              if b.get("orderbookTs"):stamps.add(b["orderbookTs"])
+              time.sleep(1)
+          log("distinct timestamps",len(stamps))
+          now=dt.datetime.now(dt.timezone.utc)
+          def stamp(minutes):return (now-dt.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+          t=market("GetLastTrades",**{"from":stamp(10),"to":stamp(0)})
+          log("trades",len(t.get("trades",[])))
+          for interval in ["CANDLE_INTERVAL_30_SEC","CANDLE_INTERVAL_1_MIN"]:
+              c=market("GetCandles",interval=interval,**{"from":stamp(30),"to":stamp(0)})
+              log(interval,len(c.get("candles",[])))
+          PY
