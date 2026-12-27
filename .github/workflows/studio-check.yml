@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: MLBB trial with rollback
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: 3d44ef6ec03b59bb8be8597f76a70fae5a8d988d
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,22 +39,22 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          remote 'bash -se' <<'UP'
+          set -eu
+          umask 077
+          cd "$(ls -td /var/backups/mlbb-v3.*/ | head -1)"
+          python3 - <<'PY'
+          import sqlite3,pathlib,tempfile
+          with tempfile.TemporaryDirectory() as test:
+              for p in pathlib.Path('var/lib/metro-bot').glob('*.sqlite3'):
+                  with sqlite3.connect(test+'/'+p.name) as restored:
+                      sqlite3.connect('file:'+str(p)+'?mode=ro',uri=True).backup(restored)
+                      assert restored.execute('pragma integrity_check').fetchall()==[('ok',)]
+                      if p.name=='mlbb-only.sqlite3':
+                          for table in ('ml_selection','reels','vk_queue','ml_bot_flags'):
+                              restored.execute('select count(*) from '+table).fetchone()
+                      if p.name=='news.sqlite3':restored.execute('select count(*) from news')
+          print('::notice::Restored database copies OK')
           PY
-          PROVISION
+          UP
+          remote 'python3 -c '"'"'import json,sys; a=json.load(sys.stdin); b=json.load(open("/opt/metro-bot/app/scripts/mlbb_pool.json"));print("::notice::Config differences",[(k,str(b.get(k))[:80] if isinstance(b.get(k),(int,float,bool)) else "complex") for k in a if a[k]!=b.get(k)],len(set(b)-set(a)))'"'"'' < scripts/mlbb_pool.json
