@@ -73,6 +73,7 @@ def verify_date(db, key, info):
         return False
     with db:
         remember(db, key, info)
+        remember_title(db,key,info.get("title"))
         db.execute(
             "INSERT OR REPLACE INTO ml_dates VALUES(?,?)", (key, info["upload_date"])
         )
@@ -137,6 +138,38 @@ def eligible(info):
     )
 
 
+def title_score(title):
+    """Hints for ordering VODs only. Never establish an actual kill or rank."""
+    import unicodedata
+
+    text = (
+        unicodedata.normalize("NFKC", title or "")
+        .casefold()
+        .replace("_", " ")
+        .replace("ё", "е")
+    )
+    immortal = re.search(
+        r"\b(?:mythic(?:al)?[\s-]*immortal|мифическ\w*[\s-]+бессмертн\w*)\b", text
+    )
+    stars = any(
+        int(x) > 50
+        for x in re.findall(
+            r"(?<![\w.,])([0-9]{1,4})\s*\+?\s*(?:stars?\b|звезд\w*\b|bintang\b|[⭐★🌟])",
+            text,
+        )
+    )
+    streak = re.search(r"\b(?:savage|maniac|маньяк|беспощадн\w*)\b", text)
+    return (4 if immortal else 3 if stars else 0) + (2 if streak else 0)
+
+
+def remember_title(db, key, title):
+    if ready.ACTIVE and title:
+        db.execute(
+            "INSERT OR REPLACE INTO ml_title_scores(id,points) VALUES(?,?)",
+            (key, title_score(title)),
+        )
+
+
 def discover(db, bot):
     if ready.ACTIVE and (
         ready.count(db) >= ready.check_target(db)
@@ -161,6 +194,17 @@ def discover(db, bot):
     name = pick_hero(db, n)
     broaden = ready.ACTIVE and ready.count(db) < ready.CFG["target"] and n % 3 == 2
     term = ("savage", "maniac", "triple kill", "top global")[n // len(POOL) % 4]
+    if ready.ACTIVE:
+        term = (
+            "mythic immortal savage",
+            "mythic immortal maniac",
+            "mythic immortal",
+            "100 stars",
+            "savage",
+            "maniac",
+            "triple kill",
+            "top global",
+        )[n % 8]
     if broaden:
         term = ("ranked", "gameplay", "pro player")[(n // 3) % 3]
     with YoutubeDL(
@@ -181,6 +225,7 @@ def discover(db, bot):
             ):
                 continue
             key = item["id"]
+            remember_title(db,key,item.get("title"))
             count += db.execute(
                 "INSERT OR IGNORE INTO jobs(id,platform,url) VALUES(?,'YouTube',?)",
                 (key, "https://www.youtube.com/watch?v=" + key),

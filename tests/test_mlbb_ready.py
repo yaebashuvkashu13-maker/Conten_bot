@@ -84,8 +84,8 @@ class Counter(unittest.TestCase):
         self.assertFalse(r.similar("ffff", "0000"))
 
     def test_pool(self):
-        self.assertEqual(len(m.POOL), 28)
-        for h in ["Lesley", "Miya", "Hanabi", "Ling Miya", "Hanabi Lancelot"]:
+        self.assertEqual(len(m.POOL), 27)
+        for h in ["Zilong", "Lesley", "Miya", "Hanabi", "Ling Miya", "Hanabi Lancelot"]:
             self.assertIsNone(m.hero(h + " MLBB"))
         with patch.object(r, "ACTIVE", True):
             self.assertEqual(m.streak("Double Kill"), 2)
@@ -231,10 +231,38 @@ class Queue(unittest.TestCase):
                 self.db.execute("select count(*) from ml_evidence").fetchone()[0], 2
             )
 
+    def test_title_order(self):
+        for title, points in [
+            ("Mythical Immortal MANIAC", 6),
+            ("Мифический бессмертный Беспощадный", 6),
+            ("Mythic Immortal", 4),
+            ("51 звезда", 3),
+            ("50 stars", 0),
+            ("99⭐ savage", 5),
+            ("1080p 60fps", 0),
+            ("Беспощадный", 2),
+        ]:
+            self.assertEqual(m.title_score(title), points)
+        for key, title in [
+            ("one", "gameplay"),
+            ("two", "Maniac"),
+            ("three", "Mythic Immortal Savage"),
+        ]:
+            self.db.execute("insert into ml_heroes values(?, 'Ling')", (key,))
+            self.db.execute(
+                "insert into jobs(id,platform,url,state) values(?,'YouTube',?,'ready')",
+                (key, key),
+            )
+            self.db.execute("insert into ml_dates values(?,'20260101')", (key,))
+            m.remember_title(self.db, key, title)
+        self.assertEqual(bot.pipeline.next_recording(self.db, 100)[0], "three")
+        self.db.execute("update jobs set priority=1 where id='one'")
+        self.assertEqual(bot.pipeline.next_recording(self.db, 100)[0], "one")
+
     def test_rotation(self):
         for i in range(90):
             self.assertIn(m.pick_hero(self.db, i), m.POOL)
-        for h in ["Lesley", "Miya", "Hanabi", "Ling"]:
+        for h in ["Zilong", "Lesley", "Miya", "Hanabi", "Ling"]:
             self.db.execute("insert into ml_heroes values(?,?)", (h, h))
             self.db.execute(
                 "insert into jobs(id,platform,url,state) values(?,'YouTube',?,'ready')",

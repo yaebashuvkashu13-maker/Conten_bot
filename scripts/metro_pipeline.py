@@ -57,6 +57,7 @@ def init(db):
         if mlbb_mode.ready.ACTIVE: mlbb_mode.ready.init(db)
     if MLBB:
         db.executescript("""
+        CREATE TABLE IF NOT EXISTS ml_title_scores(id TEXT PRIMARY KEY,points INTEGER);
         CREATE TABLE IF NOT EXISTS ml_dates(id TEXT PRIMARY KEY,uploaded TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS ml_state(name TEXT PRIMARY KEY,value INTEGER);
         INSERT OR IGNORE INTO ml_state VALUES('turn',0);
@@ -431,13 +432,15 @@ def download(db, bot):
         history.schedule(db, now, room)
     # Do not consume excluded jobs, even those discovered before the migration.
     allowed=""
+    title_order=""
     args=(now,now)
     if MLBB and mlbb_mode.ready.ACTIVE:
         allowed=" AND id IN (SELECT id FROM ml_heroes WHERE name IN ("+",".join("?" for _ in mlbb_mode.POOL)+")) "
         args+=tuple(mlbb_mode.POOL)
+        title_order="coalesce((SELECT points FROM ml_title_scores t WHERE t.id=jobs.id),0) DESC,"
     pick = db.execute(
         f"""SELECT id,platform,url FROM jobs WHERE state='new'  AND due<=? AND platform NOT IN
-    (SELECT platform FROM pauses WHERE until>?) {allowed} ORDER BY priority DESC,attempts,rowid LIMIT 1""",
+    (SELECT platform FROM pauses WHERE until>?) {allowed} ORDER BY priority DESC,attempts,{title_order} rowid LIMIT 1""",
         args,
     ).fetchone()
     if not pick:
@@ -643,8 +646,10 @@ def next_recording(db, now):
         else ""
     )
     names=()
+    title_order=""
     if MLBB and mlbb_mode.ready.ACTIVE:
         names=tuple(mlbb_mode.POOL)
+        title_order="coalesce((SELECT points FROM ml_title_scores t WHERE t.id=j.id),0) DESC,"
         dated+=" AND j.id IN (SELECT id FROM ml_heroes WHERE name IN ("+",".join("?" for _ in names)+"))"
     # A cooldown changes order only. A lone stream can continue immediately.
     return db.execute(
@@ -654,7 +659,7 @@ def next_recording(db, now):
         WHERE state='ready' AND due<=? AND id NOT IN (SELECT source FROM rejected_recordings)
         {dated}
         ORDER BY coalesce(r.resume,0)>?,
-          priority DESC,
+          priority DESC, {title_order}
           (SELECT count(*) FROM pending p WHERE p.source=j.id) % 3 DESC,
           CASE WHEN duration>0 AND duration-pos<=1800 THEN 0 ELSE 1 END,
           CASE WHEN duration>0 THEN duration-pos ELSE 999999 END,

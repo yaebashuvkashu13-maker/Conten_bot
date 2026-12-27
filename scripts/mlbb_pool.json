@@ -9,7 +9,8 @@
   "exclude": [
     "Miya",
     "Hanabi",
-    "Lesley"
+    "Lesley",
+    "Zilong"
   ],
   "weights": {
     "Ling": 2,
