@@ -618,7 +618,7 @@ def choices(key, state, slot=None):
     elif state=="skip":
         items = [("Пропущено","info")]
     elif state=="liked":
-        items = [("Опубликовать · VK + первые 3 в YouTube, IG и TikTok","postall"),("Пропустить","skip")]
+        items = [("Опубликовать · ВК · 6 в IG · 3 в YT и TikTok","postall"),("Пропустить","skip")]
     else:
         items = [("❤️ Весь ролик","like"),("Пропустить ролик","skip")]
     return [dict(text=t,callback_data=f"reel:{a}:{key}") for t,a in items]
@@ -627,17 +627,34 @@ def choices(key, state, slot=None):
 REEL_HOURS = (9, 12, 17)
 
 
-def book(db, now):
+# reels.slot is unique. Reserve the second run of each window for Instagram.
+IG_OFFSET = 30
+
+
+def ig_extra(slot):
+    local = dt.datetime.fromtimestamp(slot, MSK)
+    return local.hour in REEL_HOURS and local.minute == 0 and local.second == IG_OFFSET
+
+
+def platforms(slot):
+    return ("instagram",) if ig_extra(slot) else ("youtube", "instagram")
+
+
+def book(db, now, extra=False):
     # Caller holds BEGIN IMMEDIATE. Count earlier manual uploads on transition day.
     day = dt.datetime.fromtimestamp(now, MSK).replace(hour=0, minute=0, second=0, microsecond=0)
     while True:
         start = int(day.timestamp())
         used = {slot for slot, in db.execute(
             "SELECT slot FROM reels WHERE slot>=? AND slot<?", (start, start+86400))}
-        if len(used) < len(REEL_HOURS):
+        if sum(ig_extra(t)==extra for t in used) < len(REEL_HOURS):
             for hour in REEL_HOURS:
                 slot = start + hour*3600
-                if slot > now and slot not in used:
+                if slot <= now:
+                    continue
+                if extra:
+                    slot += IG_OFFSET
+                if slot not in used:
                     return slot
         day += dt.timedelta(days=1)
 
@@ -678,7 +695,7 @@ def vk_time(db,now):
 def approve_video(db,k,now):
     midnight=int(dt.datetime.fromtimestamp(now,MSK).replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
     count=db.execute("SELECT count(*) FROM vk_queue WHERE approved>=? AND approved<?",(midnight,midnight+86400)).fetchone()[0]
-    social=book(db,now) if count<3 else None
+    social=book(db,now,extra=count>=3) if count<6 else None
     db.execute("INSERT INTO vk_queue(id,approved,slot) VALUES(?,?,?)",(k,now,vk_time(db,now)))
     return ("queued" if social else "vk_only"),social
 
@@ -796,7 +813,7 @@ def reel_action(db,q,owner):
             if action in ("postvk","postall") and state=="liked":
                 if int(k)==1000000049: return "Этот клип уже загружен в VK"
                 state,slot=approve_video(db,k,time.time())
-                if slot and action=="postall":
+                if slot and not ig_extra(slot) and action=="postall":
                     db.execute("INSERT INTO tiktok_queue(id) VALUES(?)",(k,))
             elif action=="like":
                 state="liked"
@@ -809,7 +826,7 @@ def reel_action(db,q,owner):
         label=dt.datetime.fromtimestamp(vk[0],MSK).strftime("VK · %d.%m %H:%M МСК")
         rows.append([dict(text=label,callback_data=f"reel:info:{k}")])
         if slot:
-            rows.append([dict(text=dt.datetime.fromtimestamp(slot,MSK).strftime(("YT + IG + TikTok" if db.execute("SELECT 1 FROM tiktok_queue WHERE id=?",(k,)).fetchone() else "YouTube + Instagram")+" · %d.%m %H:%M"),callback_data=f"reel:info:{k}")])
+            rows.append([dict(text=dt.datetime.fromtimestamp(slot,MSK).strftime(("Instagram" if ig_extra(slot) else "YT + IG + TikTok" if db.execute("SELECT 1 FROM tiktok_queue WHERE id=?",(k,)).fetchone() else "YouTube + Instagram")+" · %d.%m %H:%M"),callback_data=f"reel:info:{k}")])
     else:
         rows.append(choices(k,state,slot))
     rows.append(download_row(k))
@@ -823,7 +840,7 @@ def reel_action(db,q,owner):
     return {"liked":"Ролик понравился","skip":"Пропущено","submitted":"Передано в Zernio","check":"Проверь Zernio"}.get(state,"Обрабатывается")
 
 
-def publish_reel(k,title):
+def publish_reel(k,title,targets_for_post=("youtube","instagram")):
     import mlbb_news
     token=json.loads(mlbb_news.CONFIG.read_text())["zernio"]
     def z(path,body=None):
@@ -833,7 +850,7 @@ def publish_reel(k,title):
         return response.json()
     accounts=z("accounts/health")["accounts"]
     targets=[]
-    for p in ("youtube","instagram"):
+    for p in targets_for_post:
         account,=[a for a in accounts if a["platform"]==p and a.get("canPost") is True
                   and a.get("tokenValid") is not False and not a.get("needsReconnect")]
         target=dict(platform=p,accountId=account["accountId"])
@@ -863,11 +880,11 @@ def reconcile(db,owner):
         r.raise_for_status()
         post=r.json()["post"]
         targets={a["platform"]:a for a in post["platforms"]}
-        done=all(targets.get(p,{}).get("status")=="published" for p in ("youtube","instagram"))
+        done=all(targets.get(p,{}).get("status")=="published" for p in platforms(slot))
         if not done and post["status"] not in ("failed","partial") and time.time()-slot<3600:
             continue
         lines=[]
-        for p in ("youtube","instagram"):
+        for p in platforms(slot):
             entry=targets.get(p,{})
             lines.append(p+" · "+(entry.get("platformPostUrl") or "опубликовано"
                          if entry.get("status")=="published" else "проверь Zernio"))
@@ -914,7 +931,7 @@ def publisher(owner):
                     k,title,msg,slot=row
                     overdue=now-slot>=300
                     if overdue:
-                        slot=book(db,now)
+                        slot=book(db,now,extra=ig_extra(slot))
                         db.execute("UPDATE reels SET slot=? WHERE id=?", (slot,k))
                     else:
                         db.execute("UPDATE reels SET state='sending' WHERE id=?", (k,))
@@ -923,8 +940,8 @@ def publisher(owner):
                 api("sendMessage",json=dict(chat_id=owner,text=note,reply_parameters=dict(message_id=msg)))
             elif row:
                 try:
-                    ref=publish_reel(k,title)
-                    state,note="submitted","Передано в Zernio · YouTube и Instagram"
+                    ref=publish_reel(k,title,platforms(slot))
+                    state,note="submitted","Передано в Zernio · "+("Instagram" if ig_extra(slot) else "YouTube и Instagram")
                 except Exception:
                     ref,state,note=None,"check","⚠️ Проверь Zernio. Отправка не подтверждена, автоматического повтора нет."
                 with db:

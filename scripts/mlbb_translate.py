@@ -36,12 +36,45 @@ IG = re.compile(
 )
 
 
+SHARE = re.compile(
+    r"https?://(?:(?:www|m)\.)?instagram\.com/share/((?:(?:reel|p)/)?[A-Za-z0-9_-]{5,64})/?(?:[?#][^\s]*)?",
+    re.I,
+)
+
+
 def instagram_link(text):
+    share = SHARE.fullmatch(text.strip())
+    if share:
+        return "https://www.instagram.com/share/" + share[1] + "/"
     match = IG.fullmatch(text.strip())
     if not match:
         return None
     kind = "reel" if match[1].lower().startswith("reel") else "p"
     return f"https://www.instagram.com/{kind}/{match[2]}/"
+
+
+def resolve_share(url):
+    from urllib.parse import urljoin
+
+    seen = set()
+    for _ in range(4):
+        if not SHARE.fullmatch(url):
+            return url
+        if url in seen:
+            break
+        seen.add(url)
+        try:
+            with requests.get(url, stream=True, timeout=(5, 10), allow_redirects=False,
+                              headers={"User-Agent": "Mozilla/5.0 (Android 13; Mobile)"}) as response:
+                if not response.is_redirect:
+                    break
+                target = instagram_link(urljoin(url, response.headers["Location"]))
+        except requests.RequestException:
+            break
+        if not target:
+            break
+        url = target
+    raise Problem("Instagram не раскрыл короткую ссылку. Пришли прямую ссылку на Reel или MP4.")
 
 
 def direct_media(url):
@@ -725,7 +758,8 @@ def process(db, bot, owner):
             folder = Path(tmp).resolve()
             src = folder / ("source.img" if image else "source.mp4")
             if ig:
-                instagram_download(fid[3:], src)
+                resolved = resolve_share(fid[3:])
+                instagram_download(resolved, src)
             else:
                 path = bot.api("getFile", json={"file_id": fid})["file_path"]
                 with requests.get(
@@ -755,7 +789,7 @@ def process(db, bot, owner):
 
                 out = convert(folder, src)
                 with out.open("rb") as f:
-                    mlbb_news.translated_video(owner, bot.api, fid[3:], f)
+                    mlbb_news.translated_video(owner, bot.api, resolved, f)
             else:
                 out = convert(folder, src)
                 with out.open("rb") as f:

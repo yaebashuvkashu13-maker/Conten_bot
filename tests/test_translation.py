@@ -208,6 +208,22 @@ class PatchNotes(unittest.TestCase):
 
 
 class Instagram(unittest.TestCase):
+    def test_share(self):
+        from unittest.mock import patch, MagicMock
+
+        url = tr.instagram_link("https://www.instagram.com/share/EJTdzY0ZC?igsh=test")
+        self.assertEqual(url, "https://www.instagram.com/share/EJTdzY0ZC/")
+        with patch.object(tr.requests, "get") as get:
+            resp = MagicMock(is_redirect=True, headers={"Location": "/reel/Abc123/?igsh=x"})
+            get.return_value.__enter__.return_value = resp
+            self.assertEqual(tr.resolve_share(url), "https://www.instagram.com/reel/Abc123/")
+            self.assertFalse(get.call_args.kwargs["allow_redirects"])
+            for bad in ("https://instagram.com.invalid/reel/Abc123/", url, "/accounts/login/"):
+                resp.headers["Location"] = bad
+                with self.assertRaises(tr.Problem):
+                    tr.resolve_share(url)
+            self.assertEqual(get.call_count, 4)
+
     def test_links(self):
         for kind in ("p", "reel", "reels"):
             self.assertEqual(

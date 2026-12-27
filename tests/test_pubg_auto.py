@@ -45,8 +45,13 @@ class VideoTimes(unittest.TestCase):
                 q={'from':{'id':7},'data':bot.choices(i,'liked')[0]['callback_data'],'message':{'chat':{'id':7},'message_id':i,'reply_markup':{'inline_keyboard':[]}}}
                 for _ in range(2): bot.reel_action(db,q,7)
             self.assertEqual(db.execute("SELECT slot,count(*) FROM vk_queue GROUP BY slot ORDER BY slot").fetchall(),[(start+h*3600,n) for h,n in [(1,5),(4,5),(9,5),(25,1)]])
-            self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE slot IS NOT NULL").fetchone()[0],3)
-            self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE state='vk_only'").fetchone()[0],13)
+            self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE slot IS NOT NULL").fetchone()[0],6)
+            self.assertEqual(db.execute("SELECT count(*) FROM reels WHERE state='vk_only'").fetchone()[0],10)
+            slots=[s for s, in db.execute("SELECT slot FROM reels WHERE slot IS NOT NULL ORDER BY id")]
+            self.assertEqual(slots,[start+h*3600+offset for offset in (0,30) for h in (1,4,9)])
+            self.assertEqual([bot.platforms(s) for s in slots],
+                             [("youtube","instagram")]*3+[("instagram",)]*3)
+            self.assertEqual(bot.book(db,start,extra=True),start+25*3600+30)
             self.assertEqual(db.execute("SELECT id FROM tiktok_queue ORDER BY id").fetchall(),[(0,),(1,),(2,)])
             with patch.object(bot,'vk_send',return_value='submitted') as upload:
                 for key in (1,1,4):bot.tiktok_step(db,key,'Title')
