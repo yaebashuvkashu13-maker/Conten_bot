@@ -1,8 +1,9 @@
-name: MLBB trial with rollback
+name: TikTok Studio availability
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -15,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 0b7a556f2b7c85973561786b09470e9519a20e6d
+          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -39,19 +40,22 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'cd /var/lib/metro-bot && runuser -u metro-bot -- python3 -' <<'UP'
-          import sqlite3,time
-          db=sqlite3.connect('mlbb-only.sqlite3',timeout=15)
-          with db:
-              db.execute('BEGIN IMMEDIATE')
-              rows=db.execute("select msg,fid from translations where state='failed' and fid not like 'img:%' and datetime(stamp,'unixepoch') between '2026-12-27 18:40:00' and '2026-12-27 18:50:00'").fetchall()
-              assert len(rows)==1
-              msg,fid=rows[0]
-              assert not db.execute("select 1 from translations where fid=? and state in ('done','queued','working')",(fid,)).fetchone()
-              assert db.execute("update translations set state='queued',stamp=? where msg=? and state='failed'",(time.time(),msg)).rowcount==1
-          for i in range(120):
-              state=db.execute("select state from translations where msg=?",(msg,)).fetchone()[0]
-              if state in ('done','failed'):break
-              time.sleep(5)
-          print("::notice::Preview delivery",state)
-          UP
+          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
+          cd /tmp
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
+              try:
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
+          PY
+          PROVISION
