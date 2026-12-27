@@ -125,7 +125,6 @@ def step(db, t, ts, bids, asks):
     fresh = len(bars) == 3 and ts - bars[0][0] < 50 and bars[0][0] - bars[2][0] == 60
     now = dt.datetime.fromtimestamp(t, MSK)
     day = now.date().isoformat()
-    cutoff = now.hour == 23 and now.minute >= 45
     for name, (_, target, stop) in MODELS.items():
         s = json.loads(
             db.execute("SELECT state FROM models WHERE name=?", (name,)).fetchone()[0]
@@ -145,23 +144,15 @@ def step(db, t, ts, bids, asks):
         if side:
             px = fill(-side)
             change = side * (px / s["entry"] - 1)
-            reason = (
-                "gap"
-                if t - s["seen"] > 12
-                else (
-                    "cutoff"
-                    if cutoff
-                    else (
-                        "stop"
-                        if change <= -stop
-                        else (
-                            "target"
-                            if change >= target
-                            else "timeout" if t - s["start"] >= 180 else ""
-                        )
-                    )
-                )
-            )
+            reason = ""
+            if t - s["seen"] > 12:
+                reason = "gap"
+            elif change <= -stop:
+                reason = "stop"
+            elif change >= target:
+                reason = "target"
+            elif t - s["start"] >= 180:
+                reason = "timeout"
             if pending or reason == "gap":
                 pnl = change * s["size"]
                 db.execute(
@@ -186,12 +177,7 @@ def step(db, t, ts, bids, asks):
                 )
             elif reason:
                 s["pending"] = reason
-        elif (
-            not cutoff
-            and s["cash"] > 9500
-            and s["cash"] > s["opening"] - 100
-            and ask / bid - 1 <= 0.0004
-        ):
+        elif s["cash"] > 0:  # Paper mode, no risk gates or leverage.
             if pending and 0 < t - s["signal"] <= 8:
                 s.update(
                     side=pending,
