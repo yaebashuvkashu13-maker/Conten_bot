@@ -1,0 +1,95 @@
+name: Install Instagram share links
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/install-ig-share.yml, deploy-ig.txt]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 02acb37acb09d6d1a80b9a46ece512f2b1f03350
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 941d6068ac72a633121d5faab7133d355db77295
+          path: base
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: dd0b24c6ec97c2584e108da8ea88a6bc525c9a24
+          path: drafts
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/{pubg_auto,mlbb_news,mlbb_translate}.py {base,drafts}/scripts/{pubg_auto,mlbb_news,mlbb_translate}.py tests/test_translation.py tests/test_pubg_auto.py | remote "tar xf - -C $d"
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          base=/opt/metro-bot
+          app=$base/app/scripts
+          py=$base/venv/bin/python
+          chmod 755 .
+          chmod -R a+rX scripts tests
+          cd "$app"
+          for f in mlbb_translate.py mlbb_news.py pubg_auto.py; do
+            cmp -s "$f" "$OLDPWD/base/scripts/$f" || cmp -s "$f" "$OLDPWD/scripts/$f" || cmp -s "$f" "$OLDPWD/drafts/scripts/$f" || { echo "::error::Unexpected server version of $f"; exit 1; }
+          done
+          cd -
+          test -r /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+          runuser -u metro-bot -- env PYTHONPATH=$PWD/scripts:$app "$py" -B - <<'PY'
+          import mlbb_translate as tr
+          url="https://www.instagram.com/share/EJTdzY0ZC"
+          assert tr.instagram_link(url)==url+"/"
+          try:
+              tr.resolve_share(url+"/")
+              print("::notice::Instagram redirect verified")
+          except tr.Problem:
+              print("::warning::Instagram did not resolve the public test link")
+          PY
+          runuser -u metro-bot -- env PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p test_translation.py
+          runuser -u metro-bot -- env PYTHONPATH=$PWD/scripts:$app:$PWD/tests "$py" -B -m unittest test_pubg_auto.VideoTimes.test_calendar test_pubg_auto.VideoTimes.test_vk_limits
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app "$py" -B -c 'import pubg_auto,mlbb_agent,mlbb_translate;assert pubg_auto.pipeline.MLBB'
+          mkdir previous
+          cp "$app"/{pubg_auto,mlbb_news,mlbb_translate}.py previous/
+          trap 'cp previous/*.py "$app/";systemctl restart metro' ERR
+          install -m644 scripts/*.py "$app/"
+          systemctl restart metro
+          sleep 15
+          systemctl is-active --quiet metro
+          python3 - <<'PY'
+          import sqlite3
+          db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
+          db.execute("select msg,fid,state,stamp from translations limit 1")
+          print("::notice::Translation queue and metro active")
+          PY
+          UP
