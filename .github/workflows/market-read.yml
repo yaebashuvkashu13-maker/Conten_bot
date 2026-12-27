@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: cee7bfc5838bd577ca35b52a2ea927879b1308f4
+          ref: 6207cb8e8568edf6470ff51d8e5d175bfd2e6d4e
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
