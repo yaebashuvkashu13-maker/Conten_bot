@@ -161,6 +161,8 @@ def poll(owner):
     import mlbb_news
     db = connect()
     mlbb_news.start(owner, api)
+    import mlbb_translate
+    if pipeline.MLBB: mlbb_translate.init(db)
     if pipeline.MLBB:
         with db:
             db.execute("UPDATE reels SET state='check' WHERE state='sending'")
@@ -183,6 +185,7 @@ def poll(owner):
             ):
                 guard.pulse()
                 msg=update.get("message",{})
+                if pipeline.MLBB and mlbb_translate.handle(db,api,update,owner):continue
                 if (pipeline.MLBB and owner>0 and msg.get("text")=="/vk" and
                         msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id")):
                     vk_login(owner)
