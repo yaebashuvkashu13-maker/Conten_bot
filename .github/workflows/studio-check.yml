@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: MLBB trial with rollback
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: d6cc1948fe7f2e7de24c46d9a5f3dc2f21d9f073
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,22 +39,60 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/mlbb_translate.py tests/test_translation.py | remote "tar xf - -C $d"
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          base=/opt/metro-bot
+          app=$base/app/scripts
+          py=$base/venv/bin/python
+          chmod 755 .
+          chmod -R a+rX scripts tests
+          cd "$app"
+          echo "d164837a63e6623b516c41cfa56ce8e425b7ed286589264b92e0765968747869  mlbb_translate.py" |sha256sum -c -
+          cd -
+          test -r /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$PWD" -p PrivateTmp=yes --setenv=PYTHONPATH="$PWD/scripts" "$py" -B - <<'PY'
+          import sqlite3,os,tempfile,requests,subprocess,json,sys
+          from pathlib import Path
+          import mlbb_translate as tr
+          db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
+          ids=db.execute("select distinct fid from translations where state='failed' and fid not like 'img:%' and datetime(stamp,'unixepoch') between '2026-12-27 18:40:00' and '2026-12-27 18:50:00'").fetchall()
+          print("::notice::Matched requests",len(ids))
+          if len(ids)!=1:sys.exit(0)
+          with tempfile.TemporaryDirectory() as tmp:
+              d=Path(tmp)
+              src=d/'input.mp4'
               try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+                  token=os.environ["BOT_TOKEN"]
+                  path=requests.post(f"https://api.telegram.org/bot{token}/getFile",json={"file_id":ids[0][0]},timeout=30).json()["result"]["file_path"]
+                  resp=requests.get(f"https://api.telegram.org/file/bot{token}/{path}",timeout=60)
+                  resp.raise_for_status()
+                  src.write_bytes(resp.content)
+              except Exception:sys.exit("File unavailable")
+              def info(f):
+                  return json.loads(subprocess.check_output(["ffprobe","-v","error","-show_entries","stream=width,height,codec_type:format=duration","-of","json",str(f)]))
+              meta=info(src)
+              if abs(float(meta['format']['duration'])-18.55)>.4 or not any(s.get('width')==720 and s.get('height')==1280 for s in meta['streams']):sys.exit("Different file")
+              out=tr.convert(d,src)
+              body=" ".join(f.read_text() for f in d.glob("patch*.txt"))
+              print("::notice::Patch rows",len(list(d.glob("patch*.txt"))),"titles",all(t in body for t in ("ослабление","усиление")),"stats",all(t in body for t in ("440-690","400-600","14-11","70-60","60-50")))
+              assert len(list(d.glob("patch*.txt")))>=10 and any(s["codec_type"]=="audio" for s in info(out)["streams"])
           PY
-          PROVISION
+          runuser -u metro-bot -- env OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p test_translation.py
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app "$py" -B -c 'import pubg_auto,mlbb_agent,mlbb_translate;assert pubg_auto.pipeline.MLBB'
+          mkdir previous
+          cp "$app"/mlbb_translate.py previous/
+          trap 'cp previous/*.py "$app/";systemctl restart metro' ERR
+          install -m644 scripts/*.py "$app/"
+          systemctl restart metro
+          sleep 15
+          systemctl is-active --quiet metro
+          python3 - <<'PY'
+          import sqlite3
+          db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
+          db.execute("select msg,fid,state,stamp from translations limit 1")
+          print("::notice::Translation queue and metro active")
+          PY
+          UP
