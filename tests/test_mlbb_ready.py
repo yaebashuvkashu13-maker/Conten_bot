@@ -430,3 +430,22 @@ class Queue(unittest.TestCase):
             self.put(str(i))
         self.assertEqual(at(17, 55), "editor")
         self.assertEqual(at(0, 0), "video")
+
+    def test_fill_ten(self):
+        self.put("confirmed")
+        for i in range(12):
+            self.put(str(i), "Ling" if i % 2 else "Lancelot", "review")
+        self.db.execute("insert into video_requests values(1,10)")
+        self.db.commit()
+        bot.api.side_effect = [{"message_id": i} for i in range(1, 14)]
+        for _ in range(10):
+            self.assertTrue(r.deliver(self.db, bot, 123))
+        self.assertFalse(r.deliver(self.db, bot, 123))
+        self.assertEqual(r.remaining(self.db), 0)
+        self.assertEqual(r.count(self.db, "review"), 12)
+        uid = self.db.execute("select uid from ml_shown limit 1").fetchone()[0]
+        r.decide(self.db, "kda:yes:" + uid)
+        self.assertTrue(r.deliver(self.db, bot, 123))
+        self.assertEqual(bot.api.call_args.args[0], "editMessageReplyMarkup")
+        self.assertEqual(r.offered(self.db), 10)
+        self.assertFalse(r.deliver(self.db, bot, 123))

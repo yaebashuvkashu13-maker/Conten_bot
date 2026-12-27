@@ -21,9 +21,7 @@ def period(db, now=None):
     if (
         reserve < 10
         and not ready.count(db, "review")
-        and db.execute(
-            "SELECT 1 FROM video_requests WHERE target>(SELECT count(*) FROM reels)"
-        ).fetchone()
+        and ready.remaining(db)
     ):
         return "video"
     # Small guaranteed daytime slots for manual checks even with few OCR successes.

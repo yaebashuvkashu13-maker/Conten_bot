@@ -39,6 +39,7 @@ if (
 
 def init(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS ml_shown(uid TEXT PRIMARY KEY,stamp REAL,msg INTEGER);
     CREATE TABLE IF NOT EXISTS ml_selection(
       uid TEXT PRIMARY KEY, source TEXT, hero TEXT, start REAL, end REAL, tier INTEGER,
       state TEXT, score INTEGER, reason TEXT, fingerprint TEXT, created REAL,
@@ -359,14 +360,58 @@ def prepare(
     return (added, last, stop) if checkpoint else (added, last)
 
 
-def send_review(db, api, owner):
-    row = db.execute(
-        "SELECT uid,hero,tier,reason FROM ml_selection WHERE state='review' ORDER BY created LIMIT 1"
-    ).fetchone()
-    if not row:
-        api("sendMessage", json=dict(chat_id=owner, text="Нет спорных сцен"))
-        return
-    uid, hero, tier, why = row
+def offered(db):
+    return db.execute(
+        """SELECT (SELECT count(*) FROM reels)+count(*) FROM ml_shown h
+        JOIN ml_selection s ON s.uid=h.uid WHERE h.msg IS NOT NULL AND s.state!='sent'"""
+    ).fetchone()[0]
+
+
+def remaining(db):
+    goal = db.execute("SELECT target FROM video_requests WHERE id=1").fetchone()
+    return max(0, goal[0] - offered(db)) if goal else 0
+
+
+def send_review(db, api, owner, *, batch=False):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if batch and not remaining(db):
+            return False
+        recent = [
+            h
+            for h, in db.execute(
+                """SELECT hero FROM ml_selection JOIN ml_shown USING(uid)
+            WHERE msg IS NOT NULL ORDER BY stamp DESC LIMIT 10"""
+            )
+        ]
+        rows = db.execute(
+            """SELECT uid,hero,tier,reason,score FROM ml_selection WHERE state='review'
+            AND uid NOT IN (SELECT uid FROM ml_shown)
+            AND source NOT IN (SELECT source FROM holds)
+            AND source NOT IN (SELECT source FROM rejected_recordings)
+            AND source IN (SELECT id FROM ml_dates WHERE uploaded>='20260101')
+            ORDER BY created DESC"""
+        ).fetchall()
+        rows = [
+            r for r in rows if r[1] in HEROES and all(p.is_file() for p in files(r[0]))
+        ]
+        if not rows:
+            if not batch:
+                api(
+                    "sendMessage",
+                    json=dict(
+                        chat_id=owner,
+                        text="Новых спорных сцен пока нет. Проверь ранее присланные сообщения.",
+                    ),
+                )
+            return False
+        if recent:
+            rows = [r for r in rows if r[1] != recent[0]] or rows
+        uid, hero, tier, why, _ = max(
+            rows, key=lambda r: r[4] - 10 * recent.count(r[1])
+        )
+        db.execute("INSERT INTO ml_shown VALUES(?,?,NULL)", (uid, time.time()))
+        number = f"{11-remaining(db)}/10 · " if batch else ""
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_ai'").fetchone():
         note = db.execute(
             "SELECT answer FROM ml_ai WHERE kind='video' AND ref=?", (uid,)
@@ -374,12 +419,12 @@ def send_review(db, api, owner):
         if note:
             why += "\nQwen · мнение по трём кадрам\n" + note[0][:400]
     with files(uid)[1].open("rb") as f:
-        api(
+        result = api(
             "sendVideo",
             files={"video": f},
             data={
                 "chat_id": owner,
-                "caption": f"Проверка · {hero} · серия {tier}? {why}",
+                "caption": f"{number}Проверка · {hero} · серия {tier}? {why}",
                 "reply_markup": json.dumps(
                     {
                         "inline_keyboard": [
@@ -395,6 +440,10 @@ def send_review(db, api, owner):
                 ),
             },
         )
+
+    with db:
+        db.execute("UPDATE ml_shown SET msg=? WHERE uid=?", (result["message_id"], uid))
+    return True
 
 
 def decide(db, data):
@@ -413,11 +462,26 @@ def decide(db, data):
 
 
 def deliver(db, bot, owner):
-    if not room() or not bot.available(db):
+    if not room():
         return False
-    row = choose(db)
-    if not row:
-        return False
+    row = db.execute(
+        """SELECT uid,source,hero,start,end,tier,score,reason,msg FROM ml_selection JOIN ml_shown USING(uid)
+       WHERE state='ready' AND msg IS NOT NULL AND source NOT IN (SELECT source FROM rejected_recordings)
+       AND source NOT IN (SELECT source FROM holds) ORDER BY stamp LIMIT 1"""
+    ).fetchone()
+    existing = None
+    if row:
+        existing = row[-1]
+        row = row[:-1]
+    else:
+        if db.execute("SELECT 1 FROM video_requests WHERE id=1").fetchone():
+            if not remaining(db):
+                return False
+        elif not bot.available(db):
+            return False
+        row = choose(db)
+        if not row:
+            return remaining(db) > 0 and send_review(db, bot.api, owner, batch=True)
     uid, source, hero, a, b, tier, score_value, reason = row
     full, preview = files(uid)
     with db:
@@ -461,16 +525,27 @@ def deliver(db, bot, owner):
         raise
     # After the API call starts a timeout is ambiguous. Never retry blindly.
     with stream:
-        r = bot.api(
-            "sendVideo",
-            files={"video": stream},
-            data={
-                "chat_id": owner,
-                "supports_streaming": "true",
-                "caption": f"Превью · файл 1080p ↓\n{title} • {b-a:.1f} с\n{score_value}/100 · {reason}\nhttps://youtu.be/{source}?t={int(a)}",
-                "reply_markup": json.dumps({"inline_keyboard": keyboard}),
-            },
-        )
+        if existing:
+            bot.api(
+                "editMessageReplyMarkup",
+                json=dict(
+                    chat_id=owner,
+                    message_id=existing,
+                    reply_markup={"inline_keyboard": keyboard},
+                ),
+            )
+            r = {"message_id": existing}
+        else:
+            r = bot.api(
+                "sendVideo",
+                files={"video": stream},
+                data={
+                    "chat_id": owner,
+                    "supports_streaming": "true",
+                    "caption": f"Превью · файл 1080p ↓\n{title} • {b-a:.1f} с\n{score_value}/100 · {reason}\nhttps://youtu.be/{source}?t={int(a)}",
+                    "reply_markup": json.dumps({"inline_keyboard": keyboard}),
+                },
+            )
     with db:
         db.execute("INSERT INTO video_length VALUES(?,?)", (key, b - a))
         db.execute(

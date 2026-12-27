@@ -635,7 +635,8 @@ def book(db, now):
 def more_videos(db,owner):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        count=db.execute("SELECT count(*) FROM reels").fetchone()[0]
+        active=pipeline.MLBB and pipeline.mlbb_mode.ready.ACTIVE
+        count=pipeline.mlbb_mode.ready.offered(db) if active else db.execute("SELECT count(*) FROM reels").fetchone()[0]
         goal=db.execute("SELECT target FROM video_requests WHERE id=1").fetchone()
         if goal and goal[0]>count:
             note=f"Подборка готовится. Осталось {goal[0]-count} из 10."
@@ -646,12 +647,10 @@ def more_videos(db,owner):
         reserve=pipeline.mlbb_mode.ready
         ready=reserve.count(db)
         review=reserve.count(db,"review")
-        note=(f"Отбор v2 · готово {ready} · на проверке {review}\n"
-              "Отправлю до 10 новых роликов по мере готовности. "
-              "Чтобы проверить спорную серию, нажми /review_video.")
+        note=(f"Осталось {reserve.remaining(db)} из 10. Готово {ready}. "
+              "Если готовых не хватит, пришлю спорные сцены с пометкой «Проверка». "
+              "Подтверждение серии открывает кнопки оценки, без публикации.")
         api("sendMessage",json=dict(chat_id=owner,text=note))
-        if not ready and review:
-            reserve.send_review(db,api,owner)
         return
     api("sendMessage",json=dict(chat_id=owner,text=note))
 
