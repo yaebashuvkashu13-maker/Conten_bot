@@ -84,8 +84,8 @@ class Counter(unittest.TestCase):
         self.assertFalse(r.similar("ffff", "0000"))
 
     def test_pool(self):
-        self.assertEqual(len(m.POOL), 29)
-        for h in ["Miya", "Hanabi", "Ling Miya", "Hanabi Lancelot"]:
+        self.assertEqual(len(m.POOL), 28)
+        for h in ["Lesley", "Miya", "Hanabi", "Ling Miya", "Hanabi Lancelot"]:
             self.assertIsNone(m.hero(h + " MLBB"))
         with patch.object(r, "ACTIVE", True):
             self.assertEqual(m.streak("Double Kill"), 2)
@@ -234,7 +234,7 @@ class Queue(unittest.TestCase):
     def test_rotation(self):
         for i in range(90):
             self.assertIn(m.pick_hero(self.db, i), m.POOL)
-        for h in ["Miya", "Hanabi", "Ling"]:
+        for h in ["Lesley", "Miya", "Hanabi", "Ling"]:
             self.db.execute("insert into ml_heroes values(?,?)", (h, h))
             self.db.execute(
                 "insert into jobs(id,platform,url,state) values(?,'YouTube',?,'ready')",
@@ -444,8 +444,21 @@ class Queue(unittest.TestCase):
         self.assertEqual(at(17, 55), "editor")
         self.assertEqual(at(0, 0), "video")
 
-    def test_correct(self):
+    def test_strict_pool_and_tier(self):
+        self.assertEqual(list(m.fights([(10, 2), (30, 2), (34, 3)])), [(34, 3)])
         self.put("a", "Lesley", "review")
+        self.put("b", "Ling", "review")
+        self.put("c", "Ling", "ready")
+        self.db.execute("update ml_selection set tier=2 where uid in ('b','c')")
+        self.db.commit()
+        self.assertIsNone(r.choose(self.db))
+        self.assertFalse(r.send_review(self.db, bot.api, 123, batch=True))
+        self.assertEqual(r.decide(self.db, "kda:2:b"), "Недоступно")
+        r.init(self.db)
+        self.assertEqual(r.count(self.db, "filtered"), 3)
+
+    def test_correct(self):
+        self.put("a", "Ling", "review")
         self.db.execute("insert into ml_shown values('a',1,99)")
         self.db.commit()
         self.assertIn("Уже", r.decide(self.db, "kda:4:a", 98))

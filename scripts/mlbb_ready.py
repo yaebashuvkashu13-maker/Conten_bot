@@ -51,6 +51,17 @@ def init(db):
       source TEXT,event REAL,tier INTEGER,details TEXT,PRIMARY KEY(source,event));
     CREATE TABLE IF NOT EXISTS ml_reserve_day(day TEXT PRIMARY KEY, ready INTEGER,target INTEGER);
     """)
+    filter_queue(db)
+
+
+def filter_queue(db):
+    with db:
+        db.execute(
+            "UPDATE ml_selection SET state='filtered' WHERE state IN ('ready','review','recut') AND (tier NOT BETWEEN 3 AND 5 OR hero NOT IN ("
+            + ",".join("?" for _ in HEROES)
+            + "))",
+            HEROES,
+        )
 
 
 def files(uid):
@@ -130,7 +141,7 @@ def choose(db):
     ]
     rows = db.execute(
         """SELECT uid,source,hero,start,end,tier,score,reason FROM ml_selection
-      WHERE state='ready' AND source NOT IN (SELECT source FROM holds)
+      WHERE state='ready' AND tier BETWEEN 3 AND 5 AND source NOT IN (SELECT source FROM holds)
       AND source NOT IN (SELECT source FROM rejected_recordings)
       AND source IN (SELECT id FROM ml_dates WHERE uploaded>='20260101')
       ORDER BY created"""
@@ -228,7 +239,7 @@ def prepare(
     ROOT.mkdir(exist_ok=True)
     added = 0
     for event, tier in fights(banners(path, offset, span, pulse)):
-        if not start <= event < stop:
+        if not 3 <= tier <= 5 or not start <= event < stop:
             continue
         if not room() or count(db) >= CFG["capacity"]:
             stop = event
@@ -387,7 +398,7 @@ def send_review(db, api, owner, *, batch=False):
             )
         ]
         rows = db.execute(
-            """SELECT uid,hero,tier,reason,score FROM ml_selection WHERE state='review'
+            """SELECT uid,hero,tier,reason,score FROM ml_selection WHERE state='review' AND tier BETWEEN 3 AND 5
             AND uid NOT IN (SELECT uid FROM ml_shown)
             AND source NOT IN (SELECT source FROM holds)
             AND source NOT IN (SELECT source FROM rejected_recordings)
@@ -442,7 +453,7 @@ def review_markup(uid):
 
     return {
         "inline_keyboard": [
-            row([("2", "2️⃣ Double Kill"), ("3", "3️⃣ Triple Kill")]),
+            row([("3", "3️⃣ Triple Kill")]),
             row([("4", "4️⃣ Maniac"), ("5", "5️⃣ Savage")]),
             row([("yes", "✅ Подтверждаю"), ("no", "❌ Отклонить")]),
             row([("cut", "✂️ Перемонтировать")]),
@@ -455,19 +466,21 @@ def decide(db, data, mid=None):
     if (
         len(parts) != 3
         or parts[0] != "kda"
-        or parts[1] not in ("yes", "no", "cut", "2", "3", "4", "5")
+        or parts[1] not in ("yes", "no", "cut", "3", "4", "5")
     ):
         return "Недоступно"
     _, action, uid = parts
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
-            "SELECT tier,score,reason,msg FROM ml_selection LEFT JOIN ml_shown USING(uid) WHERE uid=? AND state='review'",
+            "SELECT tier,score,reason,msg,hero FROM ml_selection LEFT JOIN ml_shown USING(uid) WHERE uid=? AND state='review'",
             (uid,),
         ).fetchone()
         if not row or (mid is not None and mid != row[3]):
             return "Уже обработано или идёт перемонтаж"
-        old, points, reason, msg = row
+        old, points, reason, msg, hero = row
+        if hero not in HEROES or not 3 <= old <= 5:
+            return "Вне отбора"
         if action in ("cut", "no"):
             if action == "cut" and not msg:
                 return "Нет сообщения"
@@ -639,11 +652,11 @@ def deliver(db, bot, owner):
         return False
     row = db.execute(
         """SELECT uid,source,hero,start,end,tier,score,reason,msg FROM ml_selection JOIN ml_shown USING(uid)
-       WHERE state='ready' AND msg IS NOT NULL AND source NOT IN (SELECT source FROM rejected_recordings)
+       WHERE state='ready' AND tier BETWEEN 3 AND 5 AND msg IS NOT NULL AND source NOT IN (SELECT source FROM rejected_recordings)
        AND source NOT IN (SELECT source FROM holds) ORDER BY stamp LIMIT 1"""
     ).fetchone()
     existing = None
-    if row:
+    if row and row[2] in HEROES:
         existing = row[-1]
         row = row[:-1]
     else:
