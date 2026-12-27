@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: fc7b23ff938a207e3be611ad7dc2c6d3a5e5e93f
+          ref: cee7bfc5838bd577ca35b52a2ea927879b1308f4
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -44,7 +44,7 @@ jobs:
           remote "cd $dir && bash -se" <<'UP'
           set -eu
           cd ..
-          test "$(sha256sum paper.py |cut -d' ' -f1)" = a5a40d1bb5dbe8a46461be8f6580c6912c3a669d69d9643ed5054807ee416d0e
+          test "$(sha256sum paper.py |cut -d' ' -f1)" = 70e3493bce15a9f526e6b0588b5e749b139f4a0ea98faadb1837e426845efcdc
           dir=$OLDPWD
           mkdir "$dir/old"
           cp paper.py test_paper.py "$dir/old/"
@@ -60,7 +60,5 @@ jobs:
           import sqlite3,time,json
           db=sqlite3.connect('file:paper.db?mode=ro',uri=True)
           print("::notice::Market lag trades",db.execute('select round(?-max(t)),(select count(*) from trades) from quotes',(time.time(),)).fetchone())
-          s=json.loads(db.execute("select state from models where name='Тренд'").fetchone()[0])
-          print("::notice::Market limits_clear side",s['cash']>max(9500,s['opening']-100),s['side'])
           PY
           UP
