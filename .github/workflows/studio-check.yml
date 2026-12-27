@@ -1,8 +1,9 @@
-name: MLBB trial with rollback
+name: TikTok Studio availability
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -15,7 +16,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 1751f2f9b29445c2089d20ce4e9a255182dde9dc
+          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -39,21 +40,22 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'UP' | while read -r line;do case "$line" in Studio*) echo "::notice::$line";; esac;done
-          cd /var/lib/metro-bot
-          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p WorkingDirectory=/var/lib/metro-bot -p EnvironmentFile=/etc/metro-bot.env -E HIGHLIGHT_GAME=mlbb -E PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -u - <<'POST'
-          import sqlite3,os,time,mlbb_ready as r,pubg_auto as bot
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          assert db.execute("SELECT COUNT(*) FROM ml_corrections").fetchone()
-          print("Studio status",db.execute("select role,case when note like '%ошибка%' then substr(note,1,55) else 'ok' end from activity").fetchall())
-          print("Studio titles",db.execute("select count(*),max(points) from ml_title_scores").fetchone())
-          import mlbb_mode as m,re
-          try:
-              with m.YoutubeDL(dict(quiet=True,no_warnings=True,noplaylist=True,socket_timeout=10,retries=0,extractor_retries=0)) as y:
-                  info=y.extract_info("https://www.youtube.com/watch?v=vc7lMgmBhng",download=False,process=False)
-              print("Studio example",re.sub(r"[^\w +⭐★-]"," ",info["title"])[:155],m.title_score(info["title"]),bool(m.eligible(info)),m.recent(info))
-          except Exception as e:
-              print("Studio example unavailable",type(e).__name__)
-          POST
-          journalctl -u metro --since '10 minutes ago' --no-pager | grep -oE 'Stage search failed [a-zA-Z]+' | sort | uniq -c | sed 's/^/Studio /'
-          UP
+          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
+          cd /tmp
+          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              browser=p.firefox.launch(headless=True)
+              page=browser.new_page(locale='en-US')
+              try:
+                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
+                  page.wait_for_timeout(8000)
+                  body=page.locator("body").inner_text().lower()
+                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
+                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
+                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
+              finally:
+                  browser.close()
+          PY
+          PROVISION
