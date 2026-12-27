@@ -78,6 +78,9 @@ def connect():
                 "INSERT OR IGNORE INTO clips(id,source) VALUES(1000000000,'mlbb-reserved')"
             )
     pipeline.init(db)
+    if pipeline.MLBB:
+        import mlbb_trim
+        mlbb_trim.init(db)
     return db
 
 
@@ -190,6 +193,8 @@ def poll(owner):
                     more_videos(db,owner)
                     continue
                 if pipeline.MLBB and owner>0 and pipeline.mlbb_mode.ready.ACTIVE:
+                    import mlbb_trim
+                    if mlbb_trim.handle(db,sys.modules[__name__],update,owner):continue
                     query=update.get("callback_query",{})
                     origin=query.get("message",msg)
                     if origin.get("chat",{}).get("id")==owner== (query or msg).get("from",{}).get("id"):
@@ -766,6 +771,7 @@ def reel_action(db,q,owner):
     if not m or owner<=0 or q["from"]["id"]!=owner or msg["chat"]["id"]!=owner:
         return "Недоступно"
     action,k=m.groups()
+    if db.execute("SELECT 1 FROM reels WHERE id=? AND state='editing'",(k,)).fetchone():return "Идёт монтаж"
     if action=="download":
         if not db.execute("SELECT 1 FROM reels WHERE id=? AND msg=?", (k,msg["message_id"])).fetchone():
             return "Видео не найдено"

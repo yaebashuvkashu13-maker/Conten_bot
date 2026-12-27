@@ -205,6 +205,9 @@ def run_stage(role, db, bot, normal):
             )
         except BlockingIOError:
             return 10, "смена задач"
+        if role=="analysis":
+            import mlbb_trim, os
+            if mlbb_trim.process(db,bot,int(os.environ["OWNER_ID"])):return 1,"ручной монтаж"
         if role=="analysis" and ready.count(db,"recut"):
             import os
             ready.recut(db,bot,int(os.environ["OWNER_ID"]))
