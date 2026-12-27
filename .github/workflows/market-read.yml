@@ -3,13 +3,17 @@ on:
   push:
     branches: [market-read-check]
     paths: [.github/workflows/market-read.yml]
-permissions: {}
+permissions: {contents: read}
 jobs:
   quotes:
     if: github.actor == github.repository_owner
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: fc7b23ff938a207e3be611ad7dc2c6d3a5e5e93f
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -33,17 +37,30 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'UP'
-          set -e
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper paper.py test_paper.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          cd ..
+          test "$(sha256sum paper.py |cut -d' ' -f1)" = a5a40d1bb5dbe8a46461be8f6580c6912c3a669d69d9643ed5054807ee416d0e
+          dir=$OLDPWD
+          mkdir "$dir/old"
+          cp paper.py test_paper.py "$dir/old/"
+          trap 'cp "$dir"/old/*.py .; systemctl restart arvi-paper' ERR
+          install -m644 "$dir"/*.py .
+          python3 -B -m unittest
+          systemctl restart arvi-paper
+          sleep 14
+          systemctl is-active --quiet arvi-paper
+          trap - ERR
           cd /var/lib/arvi-paper
-          echo "::notice::Market $(systemctl is-active arvi-paper)"
           python3 - <<'PY'
           import sqlite3,time,json
-          d=sqlite3.connect("file:paper.db?mode=ro",uri=True)
-          print("::notice::Market",d.execute("select datetime('now','+3 hours'),count(*),round(?-max(t)),datetime(min(t),'unixepoch','+3 hours'),round(avg((ask/bid-1)*100),5) from quotes",(time.time(),)).fetchone())
-          print("::notice::Market",d.execute("select name,count(*),sum(pnl>0),round(sum(pnl),2),sum(reason='gap'),datetime(max(end),'unixepoch','+3 hours') from trades group by name").fetchall())
-          for name,state in d.execute('select name,state from models'):
-              s=json.loads(state)
-              print("::notice::Market",name,s['side'],s['losses'],d.execute('select day,round(equity,2),round(dd,2) from marks where name=? order by day desc limit 1',(name,)).fetchone())
+          db=sqlite3.connect('file:paper.db?mode=ro',uri=True)
+          print("::notice::Market lag trades",db.execute('select round(?-max(t)),(select count(*) from trades) from quotes',(time.time(),)).fetchone())
+          s=json.loads(db.execute("select state from models where name='Тренд'").fetchone()[0])
+          print("::notice::Market limits_clear side",s['cash']>max(9500,s['opening']-100),s['side'])
           PY
           UP
