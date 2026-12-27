@@ -205,3 +205,58 @@ class PatchNotes(unittest.TestCase):
         self.assertEqual(tr.patch_layout(a), (178, 72, 1006, 648, 1246))
         self.assertIsNone(tr.patch_filter(None, [a, a, 255 - a]))
         self.assertIsNone(tr.patch_labels(["Another title"], ["one", "two"]))
+
+
+class Instagram(unittest.TestCase):
+    def test_links(self):
+        for kind in ("p", "reel", "reels"):
+            self.assertEqual(
+                tr.instagram_link(f"https://instagram.com/{kind}/A_b-123/?igsh=abc"),
+                "https://www.instagram.com/"
+                + ("p" if kind == "p" else "reel")
+                + "/A_b-123/",
+            )
+        for bad in [
+            "https://instagram.com.bad.com/reel/Abcdef",
+            "https://www.instagram.com/reel/../",
+            "https://instagram.com/username/",
+        ]:
+            self.assertIsNone(tr.instagram_link(bad))
+
+    def test_queue(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("create table cursor_state(offset integer)")
+        tr.init(db)
+        m = {
+            "from": {"id": 1},
+            "chat": {"id": 1},
+            "message_id": 44,
+            "text": "https://www.instagram.com/reel/Abc123/?igsh=private",
+        }
+        u = dict(update_id=3, message=m)
+        self.assertFalse(tr.handle(db, Mock(), u, 2))
+        self.assertTrue(tr.handle(db, Mock(), u, 1))
+        m["message_id"] = 45
+        tr.handle(db, Mock(), u, 1)
+        self.assertEqual(
+            db.execute("select state,fid from translations").fetchall(),
+            [("queued", "ig:https://www.instagram.com/reel/Abc123/")],
+        )
+
+    def test_media(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as d, patch.object(
+            tr, "direct_media", return_value="https://invalid.com/video"
+        ), patch.object(
+            tr, "reserve_media", return_value="https://s.cdninstagram.com/video"
+        ), patch.object(
+            tr.requests, "get"
+        ) as get:
+            r = get.return_value.__enter__.return_value
+            r.status_code = 200
+            r.iter_content.return_value = [b"0000ftypisom"]
+            p = Path(d) / "test"
+            tr.instagram_download("https://www.instagram.com/reel/Abc123/", p)
+            self.assertEqual(p.read_bytes(), b"0000ftypisom")
+            self.assertEqual(get.call_count, 1)

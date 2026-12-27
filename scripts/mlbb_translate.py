@@ -30,6 +30,113 @@ def init(db):
         )
 
 
+IG = re.compile(
+    r"https?://(?:(?:www|m)\.)?instagram\.com/(?:[A-Za-z0-9._]{1,30}/)?(reel|reels|p|tv)/([A-Za-z0-9_-]{5,32})/?(?:[?#][^\s]*)?",
+    re.I,
+)
+
+
+def instagram_link(text):
+    match = IG.fullmatch(text.strip())
+    if not match:
+        return None
+    kind = "reel" if match[1].lower().startswith("reel") else "p"
+    return f"https://www.instagram.com/{kind}/{match[2]}/"
+
+
+def direct_media(url):
+    from yt_dlp import YoutubeDL
+
+    with YoutubeDL(
+        dict(
+            quiet=True,
+            no_warnings=True,
+            skip_download=True,
+            socket_timeout=8,
+            retries=0,
+            extractor_retries=0,
+            playlistend=5,
+        )
+    ) as yt:
+        info = yt.extract_info(url, download=False)
+        for item in info.get("entries") or [info]:
+            if not item:
+                continue
+            for fmt in reversed(item.get("formats") or [item]):
+                if (
+                    fmt.get("acodec") != "none"
+                    and fmt.get("vcodec") != "none"
+                    and fmt.get("url")
+                ):
+                    return fmt["url"]
+
+
+def reserve_media(url):
+    import mlbb_news as news
+
+    config = json.loads(news.CONFIG.read_text())
+    plan = news.apify(config, "users/me")["data"]["plan"]
+    usage = news.apify(config, "users/me/limits")["data"]
+    available = min(
+        float(plan["monthlyUsageCreditsUsd"]),
+        float(usage["limits"]["maxMonthlyUsageUsd"]),
+    ) - float(usage["current"]["monthlyUsageUsd"])
+    if float(plan["monthlyBasePriceUsd"]) != 0 or not available >= 0.20:
+        raise Problem(
+            "Прямое скачивание не удалось, бесплатный лимит сервиса недоступен. Пришли MP4."
+        )
+    rows = news.apify(
+        config,
+        "acts/apify~instagram-scraper/run-sync-get-dataset-items",
+        params={"maxTotalChargeUsd": "0.05", "timeout": 120, "limit": 1},
+        json={"directUrls": [url], "resultsType": "posts", "resultsLimit": 1},
+    )
+    code = url.split("/")[-2]
+    for row in rows:
+        if row.get("shortCode") != code:
+            continue
+        for post in [row] + (row.get("childPosts") or []):
+            if post.get("videoUrl"):
+                return post["videoUrl"]
+    raise Problem("Видео не найдено. Проверь публичную ссылку или пришли файл MP4.")
+
+
+def instagram_download(url, src):
+    import mlbb_news as news
+
+    if instagram_link(url) != url:
+        raise Problem("Пришли прямую ссылку на Reel или пост.")
+    for provider in (direct_media, reserve_media):
+        try:
+            media = provider(url)
+            if not news.VIDEO_URL.fullmatch(media or ""):
+                continue
+            deadline = time.monotonic() + 80
+            with requests.get(
+                media, stream=True, allow_redirects=False, timeout=(6, 15)
+            ) as r, src.open("wb") as file:
+                if r.status_code != 200:
+                    continue
+                for chunk in r.iter_content(262144):
+                    if file.tell() + len(chunk) > 100_000_000:
+                        raise Problem("Видео больше 100 МБ. Пришли короткий фрагмент.")
+                    if time.monotonic() > deadline:
+                        raise TimeoutError()
+                    file.write(chunk)
+            with src.open("rb") as file:
+                if b"ftyp" in file.read(64):
+                    return
+        except Problem:
+            raise
+        except Exception as exc:
+            logging.warning(
+                "IG translation %s %s", provider.__name__, type(exc).__name__
+            )
+    raise Problem(
+        "Instagram не отдал видео. Проверь доступность ролика или пришли MP4."
+    )
+
+
 def handle(db, api, u, owner):
     q = u.get("callback_query", {})
     m = q.get("message") or u.get("message", {})
@@ -39,6 +146,37 @@ def handle(db, api, u, owner):
         or (q or m).get("from", {}).get("id") != owner
     ):
         return False
+    if not q:
+        raw = m.get("text", "").strip()
+        url = instagram_link(raw)
+        if url or re.match(r"https?://(?:(?:www|m)\.)?instagram\.com/", raw, re.I):
+            with db:
+                db.execute("UPDATE cursor_state SET offset=?", (u["update_id"] + 1,))
+                if url:
+                    fid = "ig:" + url
+                    duplicate = db.execute(
+                        "select 1 from translations where fid=? and state in ('queued','working')",
+                        (fid,),
+                    ).fetchone()
+                    if not duplicate:
+                        db.execute(
+                            "INSERT OR IGNORE INTO translations VALUES(?,?,'queued',?)",
+                            (m["message_id"], fid, time.time()),
+                        )
+                    text = (
+                        "Этот ролик уже в очереди."
+                        if duplicate
+                        else "Перевожу надписи из Instagram. Пришлю видео сюда без публикации."
+                    )
+                else:
+                    text = "Пришли отдельным сообщением прямую ссылку на публичный Reel или пост с видео."
+            api(
+                "sendMessage",
+                json=dict(
+                    chat_id=owner, text=text, reply_to_message_id=m["message_id"]
+                ),
+            )
+            return True
     match = re.fullmatch(r"ru(?:video|image):(\d+)", q.get("data", ""))
     v = m.get("video") or m.get("document") or {}
     if m.get("caption", "").lstrip().startswith("/"):
@@ -582,21 +720,25 @@ def process(db, bot, owner):
             raise Problem("Недостаточно места для перевода.")
         image = fid.startswith("img:")
         fid = fid.removeprefix("img:")
-        path = bot.api("getFile", json={"file_id": fid})["file_path"]
+        ig = fid.startswith("ig:")
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
             src = folder / ("source.img" if image else "source.mp4")
-            with requests.get(
-                f"https://api.telegram.org/file/bot{os.environ['BOT_TOKEN']}/{path}",
-                stream=True,
-                timeout=45,
-                allow_redirects=False,
-            ) as resp, src.open("wb") as file:
-                resp.raise_for_status()
-                for chunk in resp.iter_content(65536):
-                    if file.tell() + len(chunk) > LIMIT:
-                        raise Problem("Пришли файл до 20 МБ.")
-                    file.write(chunk)
+            if ig:
+                instagram_download(fid[3:], src)
+            else:
+                path = bot.api("getFile", json={"file_id": fid})["file_path"]
+                with requests.get(
+                    f"https://api.telegram.org/file/bot{os.environ['BOT_TOKEN']}/{path}",
+                    stream=True,
+                    timeout=45,
+                    allow_redirects=False,
+                ) as resp, src.open("wb") as file:
+                    resp.raise_for_status()
+                    for chunk in resp.iter_content(65536):
+                        if file.tell() + len(chunk) > LIMIT:
+                            raise Problem("Пришли файл до 20 МБ.")
+                        file.write(chunk)
             if image:
                 out = picture(folder)
                 with out.open("rb") as f:
