@@ -38,11 +38,16 @@ def ask(prompt, images=None):
         think=False,
         keep_alive=0,
         options=dict(
-            num_thread=2, num_ctx=4096, num_predict=48 if images else 110, temperature=0
+            num_thread=2,
+            num_ctx=4096,
+            num_predict=224 if images else 170,
+            temperature=0,
         ),
     )
     if images:
-        payload["images"] = images
+        payload["messages"] = [
+            dict(role="user", content=payload.pop("prompt"), images=images)
+        ]
         payload["format"] = {
             "type": "object",
             "properties": {
@@ -55,13 +60,15 @@ def ask(prompt, images=None):
     with requests.Session() as session:
         session.trust_env = False
         response = session.post(
-            "http://127.0.0.1:11439/api/generate",
+            "http://127.0.0.1:11439/api/" + ("chat" if images else "generate"),
             json=payload,
             timeout=(3, 390),
             allow_redirects=False,
         )
         response.raise_for_status()
         result = response.json()
+    if images:
+        result["response"] = result.get("message", {}).get("content", "")
     if not result.get("done") or not result.get("response", "").strip():
         raise ValueError("Incomplete local response")
     if images:
@@ -121,10 +128,23 @@ def cycle(db):
         """SELECT uid,end-start FROM ml_selection WHERE state='review'
         AND uid NOT IN (SELECT ref FROM ml_ai WHERE kind='video') ORDER BY tier DESC,created LIMIT 1"""
     ).fetchone()
+    if db.execute(
+        "SELECT 1 FROM ml_ai WHERE kind='video' AND stamp>? AND answer LIKE 'Нет ответа%'",
+        (now - 3600,),
+    ).fetchone():
+        row = None
     if row:
         ref, duration = row
         kind = "video"
-        answer = visual(ready.files(ref)[0], duration)
+        try:
+            answer = visual(ready.files(ref)[0], duration)
+        except (
+            ValueError,
+            KeyError,
+            requests.RequestException,
+            subprocess.SubprocessError,
+        ):
+            answer = "Нет ответа модели. Проверь начало и конец вручную."
     elif Path("news.sqlite3").is_file():
         news = sqlite3.connect("file:news.sqlite3?mode=ro", uri=True)
         try:
