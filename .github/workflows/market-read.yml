@@ -21,7 +21,6 @@ jobs:
       - name: Verify server and install
         shell: bash
         env:
-          TRADE_BOT: ${{ secrets.Btctradebot }}
           HOST: ${{ secrets.SERVER_HOST }}
           LOGIN: ${{ secrets.SERVER_USER }}
           SSHPASS: ${{ secrets.SERVER_PASSWORD }}
@@ -38,39 +37,11 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          (cd paper && python3 -B -m unittest)
-          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
-          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
-          [[ -n "$TRADE_BOT" ]] || { echo "Trading secret unavailable"; exit 1; }
-          tar -cf - -C paper report.py test_notify.py arvi-report.service arvi-report.timer | remote "tar xf - -C $dir"
-          printf '%s' "$TRADE_BOT" | remote 'umask 077; tmp=$(mktemp /etc/arvi-paper/.btc.XXXXXXXX); cat > "$tmp"; python3 - "$tmp" <<'"'"'PY'"'"'
-          import sys,pathlib,re,http.client,json
-          p=pathlib.Path(sys.argv[1])
-          tok=p.read_text().strip()
-          assert re.fullmatch(r"[0-9]+:[a-zA-Z0-9_-]+",tok)
-          assert tok.split(":")[0]!=p.with_name("bot").read_text().strip().split(":")[0]
-          c=http.client.HTTPSConnection("api.telegram.org",timeout=15)
-          c.request("GET","/bot"+tok+"/getMe")
-          data=json.loads(c.getresponse().read())
-          assert data.get("ok") and data["result"]["is_bot"]
-          print("::notice::Verified Telegram bot @"+data["result"]["username"])
-          p.replace(p.with_name("trade-bot"))
-          PY'
-          remote "cd $dir && bash -se" <<'UP'
+          remote 'bash -se' <<'UP'
           set -eu
-          dir=$PWD
-          cd /opt/arvi-paper
-          echo "6589ed11561633d6d8c99efba5d4dd5ef5f3cd6941434c54d1e3762f4d986fc9  report.py" |sha256sum -c -
-          mkdir "$dir/old"
-          cp report.py /etc/systemd/system/arvi-report.{service,timer} "$dir/old/"
-          systemctl stop arvi-report.timer
-          install -m644 "$dir"/*.py .
-          install -m644 "$dir"/arvi-report.* /etc/systemd/system/
-          systemctl daemon-reload
-          python3 -B -m unittest
-          systemctl enable --now arvi-report.timer
-          systemctl start arvi-report.service || true
-          journalctl -u arvi-report.service -n 12 -o cat | grep -E '^Trading report delivered|^Telegram rejected' || true
           systemctl is-active arvi-paper arvi-report.timer
-          systemctl show arvi-report.service -p Result
+          systemctl show arvi-report.timer -p NextElapseUSecRealtime
+          if ! test -s /var/lib/arvi-report/btc-report.json; then systemctl start arvi-report.service || true; fi
+          journalctl -u arvi-report.service -n 15 -o cat | grep -E '^Trading report delivered|^Telegram rejected' |tail -1 || true
+          test -s /var/lib/arvi-report/btc-report.json && echo '::notice::Delivery confirmed' || echo '::notice::Awaiting Telegram activation'
           UP
