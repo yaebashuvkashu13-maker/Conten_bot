@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: d6cc1948fe7f2e7de24c46d9a5f3dc2f21d9f073
+          ref: 0b7a556f2b7c85973561786b09470e9519a20e6d
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -53,7 +53,7 @@ jobs:
           echo "d164837a63e6623b516c41cfa56ce8e425b7ed286589264b92e0765968747869  mlbb_translate.py" |sha256sum -c -
           cd -
           test -r /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
-          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$PWD" -p PrivateTmp=yes --setenv=PYTHONPATH="$PWD/scripts" "$py" -B - <<'PY'
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$PWD" -p PrivateTmp=yes --setenv=OMP_THREAD_LIMIT=1 --setenv=PYTHONPATH="$PWD/scripts" "$py" -B - <<'PY'
           import sqlite3,os,tempfile,requests,subprocess,json,sys
           from pathlib import Path
           import mlbb_translate as tr
