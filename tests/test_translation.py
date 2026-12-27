@@ -93,3 +93,84 @@ class Translation(unittest.TestCase):
                 "Translated",
                 next(d.glob("caption*.txt")).read_text().replace("\n", " "),
             )
+
+
+class Pictures(unittest.TestCase):
+    def test_photo_and_file(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("create table cursor_state(offset integer)")
+        tr.init(db)
+        api = Mock()
+        m = {
+            "from": {"id": 1},
+            "chat": {"id": 1},
+            "message_id": 44,
+            "photo": [
+                dict(file_id="big", width=100, height=100),
+                dict(file_id="tiny", width=2, height=2),
+            ],
+        }
+        u = dict(update_id=3, message=m)
+        self.assertFalse(tr.handle(db, api, u, 2))
+        m["caption"] = "/mvp 1"
+        self.assertFalse(tr.handle(db, api, u, 1))
+        m.pop("caption")
+        self.assertTrue(tr.handle(db, api, u, 1))
+        self.assertEqual(
+            api.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"][0][0][
+                "callback_data"
+            ],
+            "ruimage:44",
+        )
+        m.pop("photo")
+        m.update(message_id=45, document=dict(file_id="png", mime_type="image/png"))
+        self.assertTrue(tr.handle(db, api, u, 1))
+        self.assertEqual(
+            db.execute("select fid from translations order by msg").fetchall(),
+            [("img:big",), ("img:png",)],
+        )
+
+    @unittest.skipUnless(os.getenv("TEST_IMG"), "Server OCR and translation")
+    def test_real_picture(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=blue:s=800x400",
+                    "-vf",
+                    f"drawtext=fontfile={tr.FONT}:text='New hero abilities':fontsize=52:fontcolor=white:x=90:y=140",
+                    "-frames:v",
+                    "1",
+                    "-threads",
+                    "1",
+                    str(d / "test.png"),
+                ],
+                check=True,
+            )
+            (d / "test.png").rename(d / "source.img")
+            out = tr.picture(d)
+            self.assertEqual(out.read_bytes()[:4], b"\x89PNG")
+            self.assertEqual(
+                subprocess.check_output(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=width,height",
+                        "-of",
+                        "csv=p=0",
+                        str(out),
+                    ]
+                ).strip(),
+                b"800,400",
+            )
+            print("Picture", json.loads((d / "labels.json").read_text())[0][1])

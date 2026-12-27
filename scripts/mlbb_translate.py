@@ -1,5 +1,6 @@
 """Private Telegram video previews. No social publishing or shell expansion."""
 
+import sys
 import json, logging, os, re, shutil, subprocess, tempfile, time, textwrap
 from pathlib import Path
 from difflib import SequenceMatcher
@@ -38,12 +39,23 @@ def handle(db, api, u, owner):
         or (q or m).get("from", {}).get("id") != owner
     ):
         return False
-    match = re.fullmatch(r"ruvideo:(\d+)", q.get("data", ""))
+    match = re.fullmatch(r"ru(?:video|image):(\d+)", q.get("data", ""))
     v = m.get("video") or m.get("document") or {}
+    if m.get("caption", "").lstrip().startswith("/"):
+        return False
+    if m.get("photo"):
+        v = max(m["photo"], key=lambda a: a.get("width", 0) * a.get("height", 0))
+    image = bool(m.get("photo")) or v.get("mime_type") in (
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+    )
     if q and not match:
         return False
-    if not match and not (
-        v and (m.get("video") or v.get("mime_type", "").startswith("video/"))
+    if (
+        not match
+        and not image
+        and not (v and (m.get("video") or v.get("mime_type", "").startswith("video/")))
     ):
         return False
     with db:
@@ -57,7 +69,11 @@ def handle(db, api, u, owner):
         elif v.get("file_size", 0) <= LIMIT:
             db.execute(
                 "INSERT OR IGNORE INTO translations VALUES(?,?,'new',?)",
-                (m["message_id"], v["file_id"], time.time()),
+                (
+                    m["message_id"],
+                    ("img:" if image else "") + v["file_id"],
+                    time.time(),
+                ),
             )
     if match:
         api(
@@ -70,7 +86,27 @@ def handle(db, api, u, owner):
     else:
         body = dict(chat_id=owner, reply_to_message_id=m["message_id"])
         if v.get("file_size", 0) > LIMIT:
-            body.update(text="Пришли видео до 20 МБ и до 2 минут.")
+            body.update(
+                text=(
+                    "Пришли картинку до 20 МБ."
+                    if image
+                    else "Пришли видео до 20 МБ и до 2 минут."
+                )
+            )
+        elif image:
+            body.update(
+                text="Перевести надписи на русский? Пришлю результат файлом в этот чат без публикации.",
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            dict(
+                                text="🌐 Перевести картинку",
+                                callback_data=f'ruimage:{m["message_id"]}',
+                            )
+                        ]
+                    ]
+                },
+            )
         else:
             body.update(
                 text="Перевести надписи на русский? До 2 минут. Звук сохранится. Без публикации.",
@@ -359,10 +395,12 @@ def process(db, bot, owner):
     try:
         if shutil.disk_usage(".").free < 6 * 1024**3:
             raise Problem("Недостаточно места для перевода.")
+        image = fid.startswith("img:")
+        fid = fid.removeprefix("img:")
         path = bot.api("getFile", json={"file_id": fid})["file_path"]
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp).resolve()
-            src = folder / "source.mp4"
+            src = folder / ("source.img" if image else "source.mp4")
             with requests.get(
                 f"https://api.telegram.org/file/bot{os.environ['BOT_TOKEN']}/{path}",
                 stream=True,
@@ -372,19 +410,31 @@ def process(db, bot, owner):
                 resp.raise_for_status()
                 for chunk in resp.iter_content(65536):
                     if file.tell() + len(chunk) > LIMIT:
-                        raise Problem("Пришли видео до 20 МБ.")
+                        raise Problem("Пришли файл до 20 МБ.")
                     file.write(chunk)
-            out = convert(folder, src)
-            with out.open("rb") as f:
-                bot.api(
-                    "sendVideo",
-                    data=dict(
-                        chat_id=owner,
-                        caption="Перевод надписей · проверь текст перед публикацией",
-                        supports_streaming="true",
-                    ),
-                    files={"video": ("ru.mp4", f, "video/mp4")},
-                )
+            if image:
+                out = picture(folder)
+                with out.open("rb") as f:
+                    bot.api(
+                        "sendDocument",
+                        data=dict(
+                            chat_id=owner,
+                            caption="Перевод надписей · проверь перед публикацией",
+                        ),
+                        files={"document": ("ru.png", f, "image/png")},
+                    )
+            else:
+                out = convert(folder, src)
+                with out.open("rb") as f:
+                    bot.api(
+                        "sendVideo",
+                        data=dict(
+                            chat_id=owner,
+                            caption="Перевод надписей · проверь текст перед публикацией",
+                            supports_streaming="true",
+                        ),
+                        files={"video": ("ru.mp4", f, "video/mp4")},
+                    )
         state = "done"
     except Exception as e:
         logging.warning("MLBB translation %s", type(e).__name__)
@@ -397,7 +447,7 @@ def process(db, bot, owner):
                     text=(
                         str(e)
                         if isinstance(e, Problem)
-                        else "Перевод не завершён. Попробуй ещё раз с коротким MP4."
+                        else "Перевод не завершён. Попробуй ещё раз или пришли другой файл."
                     ),
                 ),
             )
@@ -408,5 +458,111 @@ def process(db, bot, owner):
     return True
 
 
+def image_job(mode):
+    from PIL import Image, ImageOps, ImageDraw, ImageFont
+
+    with Image.open("source.img", formats=["JPEG", "PNG", "WEBP"]) as src:
+        if src.width * src.height > 16000000 or getattr(src, "is_animated", False):
+            raise ValueError("unsupported size or animation")
+        im = ImageOps.exif_transpose(src).convert("RGBA")
+    if mode == "read":
+        import numpy as np
+        from rapidocr import RapidOCR
+
+        w, h = im.size
+        im.thumbnail((1800, 1800))
+        result = RapidOCR()(np.asarray(im.convert("RGB"))[:, :, ::-1].copy())
+        boxes = []
+        if result.txts:
+            for pts, txt, score in zip(result.boxes, result.txts, result.scores):
+                if (
+                    score < 0.65
+                    or len(txt) > 220
+                    or not re.search(r"[a-zA-Z]{2}|[一-鿿ぁ-ヿ가-힣]", txt)
+                ):
+                    continue
+                x, y = pts[:, 0] * w / im.width, pts[:, 1] * h / im.height
+                rect = [
+                    max(0, int(x.min())),
+                    max(0, int(y.min())),
+                    min(w - 1, int(x.max())),
+                    min(h - 1, int(y.max())),
+                ]
+                if rect[2] - rect[0] >= 20 and rect[3] - rect[1] >= 9:
+                    boxes.append([rect, txt])
+        Path("boxes.json").write_text(json.dumps(boxes))
+        return
+    draw = ImageDraw.Draw(im)
+    for (x, y, r, b), line in json.loads(Path("labels.json").read_text()):
+        if not line:
+            continue
+        w, h = r - x, b - y
+        for size in range(min(160, h), 4, -1):
+            font = ImageFont.truetype(FONT, size)
+            rows = textwrap.wrap(line, max(2, int((w - 2) / (size * 0.65))))
+            text = "\n".join(rows)
+            a, c, d, e = draw.multiline_textbbox(
+                (0, 0), text, font=font, spacing=1, align="center"
+            )
+            if d - a <= w - 2 and e - c <= h - 1:
+                break
+        else:
+            continue
+        draw.rectangle((x, y, r, b), fill="#131a27")
+        draw.multiline_text(
+            (x + (w - d + a) / 2 - a, y + (h - e + c) / 2 - c),
+            text,
+            font=font,
+            fill="white",
+            spacing=1,
+            align="center",
+        )
+        Path("painted").touch()
+    if Path("painted").exists():
+        im.save("ru.png")
+
+
+def picture(folder):
+    def run(mode):
+        subprocess.run(
+            [VISION, str(Path(__file__).resolve()), mode],
+            cwd=folder,
+            timeout=140,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+
+    try:
+        run("read")
+    except subprocess.CalledProcessError:
+        raise Problem(
+            "Не удалось прочитать изображение. Пришли статичный JPG, PNG или WebP до 16 Мп."
+        )
+    boxes = json.loads((folder / "boxes.json").read_text())
+    lines = list(dict.fromkeys(t for _, t in boxes))
+    if len(lines) > 48 or len(boxes) > 120:
+        raise Problem("Слишком много текста. Пришли картинку частями.")
+    ru = {}
+    for i in range(0, len(lines), 10):
+        batch = lines[i : i + 10]
+        ru.update(zip(batch, translate(batch)))
+    if any(ru.values()):
+        (folder / "labels.json").write_text(
+            json.dumps([(rect, ru[t]) for rect, t in boxes])
+        )
+        run("paint")
+    out = folder / "ru.png"
+    if not out.exists():
+        raise Problem(
+            "Не удалось перевести надписи. Попробуй прислать более чёткий снимок файлом."
+        )
+    if out.stat().st_size > 49_000_000:
+        raise Problem("Результат слишком большой для Telegram. Уменьши картинку.")
+    return out
+
+
 if __name__ == "__main__":
-    scan()
+    if sys.argv[1] in ("read", "paint"):
+        image_job(sys.argv[1])
+    else:
+        scan()
