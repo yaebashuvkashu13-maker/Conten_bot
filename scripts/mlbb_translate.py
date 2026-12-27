@@ -225,8 +225,182 @@ def translate(lines):
         ]
 
 
-def render(folder, src, spans, ru, ratio=1):
+def patch_layout(gray):
+    import numpy as np
+
+    h, w = gray.shape
+    if h < w * 1.25:
+        return
+    top = np.flatnonzero((gray < 45).mean(axis=1) < 0.45)
+    if not len(top) or not 0.07 * h < top[0] < 0.28 * h:
+        return
+    white = np.flatnonzero((gray > 205).mean(axis=1) > 0.55)
+    white = white[white > h * 0.55]
+    if len(white) < h * 0.06:
+        return
+    y, z = int(white[0]), int(white[-1]) + 1
+    cols = np.flatnonzero((gray[y:z] > 205).mean(axis=0) > 0.55)
+    if len(cols) < w * 0.5 or z - y > h * 0.38:
+        return
+    return int(top[0]), int(cols[0]), y, int(cols[-1]) + 1, z
+
+
+def panel_text(region):
+    import cv2
+
+    scale = min(3, 2600 / region.shape[1])
+    img = cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    raw = subprocess.check_output(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+        input=cv2.imencode(".png", img)[1].tobytes(),
+        timeout=15,
+        stderr=subprocess.DEVNULL,
+    ).decode()
+    return [s.strip() for s in raw.splitlines() if s.strip()]
+
+
+def patch_labels(head, body):
+    titles = []
+    for line in head:
+        hit = re.fullmatch(r"([\w .'-]+?)\s+(buff|nerf)", line, re.I)
+        if hit:
+            titles.append(
+                (
+                    hit[1].strip(),
+                    "усиление" if hit[2].lower() == "buff" else "ослабление",
+                )
+            )
+    if not titles or len(titles) > 4 or not 2 <= len(body) <= 16:
+        return
+    rows = []
+    pending = []
+    for line in body:
+        key = line.lower()
+        hero = next(
+            (
+                name
+                for name, _ in titles
+                if name.lower() in key and len(line) < len(name) + 9
+            ),
+            None,
+        )
+        if hero:
+            rows.append(hero)
+            continue
+        skill = re.search(r"skill\s*(\d)", key)
+        if skill and len(line) < 20:
+            rows.append("Навык " + skill[1])
+            continue
+        if "ultimate" in key and len(line) < 20:
+            rows.append("Ультимейт")
+            continue
+        if (
+            key.startswith("sedikit mengurangi damage")
+            and "early" in key
+            and "mid" in key
+            and not re.search(r"\d", line)
+        ):
+            rows.append("Немного снижен урон в начале и середине матча.")
+        elif (
+            "meningkatkan frekuensi" in key
+            and "crowd control" in key
+            and not re.search(r"\d", line)
+        ):
+            rows.append("Навыки контроля теперь можно применять чаще.")
+        elif re.match(r"(cooldown|damage dasar)\s*:", key) and ">" in line:
+            value = re.sub(r"\s*>+\s*", " → ", line.split(":", 1)[1].strip())
+            value = re.sub(
+                "detik di semua level", "с на всех уровнях", value, flags=re.I
+            )
+            value = re.sub("detik", "с", value, flags=re.I)
+            rows.append(
+                ("Перезарядка: " if key.startswith("cooldown") else "Базовый урон: ")
+                + value
+            )
+        else:
+            pending.append((len(rows), line))
+            rows.append(line)
+    if pending:
+        for (i, line), out in zip(pending, translate([s for _, s in pending])):
+            if out and re.findall(r"\d+", line) == re.findall(r"\d+", out):
+                rows[i] = out
+    return [name + " — " + kind for name, kind in titles], rows
+
+
+def patch_filter(folder, frames):
+    import numpy as np
+
+    if len(frames) < 3:
+        return
+    layout = patch_layout(frames[0])
+    if not layout:
+        return
+    top, x, y, r, b = layout
+    h, w = frames[0].shape
+    for g in frames[1:]:
+        if any(
+            np.abs(a.astype(float) - c).mean() > 6
+            for a, c in [(frames[0][:top], g[:top]), (frames[0][y:b, x:r], g[y:b, x:r])]
+        ):
+            return
+    labels = patch_labels(panel_text(frames[0][:top]), panel_text(frames[0][y:b, x:r]))
+    if not labels:
+        return
+    filters = []
+    for idx, (lines, start, end) in enumerate(
+        [(labels[0], 0, top / h), (labels[1], y / h, b / h)]
+    ):
+        filters.append(
+            f"drawbox=x=0:y=ih*{start}:w=iw:h=ih*{end-start}:color=0x101827:t=fill"
+        )
+        step = (end - start) / (len(lines) + 0.4)
+        for i, line in enumerate(lines):
+            file = f"patch{idx}_{i}.txt"
+            (folder / file).write_text(line)
+            size = min(0.058, step * 0.76 * h / w, 1.42 / max(1, len(line)))
+            color = "0x67E8F9" if not idx or len(line) < 14 else "white"
+            center = start + step * (0.7 + i)
+            left = "(w-tw)/2" if not idx else "w*.04"
+            filters.append(
+                f"drawtext=fontfile={FONT}:textfile={file}:expansion=none:fontsize=w*{size}:fontcolor={color}:x={left}:y=h*{center}-th/2:fix_bounds=1"
+            )
+    return filters
+
+
+def detect_patch(folder, src, seconds):
+    import numpy as np
+
+    raw = subprocess.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            "mov",
+            "-i",
+            str(src),
+            "-an",
+            "-vf",
+            f"fps={5/seconds},scale=720:-2,format=gray",
+            "-frames:v",
+            "5",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        timeout=90,
+    )
+    if len(raw) != 5 * 720 * 1280:
+        return
+    return patch_filter(folder, np.frombuffer(raw, np.uint8).reshape(5, 1280, 720))
+
+
+def render(folder, src, spans, ru, ratio=1, extra=None):
     filters = ["scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+    filters.extend(extra or [])
     for i, (start, end, text, l, t, r, b) in enumerate(spans):
         line = ru.get(text)
         if not line:
@@ -252,7 +426,9 @@ def render(folder, src, spans, ru, ratio=1):
         )
     if len(filters) == 1:
         raise Problem(
-            "Не нашёл устойчивых надписей для перевода. Попробуй более чёткий исходник."
+            "Не удалось перевести распознанные строки. Попробуй отправить стоп-кадр как картинку."
+            if spans
+            else "Не удалось выделить устойчивые надписи. Попробуй перевести стоп-кадр."
         )
     (folder / "filters").write_text(",".join(filters))
     out = folder / "ru.mp4"
@@ -332,6 +508,10 @@ def convert(folder, src):
     video = stream["streams"][0]
     if video["width"] * video["height"] > 4096 * 2160:
         raise Problem("Разрешение выше 4K.")
+    if abs(video["width"] / video["height"] - 9 / 16) < 0.001:
+        filters = detect_patch(folder, src, float(stream["format"]["duration"]))
+        if filters:
+            return render(folder, src, [], {}, extra=filters)
     subprocess.run(
         [
             "ffmpeg",

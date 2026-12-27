@@ -174,3 +174,34 @@ class Pictures(unittest.TestCase):
                 b"800,400",
             )
             print("Picture", json.loads((d / "labels.json").read_text())[0][1])
+
+
+class PatchNotes(unittest.TestCase):
+    def test_patch(self):
+        titles, lines = tr.patch_labels(
+            ["Ling NERF", "Fanny BUFF"],
+            [
+                "[Skill 2] (1)",
+                "Damage Dasar: 440-690 >> 400-600",
+                "Cooldown: 14 detik di semua level >> 14-11 detik",
+            ],
+        )
+        self.assertEqual(titles, ["Ling — ослабление", "Fanny — усиление"])
+        self.assertEqual(
+            lines,
+            [
+                "Навык 2",
+                "Базовый урон: 440-690 → 400-600",
+                "Перезарядка: 14 с на всех уровнях → 14-11 с",
+            ],
+        )
+
+    def test_dynamic(self):
+        import numpy as np
+
+        a = np.full((1280, 720), 100, np.uint8)
+        a[:178] = 0
+        a[1006:1246, 72:648] = 245
+        self.assertEqual(tr.patch_layout(a), (178, 72, 1006, 648, 1246))
+        self.assertIsNone(tr.patch_filter(None, [a, a, 255 - a]))
+        self.assertIsNone(tr.patch_labels(["Another title"], ["one", "two"]))
