@@ -15,7 +15,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          ref: a85f9375e276bdd2ea0ffb588b59cd216050e245
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
           ref: 02acb37acb09d6d1a80b9a46ece512f2b1f03350
+          path: share
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -51,7 +56,7 @@ jobs:
           }
           d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
           [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
-          tar -cf - scripts/{pubg_auto,mlbb_news,mlbb_translate}.py {base,drafts}/scripts/{pubg_auto,mlbb_news,mlbb_translate}.py tests/test_translation.py tests/test_pubg_auto.py | remote "tar xf - -C $d"
+          tar -cf - scripts/{pubg_auto,mlbb_news,mlbb_translate}.py {base,drafts,share}/scripts/{pubg_auto,mlbb_news,mlbb_translate}.py tests/test_translation.py tests/test_pubg_auto.py | remote "tar xf - -C $d"
           remote "cd $d && bash -se" <<'UP'
           set -eu
           base=/opt/metro-bot
@@ -61,7 +66,7 @@ jobs:
           chmod -R a+rX scripts tests
           cd "$app"
           for f in mlbb_translate.py mlbb_news.py pubg_auto.py; do
-            cmp -s "$f" "$OLDPWD/base/scripts/$f" || cmp -s "$f" "$OLDPWD/scripts/$f" || cmp -s "$f" "$OLDPWD/drafts/scripts/$f" || { echo "::error::Unexpected server version of $f"; exit 1; }
+            cmp -s "$f" "$OLDPWD/base/scripts/$f" || cmp -s "$f" "$OLDPWD/scripts/$f" || cmp -s "$f" "$OLDPWD/drafts/scripts/$f" || cmp -s "$f" "$OLDPWD/share/scripts/$f" || { echo "::error::Unexpected server version of $f"; exit 1; }
           done
           cd -
           test -r /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
@@ -85,6 +90,7 @@ jobs:
           systemctl restart metro
           sleep 15
           systemctl is-active --quiet metro
+          for f in scripts/*.py; do cmp "$f" "$app/${f##*/}"; done
           python3 - <<'PY'
           import sqlite3
           db=sqlite3.connect("file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro",uri=True)
