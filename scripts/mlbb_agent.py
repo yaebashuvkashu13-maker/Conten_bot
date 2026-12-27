@@ -1,6 +1,7 @@
 """Local editorial assistant. One bounded task per analysis cycle. No publishing tools."""
 
 import base64
+import json
 import datetime as dt
 import sqlite3
 import time
@@ -42,6 +43,15 @@ def ask(prompt, images=None):
     )
     if images:
         payload["images"] = images
+        payload["format"] = {
+            "type": "object",
+            "properties": {
+                k: {"type": "string", "enum": ["yes", "no", "unclear"]}
+                for k in ("start", "end")
+            },
+            "required": ["start", "end"],
+            "additionalProperties": False,
+        }
     with requests.Session() as session:
         session.trust_env = False
         response = session.post(
@@ -54,6 +64,10 @@ def ask(prompt, images=None):
         result = response.json()
     if not result.get("done") or not result.get("response", "").strip():
         raise ValueError("Incomplete local response")
+    if images:
+        values = json.loads(result["response"])
+        words = {"yes": "да", "no": "нет", "unclear": "неясно"}
+        return f"Бой уже идёт в начале — {words[values['start']]}. Бой продолжается в конце — {words[values['end']]}."
     return result["response"].strip()[:750]
 
 
@@ -91,7 +105,7 @@ def visual(path, duration):
         images.append(cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR))
     sheet = cv2.imencode(".jpg", np.vstack(images))[1]
     return ask(
-        "Сверху вниз начало, середина и конец боя MLBB. Идёт бой в начале и конце? Ответь кратко по-русски или напиши «неясно».",
+        "Top, middle and bottom are the start, middle and end of MLBB footage. Is combat visible at start and end? Use unclear if unsure. JSON only.",
         [base64.b64encode(sheet).decode()],
     )
 
