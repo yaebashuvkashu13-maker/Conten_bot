@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: MLBB trial with rollback
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: d0be1c99440b46518ade6542477a267ab6bc5ab1
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,22 +39,90 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          dir=$(remote 'mktemp -d /opt/metro-bot/trial.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/metro-bot/trial\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/{mlbb_agent,mlbb_news,mlbb_counter,mlbb_ready,metro_mix,mlbb_mode,metro_pipeline}.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP' | while read -r line;do case "$line" in Studio*) echo "::notice::$line";; esac;done
+          set -euo pipefail
+          base=/opt/metro-bot
+          app=$base/app/scripts
+          py=$base/venv/bin/python
+          db=/var/lib/metro-bot/mlbb-only.sqlite3
+          umask 077
+          systemctl is-active --quiet metro
+          grep -q '^87ae22b7' "$base/release" || { echo "Studio unexpected release"; exit 1; }
+          echo "Studio verified active base"
+          mkdir previous
+          cp -p "$base/release" previous/
+          for f in scripts/*;do test ! -f "$app/${f##*/}" || cp -p "$app/${f##*/}" previous/;done
+          cp "$app/mlbb_pool.json" previous/
+          export MLBB_POOL_FILE=$app/mlbb_pool.json
+          export PYTHONDONTWRITEBYTECODE=1 HIGHLIGHT_GAME=mlbb PYTHONPATH=$PWD/scripts:$app
+          "$py" - "$db" <<'PY'
+          import sys,sqlite3,pubg_auto as b,mlbb_ready as r,mlbb_mode as m,mlbb_news
+          assert r.ACTIVE and len(m.POOL)==29 and "Miya" not in m.POOL
+          d=sqlite3.connect(":memory:")
+          sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True).backup(d)
+          b.pipeline.init(d)
+          assert d.execute("pragma integrity_check").fetchone()[0]=="ok"
+          assert m.pick_hero(d,1) in m.POOL
+          print("Studio staged",len(m.POOL),bool(b.pipeline.next_recording(d,__import__('time').time())))
           PY
-          PROVISION
+          chgrp metro-bot . scripts
+          chmod 750 . scripts
+          chmod 644 scripts/*.py
+          trial=$PWD
+          (cd /var/lib/metro-bot && runuser -u metro-bot -- env PYTHONDONTWRITEBYTECODE=1 HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE="$app/mlbb_pool.json" PYTHONPATH="$trial/scripts:$app" nice -n 15 "$py" -) <<'CHECK'
+          import sqlite3,time,mlbb_agent as a,mlbb_ready as r
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          print("Studio stock",db.execute('select state,count(*) from ml_selection group by state').fetchall(),a.period(db))
+          start=time.time()
+          print("Studio text",len(a.ask("Напиши одно короткое предложение о Mobile Legends на русском языке.")),round(time.time()-start))
+          row=db.execute("select uid,end-start from ml_selection where state in ('review','ready') order by tier desc limit 1").fetchone()
+          if row:path,dur=r.files(row[0])[0],row[1]
+          else:path,dur=db.execute("select file,end-start from pending limit 1").fetchone()
+          start=time.time()
+          print("Studio frames",len(a.visual(path,dur)),round(time.time()-start))
+          CHECK
+          rollback(){
+            trap - ERR
+            systemctl stop metro || true
+            cp -p previous/*.py "$app/"
+            if test -f previous/mlbb_pool.json; then cp -p previous/mlbb_pool.json "$app/"; fi
+            cp -p previous/release "$base/release"
+            systemctl start metro
+            echo "Studio reverted"
+            exit 1
+          }
+          trap rollback ERR
+          systemctl stop metro
+          "$py" - "$db" <<'PY'
+          import sys,sqlite3
+          backup=sqlite3.connect('previous/mlbb-only.sqlite3')
+          sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True).backup(backup)
+          assert backup.execute('pragma integrity_check').fetchone()[0]=='ok'
+          print("Studio verified backup")
+          PY
+          for f in scripts/*; do install -m644 "$f" "$app/"; done
+          echo d0be1c99440b46518ade6542477a267ab6bc5ab1 > "$base/release"
+          systemctl start metro
+          sleep 18
+          systemctl is-active --quiet metro
+          "$py" - "$db" <<'PY'
+          import sys,sqlite3
+          d=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True)
+          print("Studio trial active",d.execute('select count(*) from ml_selection').fetchone()[0])
+          print("Studio activity",[(k,'error' if 'ошибка' in v else 'ok') for k,v in d.execute("select role,note from activity")])
+          PY
+          pid=$(systemctl show metro -p MainPID --value)
+          "$py" - "$pid" <<'PY'
+          import sys,requests
+          env=dict(x.split("=",1) for x in open("/proc/"+sys.argv[1]+"/environ","rb").read().decode().split("\0") if "=" in x)
+          try:
+              cmds=requests.post("https://api.telegram.org/bot"+env["BOT_TOKEN"]+"/getMyCommands",json={"scope":{"type":"chat","chat_id":int(env["OWNER_ID"])},"language_code":"ru"},timeout=10).json()
+              print("Studio Telegram AI menu",any(c["command"]=="ai" for c in cmds.get("result",[])))
+          except Exception:
+              print("Studio menu check unavailable")
+          PY
+          trap - ERR
+          UP
