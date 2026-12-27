@@ -205,6 +205,10 @@ def run_stage(role, db, bot, normal):
             )
         except BlockingIOError:
             return 10, "смена задач"
+        if role=="analysis" and ready.count(db,"recut"):
+            import os
+            ready.recut(db,bot,int(os.environ["OWNER_ID"]))
+            return 1,"перемонтаж"
         if not editor:
             return normal(db, bot)
         ready.cleanup(db)

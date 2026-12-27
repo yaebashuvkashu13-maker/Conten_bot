@@ -325,6 +325,19 @@ class Queue(unittest.TestCase):
         )
         uid = r.choose(self.db)[0]
         self.assertTrue(all(f.stat().st_size > 1000 for f in r.files(uid)))
+        self.put("cut1", state="review")
+        self.db.execute("insert into ml_shown values('cut1',1,99)")
+        self.db.commit()
+        r.decide(self.db, "kda:cut:cut1", 99)
+        with patch.object(r, "recut_source", return_value=path):
+            r.recut(self.db, bot, 123)
+        self.assertEqual(bot.api.call_args.args[0], "editMessageMedia")
+        self.assertEqual(
+            self.db.execute(
+                "select start,end,state from ml_selection where uid='cut1'"
+            ).fetchone(),
+            (0, 19.5, "review"),
+        )
         self.assertTrue(r.deliver(self.db, bot, 123))
 
     @unittest.skipUnless(os.getenv("METRO_RENDER_TEST"), "FFmpeg integration")
@@ -431,6 +444,32 @@ class Queue(unittest.TestCase):
         self.assertEqual(at(17, 55), "editor")
         self.assertEqual(at(0, 0), "video")
 
+    def test_correct(self):
+        self.put("a", "Lesley", "review")
+        self.db.execute("insert into ml_shown values('a',1,99)")
+        self.db.commit()
+        self.assertIn("Уже", r.decide(self.db, "kda:4:a", 98))
+        r.decide(self.db, "kda:4:a", 99)
+        r.decide(self.db, "kda:5:a", 99)
+        self.assertEqual(
+            self.db.execute(
+                "select old_tier,new_tier,new_score from ml_corrections"
+            ).fetchone(),
+            (3, 4, 83),
+        )
+        self.assertTrue(r.deliver(self.db, bot, 123))
+        self.assertIn("Maniac", bot.api.call_args.kwargs["json"]["caption"])
+
+    def test_recut_failure(self):
+        self.put("a", state="review")
+        self.db.execute("insert into ml_shown values('a',1,99)")
+        self.db.commit()
+        r.decide(self.db, "kda:cut:a", 99)
+        self.assertEqual(r.count(self.db, "recut"), 1)
+        self.assertTrue(r.recut(self.db, bot, 123))
+        self.assertEqual(r.count(self.db, "review"), 1)
+        self.assertEqual(r.files("a")[0].read_bytes(), b"mp4")
+
     def test_fill_ten(self):
         self.put("confirmed")
         for i in range(12):
@@ -446,6 +485,6 @@ class Queue(unittest.TestCase):
         uid = self.db.execute("select uid from ml_shown limit 1").fetchone()[0]
         r.decide(self.db, "kda:yes:" + uid)
         self.assertTrue(r.deliver(self.db, bot, 123))
-        self.assertEqual(bot.api.call_args.args[0], "editMessageReplyMarkup")
+        self.assertEqual(bot.api.call_args.args[0], "editMessageCaption")
         self.assertEqual(r.offered(self.db), 10)
         self.assertFalse(r.deliver(self.db, bot, 123))

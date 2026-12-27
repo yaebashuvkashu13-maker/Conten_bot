@@ -197,7 +197,9 @@ def poll(owner):
                             with db:
                                 db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
                             if query:
-                                answer=pipeline.mlbb_mode.ready.decide(db,query["data"])
+                                answer=pipeline.mlbb_mode.ready.decide(db,query["data"],origin["message_id"])
+                                if answer=="Отклонено":
+                                    api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=origin["message_id"],reply_markup={"inline_keyboard":[]}))
                                 api("answerCallbackQuery",json=dict(callback_query_id=query["id"],text=answer))
                             else:
                                 pipeline.mlbb_mode.ready.send_review(db,api,owner)

@@ -2,6 +2,7 @@
 
 import datetime as dt
 import hashlib
+import re, tempfile
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ if (
 
 def init(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS ml_corrections(uid TEXT PRIMARY KEY,source TEXT,start REAL,end REAL,old_tier INTEGER,new_tier INTEGER,old_score INTEGER,new_score INTEGER,reason TEXT,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_shown(uid TEXT PRIMARY KEY,stamp REAL,msg INTEGER);
     CREATE TABLE IF NOT EXISTS ml_selection(
       uid TEXT PRIMARY KEY, source TEXT, hero TEXT, start REAL, end REAL, tier INTEGER,
@@ -94,7 +96,7 @@ def cleanup(db):
     ROOT.mkdir(exist_ok=True)
     live = set()
     for uid, state, source, hero in db.execute(
-        "SELECT uid,state,source,hero FROM ml_selection WHERE state IN ('ready','review','sending')"
+        "SELECT uid,state,source,hero FROM ml_selection WHERE state IN ('ready','review','sending','recut')"
     ).fetchall():
         paths = files(uid)
         if state != "sending" and (
@@ -425,19 +427,7 @@ def send_review(db, api, owner, *, batch=False):
             data={
                 "chat_id": owner,
                 "caption": f"{number}Проверка · {hero} · серия {tier}? {why}",
-                "reply_markup": json.dumps(
-                    {
-                        "inline_keyboard": [
-                            [
-                                {"text": t, "callback_data": f"kda:{a}:{uid}"}
-                                for t, a in [
-                                    ("Подтверждаю", "yes"),
-                                    ("Отклонить", "no"),
-                                ]
-                            ]
-                        ]
-                    }
-                ),
+                "reply_markup": json.dumps(review_markup(uid)),
             },
         )
 
@@ -446,19 +436,202 @@ def send_review(db, api, owner, *, batch=False):
     return True
 
 
-def decide(db, data):
-    _, action, uid = data.split(":")
-    if action not in ("yes", "no"):
+def review_markup(uid):
+    def row(items):
+        return [dict(text=t, callback_data=f"kda:{a}:{uid}") for a, t in items]
+
+    return {
+        "inline_keyboard": [
+            row([("2", "2️⃣ Double Kill"), ("3", "3️⃣ Triple Kill")]),
+            row([("4", "4️⃣ Maniac"), ("5", "5️⃣ Savage")]),
+            row([("yes", "✅ Подтверждаю"), ("no", "❌ Отклонить")]),
+            row([("cut", "✂️ Перемонтировать")]),
+        ]
+    }
+
+
+def decide(db, data, mid=None):
+    parts = data.split(":")
+    if (
+        len(parts) != 3
+        or parts[0] != "kda"
+        or parts[1] not in ("yes", "no", "cut", "2", "3", "4", "5")
+    ):
         return "Недоступно"
+    _, action, uid = parts
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if action == "yes" and count(db) >= CFG["capacity"]:
+        row = db.execute(
+            "SELECT tier,score,reason,msg FROM ml_selection LEFT JOIN ml_shown USING(uid) WHERE uid=? AND state='review'",
+            (uid,),
+        ).fetchone()
+        if not row or (mid is not None and mid != row[3]):
+            return "Уже обработано или идёт перемонтаж"
+        old, points, reason, msg = row
+        if action in ("cut", "no"):
+            if action == "cut" and not msg:
+                return "Нет сообщения"
+            db.execute(
+                "UPDATE ml_selection SET state=? WHERE uid=?",
+                ("recut" if action == "cut" else "rejected", uid),
+            )
+            return (
+                "Расширю границы и верну на проверку"
+                if action == "cut"
+                else "Отклонено"
+            )
+        if count(db) >= CFG["capacity"]:
             return "Очередь заполнена"
-        changed = db.execute(
-            "UPDATE ml_selection SET state=?,reason='Ручная проверка · '||reason WHERE uid=? AND state='review'",
-            ("ready" if action == "yes" else "rejected", uid),
-        ).rowcount
-    return "Решение сохранено" if changed else "Уже обработано"
+        tier = old if action == "yes" else int(action)
+        why = re.sub(r"серия \+\d+", f"серия +{tier*9}", reason)
+        values = re.findall(
+            r"(?:серия|темп|динамика|старт|исходник|OCR|паузы) ([+-]\d+)", why
+        )
+        total = sum(map(int, values)) if len(values) == 7 else points + 9 * (tier - old)
+        score_value = max(0, min(100, total))
+        db.execute(
+            "INSERT INTO ml_corrections SELECT uid,source,start,end,tier,?,score,?,reason,? FROM ml_selection WHERE uid=?",
+            (tier, score_value, time.time(), uid),
+        )
+        db.execute(
+            "UPDATE ml_selection SET state='ready',tier=?,score=?,reason=? WHERE uid=?",
+            (tier, score_value, "Ручная проверка · " + why, uid),
+        )
+    return f"Серия {tier} · {score_value}/100. Без публикации"
+
+
+def recut_source(db, key, hero, folder):
+    import metro_pipeline as pipeline
+    import mlbb_mode as mode
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", key) or hero not in HEROES:
+        raise ValueError("invalid source")
+    if db.execute(
+        "SELECT source FROM rejected_recordings WHERE source=? UNION SELECT source FROM holds WHERE source=?",
+        (key, key),
+    ).fetchone():
+        raise ValueError("blocked")
+    path = pipeline.original(key)
+    if path.is_file():
+        return path
+    from yt_dlp import YoutubeDL
+
+    limit = min(2_000_000_000, shutil.disk_usage(folder).free // 5)
+
+    def check(info, *, incomplete=False):
+        if not incomplete and (
+            info.get("id") != key
+            or mode.blocked(info)
+            or not mode.recent(info)
+            or mode.eligible(info) != hero
+        ):
+            return "source unavailable"
+
+    def progress(event):
+        if event.get("downloaded_bytes", 0) > limit or not room():
+            raise ValueError("disk limit")
+
+    with YoutubeDL(
+        dict(
+            quiet=True,
+            noplaylist=True,
+            socket_timeout=20,
+            retries=1,
+            fragment_retries=1,
+            skip_unavailable_fragments=False,
+            match_filter=check,
+            progress_hooks=[progress],
+            max_filesize=limit,
+            format="bv[height>=1080][height<=1440]+ba/bv[height=720]+ba/b[height>=720]",
+            outtmpl=str(folder / "src.%(ext)s"),
+        )
+    ) as ydl:
+        info = ydl.extract_info("https://www.youtube.com/watch?v=" + key, download=True)
+    if not info or check(info):
+        raise ValueError("source mismatch")
+    (path,) = folder.glob("src.*")
+    return path
+
+
+def recut(db, bot, owner):
+    row = db.execute(
+        "SELECT uid,source,hero,start,end,tier,msg FROM ml_selection JOIN ml_shown USING(uid) WHERE state='recut' LIMIT 1"
+    ).fetchone()
+    if not row:
+        return False
+    uid, key, hero, a, b, tier, mid = row
+    try:
+        if not room():
+            raise ValueError("disk")
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            folder = Path(temp)
+            src = recut_source(db, key, hero, folder)
+            duration = float(mix.probe(src)["format"]["duration"])
+            start = max(0, a - 6, b - 55)
+            end = min(duration, b + 5, start + 55)
+            if end < b - 0.1 or end - start <= b - a + 0.2:
+                raise ValueError("no extra footage")
+            full, preview = folder / "full.mp4", folder / "preview.mp4"
+            if not mix.render(
+                src, full, start, end - start, lead_in=4, long_series=True
+            ):
+                raise ValueError("render")
+            if full.stat().st_size > 49_000_000:
+                small = folder / "small.mp4"
+                mix.join([full], small, flexible=True, long_series=True)
+                small.replace(full)
+            mix.make_preview(full, preview)
+            for p in (full, preview):
+                if (
+                    not 0 < p.stat().st_size <= 49_000_000
+                    or abs(float(mix.probe(p)["format"]["duration"]) - (end - start))
+                    > 0.35
+                ):
+                    raise ValueError("invalid cut")
+            if db.execute(
+                "SELECT 1 FROM ml_selection WHERE source=? AND start=? AND uid!=?",
+                (key, start, uid),
+            ).fetchone():
+                raise ValueError("duplicate")
+            caption = f"✂️ Проверка · {hero} · серия {tier}? Добавлено до боя {a-start:.1f} с, после {end-b:.1f} с. Уточни серию."
+            with preview.open("rb") as stream:
+                bot.api(
+                    "editMessageMedia",
+                    data=dict(
+                        chat_id=owner,
+                        message_id=mid,
+                        media=json.dumps(
+                            dict(
+                                type="video",
+                                media="attach://clip",
+                                caption=caption,
+                                supports_streaming=True,
+                            )
+                        ),
+                        reply_markup=json.dumps(review_markup(uid)),
+                    ),
+                    files={"clip": stream},
+                )
+            for p, dest in zip((full, preview), files(uid)):
+                p.replace(dest)
+            with db:
+                db.execute(
+                    "UPDATE ml_selection SET start=?,end=?,state='review' WHERE uid=?",
+                    (start, end, uid),
+                )
+    except Exception as exc:
+        logging.warning("MLBB recut failed %s", type(exc).__name__)
+        with db:
+            db.execute("UPDATE ml_selection SET state='review' WHERE uid=?", (uid,))
+        bot.api(
+            "sendMessage",
+            json=dict(
+                chat_id=owner,
+                reply_to_message_id=mid,
+                text="Не удалось расширить ролик. Проверь исходник и доступные границы серии.",
+            ),
+        )
+    return True
 
 
 def deliver(db, bot, owner):
@@ -527,10 +700,11 @@ def deliver(db, bot, owner):
     with stream:
         if existing:
             bot.api(
-                "editMessageReplyMarkup",
+                "editMessageCaption",
                 json=dict(
                     chat_id=owner,
                     message_id=existing,
+                    caption=f"{title} • {b-a:.1f} с\n{score_value}/100 · {reason}\nhttps://youtu.be/{source}?t={int(a)}",
                     reply_markup={"inline_keyboard": keyboard},
                 ),
             )
