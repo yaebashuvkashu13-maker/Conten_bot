@@ -260,3 +260,42 @@ class Instagram(unittest.TestCase):
             tr.instagram_download("https://www.instagram.com/reel/Abc123/", p)
             self.assertEqual(p.read_bytes(), b"0000ftypisom")
             self.assertEqual(get.call_count, 1)
+
+
+class InstagramDraft(unittest.TestCase):
+    def test_edit_schedule_and_send(self):
+        import mlbb_news as news
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            news, "DB", str(Path(tmp) / "draft.db")
+        ), patch.object(news, "CONFIG") as config:
+            config.read_text.return_value = '{"channel":"@test"}'
+            api = Mock(return_value={"message_id": 77, "video": {"file_id": "ru"}})
+            news.translated_video(1, api, "https://www.instagram.com/reel/Abc123/", Mock())
+            keys = api.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"]
+            db = news.connect()
+            self.addCleanup(db.close)
+            msg = {"chat": {"id": 1}, "message_id": 77, "video": {"file_id": "ru"}}
+
+            def press(data):
+                query = {"message": msg, "from": {"id": 1}, "data": data}
+                return news.decide(db, query, 1, api, "@test")
+
+            api.return_value = {"message_id": 78}
+            press(keys[0][0]["callback_data"])
+            old = keys[1][0]["callback_data"]
+            press(old)
+            reply = {"from": {"id": 1}, "chat": {"id": 1}, "text": "Новая подпись",
+                     "reply_to_message": {"message_id": 78}}
+            self.assertTrue(news.edit_reply(db, reply, 1, api, "@test"))
+            press(old)
+            self.assertFalse(db.execute("SELECT * FROM schedule").fetchall())
+            press(old + ":78")
+            press(old + ":78")
+            [(slot,)] = db.execute("SELECT slot FROM schedule").fetchall()
+            api.reset_mock()
+            news.dispatch(db, 1, api, "@test", slot)
+            [post] = [c.kwargs["json"] for c in api.call_args_list if c.args[0] == "sendVideo"]
+            self.assertEqual((post["chat_id"], post["video"], post["caption"]),
+                             ("@test", "ru", "Новая подпись"))

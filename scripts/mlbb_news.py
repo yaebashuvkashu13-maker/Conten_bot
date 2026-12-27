@@ -93,6 +93,8 @@ TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|с�
 TG_TOPIC = re.compile(r'скин|облик|геро|событи|патч|сезон|баланс|турнир|утечк|обновлен|коллаб|бафф|нерф|анонс|чемпионат|жеребь|плей-офф|финал|результат|трансфер|состав|\b[mм]\d+\b|wild card|драфт|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|season|playoff|roster',re.I)
 TG_IMAGE = re.compile(r"https://cdn\d+\.(?:telesco\.pe|cdn-telegram\.org)/file/[\w.=-]+")
 def origin_url(code):
+    if code.startswith("IGV_"):
+        return "https://www.instagram.com/p/"+code[4:]+"/"
     match=re.fullmatch(r"M8_([0-9]+)_[1-5]",code)
     if match and int(match[1]) in M8_MATCHES:
         return "https://youtu.be/"+M8_RU[M8_MATCHES[int(match[1])][0]]
@@ -590,7 +592,38 @@ def selected(ids, mask):
     return [fid for i,fid in enumerate(ids) if mask & (1<<i)]
 
 
+def translated_video(owner, api, url, stream):
+    channel = json.loads(CONFIG.read_text())["channel"]
+    code = "IGV_"+url.rstrip("/").split("/")[-1]
+    db = connect()
+    try:
+        row = db.execute("SELECT text FROM news WHERE code=? AND state='review'", (code,)).fetchone()
+        body = row[0] if row else "🎮 Mobile Legends: Bang Bang\n\nИсточник "+origin_url(code)
+        result = api("sendVideo", data=dict(chat_id=owner, caption=body, supports_streaming="true"),
+                     files={"video": ("ru.mp4", stream, "video/mp4")})
+        post = result["message_id"]
+        with db:
+            saved = db.execute("""INSERT INTO news(code,created,title,text,photo,state,msg,target)
+                VALUES(?,?,?,?,?,'review',?,?)
+                ON CONFLICT(code) DO UPDATE SET created=excluded.created, photo=excluded.photo,
+                msg=excluded.msg, state='review', text=excluded.text
+                WHERE news.target=excluded.target AND news.state IN ('review','expired','no')
+                AND (news.state!='review' OR news.text=excluded.text)""",
+                (code,time.time(),"Перевод "+code,body,"video_id:"+result["video"]["file_id"],post,channel))
+        if saved.rowcount:
+            api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=post,reply_markup=buttons(db,code)))
+        else:
+            api("sendMessage",json=dict(chat_id=owner,text="Этот пост уже обработан или изменён. Повторно в очередь не добавлен."))
+    finally:
+        db.close()
+
+
 def buttons(db, code, version=0):
+    if code.startswith("IGV_"):
+        suffix = f":{version}" if version else ""
+        return {"inline_keyboard":[
+            [dict(text="✏️ Редактировать описание",callback_data="news:edit:"+code)],
+            [dict(text="✅ Опубликовать",callback_data="news:yes:"+code+suffix)]]}
     ids, mask = gallery(db,code)
     markup = keyboard(code,version)
     if ids:
@@ -909,6 +942,9 @@ def decide(db, q, owner, api, channel):
             return toggle(db,owner,api,msg["message_id"],code,int(action[1:]),int(version or 0))
         slot = None
         if action == "yes":
+            if code.startswith("IGV_") and db.execute(
+                    "SELECT 1 FROM edits WHERE post=? AND prompt IS NOT NULL", (msg["message_id"],)).fetchone():
+                return "Сначала ответь на запрос описания или отправь в ответ /cancel"
             footer = f"\n\nИсточник {origin_url(code)}"
             body = (row[2] or "").removesuffix(footer).rstrip()
             if not body or not row[2].endswith(footer):

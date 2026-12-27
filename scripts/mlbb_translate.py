@@ -750,6 +750,12 @@ def process(db, bot, owner):
                         ),
                         files={"document": ("ru.png", f, "image/png")},
                     )
+            elif ig:
+                import mlbb_news
+
+                out = convert(folder, src)
+                with out.open("rb") as f:
+                    mlbb_news.translated_video(owner, bot.api, fid[3:], f)
             else:
                 out = convert(folder, src)
                 with out.open("rb") as f:
