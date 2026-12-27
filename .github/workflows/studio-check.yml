@@ -39,19 +39,32 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
+          sed 's/"active": false/"active": true/' scripts/mlbb_pool.json | sha256sum
+          sha256sum scripts/vk_clip_worker.py deploy/metro.service
           remote 'bash -se' <<'UP' | grep '^Studio'
           set -eu
           umask 077
-          cd /var/lib/metro-bot
-          echo Studio disk $(df -Pm .|tail -1|awk '{print $4}') size $(du -sm . /opt/metro-bot/app|cut -f1)
-          echo Studio services $(systemctl list-units --type=service --state=running --no-legend|awk '/^(metro|arvi|content-bot|ollama)/{print $1}')
+          dest=$(mktemp -d /var/backups/mlbb-v3.XXXXXXXX)
+          cd "$dest"
+          test "$(df -Pm .|tail -1|awk '{print $4}')" -gt 22000
+          echo Studio services $(systemctl list-units --plain --type=service --state=running --no-legend|awk '/^(metro|arvi|content-bot|ollama)/{print $1}')
+          echo Studio hashes $(sha256sum /opt/metro-bot/app/scripts/mlbb_pool.json /opt/arvi-clips/worker.py /etc/systemd/system/metro.service)
+          echo Studio settings $(grep -E '^Environment=(HIGHLIGHT_GAME|MLBB_POOL_FILE)=' /etc/systemd/system/metro.service)
+          echo Studio dirs $(du -sm /var/lib/arvi-clips /opt/arvi-clips 2>/dev/null|cut -f1)
+          mkdir -p var/lib/metro-bot
           python3 - <<'PY'
-          import json,glob,os,urllib.request
-          print("Studio db",[(os.path.basename(f),os.stat(f).st_size) for f in glob.glob("*.sqlite3")])
-          c=json.load(open('/opt/metro-bot/app/scripts/mlbb_pool.json'))
-          print("Studio config",*[c.get(k) for k in ('active','target','capacity','ready_by')])
-          try:print("Studio models",[m["name"] for m in json.load(urllib.request.urlopen('http://127.0.0.1:11439/api/tags',timeout=4))['models']])
-          except Exception:print("Studio models unavailable")
+          import sqlite3,pathlib
+          for p in pathlib.Path('/var/lib/metro-bot').glob('*.sqlite3'):
+              with sqlite3.connect(str(p)[1:]) as db:
+                  sqlite3.connect('file:'+str(p)+'?mode=ro',uri=True).backup(db)
+                  assert db.execute('pragma integrity_check').fetchall()==[('ok',)]
           PY
+          cp -a --parents /etc/metro-bot.env /etc/metro-news.json /etc/systemd/system/metro.service /opt/metro-bot/app /opt/arvi-clips/worker.py .
+          for f in /etc/systemd/system/arvi-{clips,login,ollama}*.service /etc/systemd/system/metro.service.d; do if test -e "$f";then cp -a --parents "$f" .;fi;done
+          /opt/metro-bot/venv/bin/python -m pip freeze > requirements.freeze
+          find /var/lib/metro-bot -mindepth 1 -maxdepth 1 ! -name '*.sqlite3*' -exec nice -n 15 ionice -c3 cp -a -t var/lib/metro-bot/ {} +
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum -c --quiet SHA256SUMS
+          echo Studio verified $(du -sm .|cut -f1) $(wc -l < SHA256SUMS)
+          systemctl is-active --quiet metro
           UP
-          git ls-files -z 'scripts/*.py' scripts/mlbb_pool.json | xargs -0 sha256sum | remote 'cd /opt/metro-bot/app && sha256sum --quiet -c - 2>/dev/null || true' | sed 's/^/Studio diff /'
