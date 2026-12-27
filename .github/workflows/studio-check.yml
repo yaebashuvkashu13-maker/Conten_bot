@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: MLBB trial with rollback
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: 52e9fa1de41a6e61e027dfed77731d965533bfd7
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,22 +39,50 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
-          PY
-          PROVISION
+          remote 'bash -se' <<'UP' | while read -r line;do case "$line" in Studio*) echo "::notice::$line";; esac;done
+          set -euo pipefail
+          grep -q '^87ae22b7' /opt/metro-bot/release
+          df -BG --output=avail /opt | tail -1 | awk '{print "Studio disk",$1; if ($1+0<17)exit 1}'
+          cd /opt
+          dir=/opt/mlbb-ollama-04026
+          if ! test -x "$dir/bin/ollama"; then
+            command -v zstd || apt-get install -y -qq zstd
+            mkdir -p "$dir"
+            cd "$dir"
+            curl -fsSL --retry 2 --max-time 480 https://github.com/ollama/ollama/releases/download/v0.40.26/ollama-linux-amd64.tar.zst -o archive.zst
+            echo "af4d3fd9162092b20626fcf1c28903d45fffe4b32a58a10343121467122a802d  archive.zst" | sha256sum -c -
+            tar --zstd -xf archive.zst --exclude='*cuda*' --exclude='*vulkan*'
+            unlink archive.zst
+          fi
+          cat >/etc/systemd/system/mlbb-local-ai.service <<'UNIT'
+          [Unit]
+          Description=Local MLBB editor
+          After=network.target
+          [Service]
+          DynamicUser=yes
+          StateDirectory=mlbb-local-ai
+          Environment=HOME=/var/lib/mlbb-local-ai OLLAMA_HOST=127.0.0.1:11439 OLLAMA_NO_CLOUD=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_KEEP_ALIVE=0
+          ExecStart=/opt/mlbb-ollama-04026/bin/ollama serve
+          ProtectHome=true
+          ProtectSystem=strict
+          InaccessiblePaths=-/var/lib/metro-bot -/etc/metro-bot.env -/etc/metro-news.json
+          NoNewPrivileges=true
+          PrivateTmp=true
+          CPUQuota=180%
+          MemoryMax=6G
+          Nice=14
+          Restart=on-failure
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          systemctl daemon-reload
+          systemctl enable --now mlbb-local-ai
+          sleep 4
+          export OLLAMA_HOST=127.0.0.1:11439
+          curl -fsS http://127.0.0.1:11439/api/version
+          echo
+          echo Studio started
+          for m in qwen3-vl:2b qwen3:4b;do
+            if timeout 600 "$dir/bin/ollama" pull "$m" >/dev/null 2>&1;then echo Studio pulled "$m";else echo Studio failed "$m";fi
+          done
+          UP
