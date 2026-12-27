@@ -2,7 +2,7 @@ name: Read-only market check
 on:
   push:
     branches: [market-read-check]
-    paths: [.github/workflows/market-read.yml]
+    paths: [.github/workflows/market-read.yml, deploy-stats.txt]
 permissions: {contents: read}
 jobs:
   quotes:
@@ -13,7 +13,6 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: d36add3c61e44e23c88420a655fb57d80e98c3e7
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,21 +39,27 @@ jobs:
           (cd paper && python3 -B -m unittest)
           dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
           [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
-          tar -cf - -C paper stats_bot.py test_stats_bot.py arvi-stats.service | remote "tar xf - -C $dir"
+          tar -cf - -C paper stats_bot.py test_stats_bot.py | remote "tar xf - -C $dir"
           remote "cd $dir && bash -se" <<'UP'
           set -eu
-          install -m644 *.py /opt/arvi-paper/
-          install -m644 arvi-stats.service /etc/systemd/system/
-          cd /opt/arvi-paper
-          python3 -B -m unittest
-          runuser -u arvi-report -- python3 -B -c 'from stats_bot import snapshot;assert 0<len(snapshot())<4000'
-          systemctl daemon-reload
-          systemctl enable --now arvi-stats
-          if ! test -s /var/lib/arvi-report/btc-report.json; then systemctl start arvi-report.service; fi
-          sleep 10
-          systemctl is-active arvi-stats arvi-paper arvi-report.timer
-          journalctl -u arvi-stats -o cat -n 10|grep -E '^Statistics keyboard delivered|^Stats retry' || true
-          test -s /var/lib/arvi-report/btc-report.json
-          test -s /var/lib/arvi-report/stats-offset
-          echo '::notice::Report and statistics keyboard delivered'
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          systemctl is-active --quiet arvi-paper
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_stats_bot
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -c 'from stats_bot import snapshot; s=snapshot(); assert "Итог закрытых сделок" in s and "Баланс" in s and len(s)<4000'
+          mkdir previous
+          cp "$app"/stats_bot.py previous/
+          systemctl disable --now arvi-report.timer
+          systemctl stop arvi-report.service
+          trap 'cp previous/stats_bot.py "$app/"; systemctl restart arvi-stats' ERR
+          install -m644 stats_bot.py test_stats_bot.py "$app/"
+          systemctl restart arvi-stats
+          sleep 12
+          systemctl is-active --quiet arvi-stats
+          systemctl is-active --quiet arvi-paper
+          test "$(systemctl is-enabled arvi-report.timer || true)" = disabled
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          cmp stats_bot.py "$app/stats_bot.py"
+          echo "::notice::Request-only statistics active; report timer disabled"
           UP

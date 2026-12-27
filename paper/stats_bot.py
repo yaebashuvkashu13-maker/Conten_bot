@@ -4,7 +4,7 @@ import datetime as dt
 import http.client, json, os, sqlite3, time
 from pathlib import Path
 from contextlib import closing
-from report import MSK, report, summary, health
+from report import MODELS, MSK, report, summary, health
 
 BUTTON = "📊 Статистика"
 
@@ -20,6 +20,53 @@ def requested(update, owner):
     )
 
 
+def daily(db, day):
+    start = dt.datetime.combine(day, dt.time(), MSK).timestamp()
+    names = tuple(MODELS)
+    placeholders = ",".join("?" for _ in names)
+    gains, losses = db.execute(
+        f"""SELECT coalesce(sum(max(pnl,0)),0),coalesce(sum(min(pnl,0)),0)
+        FROM trades WHERE end>=? AND end<? AND name IN ({placeholders})""",
+        (start, start + 86400, *names),
+    ).fetchone()
+    cash = equity = opening = 0.0
+    missing = False
+    for name in names:
+        row = db.execute("SELECT state FROM models WHERE name=?", (name,)).fetchone()
+        if not row:
+            return "Нет данных по всем стратегиям"
+        state = json.loads(row[0])
+        balance = state["cash"]
+        cash += balance
+        last = db.execute(
+            "SELECT equity FROM marks WHERE name=? AND day=?",
+            (name, day.isoformat()),
+        ).fetchone()
+        previous = db.execute(
+            "SELECT equity FROM marks WHERE name=? AND day<? ORDER BY day DESC LIMIT 1",
+            (name, day.isoformat()),
+        ).fetchone()
+        opening += previous[0] if previous else 10000
+        if state["side"] and not last:
+            missing = True
+        equity += last[0] if last else balance
+    lines = [
+        f"Сегодня · {day:%d.%m} МСК · {len(names)} виртуальных стратегий",
+        f"Прибыль {gains:+,.2f} ₽ · убытки {losses:,.2f} ₽",
+        f"Итог закрытых сделок {gains+losses:+,.2f} ₽",
+        f"Баланс {cash:,.2f} ₽",
+    ]
+    if missing:
+        lines.append("Открытые позиции пока без оценки")
+    else:
+        lines.extend([
+            f"Открытые позиции {equity-cash:+,.2f} ₽",
+            f"Депозит с позициями {equity:,.2f} ₽",
+            f"Изменение за день {equity-opening:+,.2f} ₽",
+        ])
+    return "\n".join(lines).replace(",", " ")
+
+
 def snapshot():
     with closing(
         sqlite3.connect("file:/var/lib/arvi-paper/paper.db?mode=ro", uri=True)
@@ -28,6 +75,7 @@ def snapshot():
         now = dt.datetime.now(MSK)
         return (
             f"📊 {now:%H:%M:%S} МСК · {health(db,now.timestamp())}\n"
+            + daily(db, now.date()) + "\n\n"
             + report(db, now.date())
             + "\n\nЗа всё время · виртуальные сделки\n"
             + summary(db, "1", ())
@@ -60,7 +108,7 @@ def main():
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=snapshot(),
+            text=snapshot()[:4000],
             reply_markup=dict(
                 keyboard=[[dict(text=BUTTON)]], resize_keyboard=True, is_persistent=True
             ),
@@ -78,7 +126,7 @@ def main():
                 timeout=25 if marker.exists() else 0,
                 allowed_updates=["message"],
             )
-            if not marker.exists() or any(requested(u, owner) for u in updates):
+            if any(requested(u, owner) for u in updates):
                 send()
             if updates or not marker.exists():
                 if updates:
