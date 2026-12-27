@@ -10,10 +10,13 @@ import shutil
 import sqlite3
 import ssl
 import time
+import learner
 
 MSK = dt.timezone(dt.timedelta(hours=3))
 UTC = dt.timezone.utc
 MODELS = {
+    learner.ML: (1, 0.001, 0.001),
+    learner.LEAD: (1, 0.001, 0.001),
     "Тренд": (1, 0.001, 0.001),
     "Импульс": (1, 0.002, 0.001),
     "Разворот": (-1, 0.0015, 0.001),
@@ -90,6 +93,7 @@ def init(db):
     CREATE TABLE IF NOT EXISTS marks(day TEXT,name TEXT,balance REAL,equity REAL,peak REAL,dd REAL,PRIMARY KEY(day,name));
     """)
     with db:
+        learner.bootstrap(db, SLIP)
         for name in MODELS:
             db.execute(
                 "INSERT OR IGNORE INTO models VALUES(?,?)",
@@ -125,6 +129,7 @@ def step(db, t, ts, bids, asks):
     fresh = len(bars) == 3 and ts - bars[0][0] < 50 and bars[0][0] - bars[2][0] == 60
     now = dt.datetime.fromtimestamp(t, MSK)
     day = now.date().isoformat()
+    extra = learner.update(db, t, bid, ask, [bids, asks], SLIP)
     for name, (_, target, stop) in MODELS.items():
         s = json.loads(
             db.execute("SELECT state FROM models WHERE name=?", (name,)).fetchone()[0]
@@ -151,7 +156,7 @@ def step(db, t, ts, bids, asks):
                 reason = "stop"
             elif change >= target:
                 reason = "target"
-            elif t - s["start"] >= 180:
+            elif t - s["start"] >= (30 if name in (learner.ML, learner.LEAD) else 180):
                 reason = "timeout"
             if pending or reason == "gap":
                 pnl = change * s["size"]
@@ -185,6 +190,9 @@ def step(db, t, ts, bids, asks):
                     entry=fill(pending),
                     size=min(10000, s["cash"]),
                 )
+            elif name in (learner.ML, learner.LEAD):
+                if name in extra:
+                    s.update(signal=t, pending=extra[name])
             elif fresh and bars[0][0] > s["last"]:
                 s.update(
                     last=bars[0][0],

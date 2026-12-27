@@ -1,3 +1,4 @@
+import learner
 import os, sqlite3, datetime as dt, json, http.client, sys
 from pathlib import Path
 from paper import MSK, MODELS
@@ -19,6 +20,7 @@ def report(db, day):
         lines.append(
             f"Отклонение от {venue} {'USD' if venue=='Kraken' else 'USDT'} {diff:+.3f}%"
         )
+    lines.append(learner.status(db))
     for name in MODELS:
         row = db.execute(
             "select equity,dd from marks where day=? and name=?", (str(day), name)

@@ -28,7 +28,7 @@ import sqlite3
 db=sqlite3.connect("file:paper.db?mode=ro",uri=True)
 counts=[db.execute('select count(*) from '+t).fetchone()[0] for t in ('bars','quotes','refs','models')]
 print("::notice::Market bars books refs models",*counts,flush=True)
-assert counts[0]>0 and counts[1]>0 and counts[3]==3
+assert counts[0]>0 and counts[1]>0 and counts[3]>=5
 PY
   runuser -u arvi-report -- python3 -B /opt/arvi-paper/report.py --preview
 }

@@ -40,25 +40,26 @@ jobs:
           (cd paper && python3 -B -m unittest)
           dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
           [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
-          tar -cf - -C paper paper.py test_paper.py | remote "tar xf - -C $dir"
+          tar -cf - -C paper paper.py test_paper.py learner.py test_learning.py report.py | remote "tar xf - -C $dir"
           remote "cd $dir && bash -se" <<'UP'
           set -eu
           cd ..
-          test "$(sha256sum paper.py |cut -d' ' -f1)" = 70e3493bce15a9f526e6b0588b5e749b139f4a0ea98faadb1837e426845efcdc
+          test "$(sha256sum paper.py |cut -d' ' -f1)" = 3e63e86d9bcf27a2478df20f1a25d607d7774bb7b5502e35ba2f1a2760d3387d
           dir=$OLDPWD
           mkdir "$dir/old"
-          cp paper.py test_paper.py "$dir/old/"
+          cp paper.py test_paper.py report.py "$dir/old/"
           trap 'cp "$dir"/old/*.py .; systemctl restart arvi-paper' ERR
           install -m644 "$dir"/*.py .
           python3 -B -m unittest
           systemctl restart arvi-paper
-          sleep 14
+          sleep 30
           systemctl is-active --quiet arvi-paper
-          trap - ERR
           cd /var/lib/arvi-paper
           python3 - <<'PY'
           import sqlite3,time,json
           db=sqlite3.connect('file:paper.db?mode=ro',uri=True)
+          s=json.loads(db.execute("select data from learning").fetchone()[0])
+          print("::notice::Market learning",s["n"],s.get("signals",0),round(time.time()-s.get("last",0)),db.execute("select venue, count(*),round(?-max(t)) from refs group by venue",(time.time(),)).fetchall())
           print("::notice::Market lag trades",db.execute('select round(?-max(t)),(select count(*) from trades) from quotes',(time.time(),)).fetchone())
           PY
           UP
