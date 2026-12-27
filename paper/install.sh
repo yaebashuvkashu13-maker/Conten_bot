@@ -1,4 +1,5 @@
 set -eu
+python3 -c "import websockets" || apt-get install -y --no-install-recommends python3-websockets
 cd /opt/arvi-paper
 python3 -B -m unittest
 for user in arvi-paper arvi-report;do

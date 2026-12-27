@@ -11,6 +11,7 @@ import sqlite3
 import ssl
 import time
 import learner
+import feeds
 
 MSK = dt.timezone(dt.timedelta(hours=3))
 UTC = dt.timezone.utc
@@ -88,6 +89,7 @@ def init(db):
     CREATE TABLE IF NOT EXISTS bars(t INTEGER PRIMARY KEY,o REAL,h REAL,l REAL,c REAL,v INTEGER);
     CREATE TABLE IF NOT EXISTS refs(t REAL,venue TEXT,mid REAL,local REAL);
     CREATE INDEX IF NOT EXISTS refs_t ON refs(t);
+    CREATE TABLE IF NOT EXISTS feed_status(venue TEXT PRIMARY KEY,received REAL,source TEXT,age REAL);
     CREATE TABLE IF NOT EXISTS models(name TEXT PRIMARY KEY, state TEXT);
     CREATE TABLE IF NOT EXISTS trades(name TEXT,start REAL,end REAL,side INTEGER,entry REAL,exit REAL,pnl REAL,reason TEXT,signal REAL,delay REAL);
     CREATE TABLE IF NOT EXISTS marks(day TEXT,name TEXT,balance REAL,equity REAL,peak REAL,dd REAL,PRIMARY KEY(day,name));
@@ -129,6 +131,7 @@ def step(db, t, ts, bids, asks):
     fresh = len(bars) == 3 and ts - bars[0][0] < 50 and bars[0][0] - bars[2][0] == 60
     now = dt.datetime.fromtimestamp(t, MSK)
     day = now.date().isoformat()
+    feeds.record(db, t, (bid + ask) / 2)
     extra = learner.update(db, t, bid, ask, [bids, asks], SLIP)
     for name, (_, target, stop) in MODELS.items():
         s = json.loads(
@@ -249,7 +252,7 @@ def run():
     db = sqlite3.connect("paper.db", timeout=10)
     init(db)
     due = cleanup = 0
-    refs = {"Kraken": 0, "Binance": 0}
+    feeds.start(external)
     errors = 0
     while True:
         t = time.time()
@@ -292,25 +295,6 @@ def run():
             logging.warning("book %s", type(e).__name__)
             time.sleep(min(60, 2 ** min(errors, 6)))
             continue
-        for venue in refs:
-            if t >= refs[venue]:
-                try:
-                    mid = external(venue)
-                    now = time.time()
-                    row = db.execute(
-                        "select (bid+ask)/2 from quotes where t>? order by t desc limit 1",
-                        (now - 4,),
-                    ).fetchone()
-                    if row:
-                        with db:
-                            db.execute(
-                                "insert into refs values(?,?,?,?)",
-                                (now, venue, mid, row[0]),
-                            )
-                    refs[venue] = t + 15
-                except Exception as e:
-                    logging.warning("%s %s", venue, type(e).__name__)
-                    refs[venue] = t + 120
         time.sleep(max(0.5, t + 2 - time.time()))
 
 

@@ -20,14 +20,16 @@ def features(db, t, bid, ask, depth):
     imbalance = (volumes[0] - volumes[1]) / sum(volumes)
     changes = []
     for venue in ("Binance", "Kraken"):
-        pair = db.execute(
-            "select t,mid from refs where venue=? and t between ? and ? order by t desc limit 3",
-            (venue, t - 42, t),
-        ).fetchall()
+        pair = [
+            db.execute(
+                "select t,mid from refs where venue=? and t between ? and ? order by t desc limit 1",
+                (venue, lo, hi),
+            ).fetchone()
+            for lo, hi in [(t - 7, t), (t - 36, t - 30)]
+        ]
         if (
-            len(pair) != 3
-            or t - pair[0][0] > 7
-            or not 27 <= pair[0][0] - pair[-1][0] <= 36
+            not all(pair)
+            or pair[0][0] - pair[-1][0] < 27
             or min(p for _, p in pair) <= 0
         ):
             changes = []
