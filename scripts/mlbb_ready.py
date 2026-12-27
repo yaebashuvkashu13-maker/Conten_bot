@@ -40,6 +40,7 @@ if (
 
 def init(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS ml_bot_flags(uid TEXT PRIMARY KEY,source TEXT,hero TEXT,start REAL,end REAL,tier INTEGER,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_corrections(uid TEXT PRIMARY KEY,source TEXT,start REAL,end REAL,old_tier INTEGER,new_tier INTEGER,old_score INTEGER,new_score INTEGER,reason TEXT,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_shown(uid TEXT PRIMARY KEY,stamp REAL,msg INTEGER);
     CREATE TABLE IF NOT EXISTS ml_selection(
@@ -447,6 +448,38 @@ def send_review(db, api, owner, *, batch=False):
     return True
 
 
+def bots_row(uid):
+    return [dict(text="🤖 Против ботов", callback_data=f"kda:bots:{uid}")]
+
+
+def flag_bots(db, uid, mid):
+    # Caller holds BEGIN IMMEDIATE. Never change approved or scheduled posts.
+    if not mid:
+        return "Недоступно"
+    changed = db.execute(
+        """UPDATE ml_selection SET state='rejected'
+      WHERE uid=? AND state='review' AND EXISTS
+      (SELECT 1 FROM ml_shown WHERE uid=? AND msg=?)""",
+        (uid, uid, mid),
+    ).rowcount
+    if not changed:
+        changed = db.execute(
+            """UPDATE reels SET state='skip'
+          WHERE msg=? AND state IN ('new','liked') AND slot IS NULL
+          AND id=(SELECT clip_id FROM ml_selection WHERE uid=? AND state='sent')
+          AND id NOT IN (SELECT id FROM vk_queue)
+          AND id NOT IN (SELECT id FROM tiktok_queue)""",
+            (mid, uid),
+        ).rowcount
+    if not changed:
+        return "Карточка уже обработана или недоступна"
+    db.execute(
+        "INSERT INTO ml_bot_flags SELECT uid,source,hero,start,end,tier,? FROM ml_selection WHERE uid=?",
+        (time.time(), uid),
+    )
+    return "🤖 Отмечено. Ролик пропущен"
+
+
 def review_markup(uid):
     def row(items):
         return [dict(text=t, callback_data=f"kda:{a}:{uid}") for a, t in items]
@@ -456,6 +489,7 @@ def review_markup(uid):
             row([("3", "3️⃣ Triple Kill")]),
             row([("4", "4️⃣ Maniac"), ("5", "5️⃣ Savage")]),
             row([("yes", "✅ Подтверждаю"), ("no", "❌ Отклонить")]),
+            bots_row(uid),
             row([("cut", "✂️ Перемонтировать")]),
         ]
     }
@@ -466,12 +500,14 @@ def decide(db, data, mid=None):
     if (
         len(parts) != 3
         or parts[0] != "kda"
-        or parts[1] not in ("yes", "no", "cut", "3", "4", "5")
+        or parts[1] not in ("yes", "no", "cut", "bots", "3", "4", "5")
     ):
         return "Недоступно"
     _, action, uid = parts
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if action == "bots":
+            return flag_bots(db, uid, mid)
         row = db.execute(
             "SELECT tier,score,reason,msg,hero FROM ml_selection LEFT JOIN ml_shown USING(uid) WHERE uid=? AND state='review'",
             (uid,),
@@ -691,6 +727,7 @@ def deliver(db, bot, owner):
             dict(text=bot.ACTIONS[x], callback_data=f"{x}:{key}")
             for x in ("yes", "no", "why")
         ],
+        bots_row(uid),
         bot.choices(key, "new"),
         bot.download_row(key),
     ]

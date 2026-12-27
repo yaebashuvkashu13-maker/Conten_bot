@@ -457,6 +457,40 @@ class Queue(unittest.TestCase):
         r.init(self.db)
         self.assertEqual(r.count(self.db, "filtered"), 3)
 
+    def test_bots_review(self):
+        self.put("a", state="review")
+        self.db.execute("insert into ml_shown values('a',1,99)")
+        self.db.commit()
+        self.assertIn(r.bots_row("a"), r.review_markup("a")["inline_keyboard"])
+        for mid in (98, 99, 99):
+            r.decide(self.db, "kda:bots:a", mid)
+            self.assertEqual(r.count(self.db, "rejected"), int(mid == 99))
+        self.assertEqual(
+            self.db.execute("select source,hero from ml_bot_flags").fetchall(),
+            [("a", "Ling")],
+        )
+
+    def test_bots_delivered(self):
+        self.put("a")
+        self.db.execute("insert into video_requests values(1,1)")
+        self.db.commit()
+        self.assertTrue(r.deliver(self.db, bot, 123))
+        self.db.execute("update reels set state='queued',slot=1")
+        self.db.commit()
+        r.decide(self.db, "kda:bots:a", 123)
+        self.assertEqual(
+            self.db.execute("select state from reels").fetchone()[0], "queued"
+        )
+        self.db.execute("update reels set state='liked',slot=null")
+        self.db.commit()
+        r.decide(self.db, "kda:bots:a", 123)
+        self.assertEqual(
+            self.db.execute("select state from reels").fetchone()[0], "skip"
+        )
+        self.assertEqual(
+            self.db.execute("select count(*) from ml_bot_flags").fetchone()[0], 1
+        )
+
     def test_correct(self):
         self.put("a", "Ling", "review")
         self.db.execute("insert into ml_shown values('a',1,99)")

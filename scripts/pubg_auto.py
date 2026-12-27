@@ -198,7 +198,7 @@ def poll(owner):
                                 db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
                             if query:
                                 answer=pipeline.mlbb_mode.ready.decide(db,query["data"],origin["message_id"])
-                                if answer=="Отклонено":
+                                if answer in ("Отклонено","🤖 Отмечено. Ролик пропущен"):
                                     api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=origin["message_id"],reply_markup={"inline_keyboard":[]}))
                                 api("answerCallbackQuery",json=dict(callback_query_id=query["id"],text=answer))
                             else:
@@ -497,7 +497,7 @@ def refresh_buttons(db, q, owner, saved):
                 if a not in ("yes", "no", "why")
             ]
             rows.extend(buttons[n : n + 2] for n in range(0, len(buttons), 2))
-    rows.extend(r for r in old if r and r[0].get("callback_data","").startswith("reel:"))
+    rows.extend(r for r in old if r and r[0].get("callback_data","").startswith(("reel:","kda:bots:")))
     if rows != old:
         api(
             "editMessageReplyMarkup",
