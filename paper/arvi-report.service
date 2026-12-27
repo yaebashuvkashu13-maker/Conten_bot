@@ -1,5 +1,5 @@
 [Unit]
-Description=Owner daily paper report
+Description=Private paper trading reports
 After=arvi-paper.service
 [Service]
 Type=oneshot
@@ -7,7 +7,7 @@ User=arvi-report
 SupplementaryGroups=arvi-paper
 WorkingDirectory=/var/lib/arvi-report
 StateDirectory=arvi-report
-LoadCredential=bot:/etc/arvi-paper/bot
+LoadCredential=bot:/etc/arvi-paper/trade-bot
 LoadCredential=owner:/etc/arvi-paper/owner
 ExecStart=/usr/bin/python3 -B /opt/arvi-paper/report.py
 NoNewPrivileges=true

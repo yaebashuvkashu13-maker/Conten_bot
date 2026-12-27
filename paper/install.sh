@@ -1,6 +1,7 @@
 set -eu
 python3 -c "import websockets" || apt-get install -y --no-install-recommends python3-websockets
 cd /opt/arvi-paper
+test -s /etc/arvi-paper/trade-bot
 python3 -B -m unittest
 for user in arvi-paper arvi-report;do
   id "$user" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$user"
@@ -10,7 +11,7 @@ python3 - <<'PY'
 import os,shlex,pathlib
 os.umask(0o077)
 d=pathlib.Path('/etc/arvi-paper')
-for k,f in [('BOT_TOKEN','bot'),('OWNER_ID','owner')]:
+for k,f in [('OWNER_ID','owner')]:
     v=next(x.split('=',1)[1] for x in open('/etc/metro-bot.env') if x.startswith(k+'='))
     value,=shlex.split(v)
     assert value and (int(value)>0 if k=='OWNER_ID' else ':' in value)
