@@ -1,0 +1,95 @@
+"""Private on-demand statistics. Never updates accounting or timer markers."""
+
+import datetime as dt
+import http.client, json, os, sqlite3, time
+from pathlib import Path
+from contextlib import closing
+from report import MSK, report, summary, health
+
+BUTTON = "📊 Статистика"
+
+
+def requested(update, owner):
+    msg = update.get("message", {})
+    chat = msg.get("chat", {})
+    return (
+        owner > 0
+        and chat.get("type") == "private"
+        and chat.get("id") == owner == msg.get("from", {}).get("id")
+        and msg.get("text", "").strip() in (BUTTON, "Статистика", "/stats", "/start")
+    )
+
+
+def snapshot():
+    with closing(
+        sqlite3.connect("file:/var/lib/arvi-paper/paper.db?mode=ro", uri=True)
+    ) as db:
+        db.execute("BEGIN")
+        now = dt.datetime.now(MSK)
+        return (
+            f"📊 {now:%H:%M:%S} МСК · {health(db,now.timestamp())}\n"
+            + report(db, now.date())
+            + "\n\nЗа всё время · виртуальные сделки\n"
+            + summary(db, "1", ())
+        )
+
+
+def main():
+    directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    token = (directory / "bot").read_text().strip()
+    owner = int((directory / "owner").read_text())
+    if owner <= 0:
+        raise ValueError()
+
+    def api(method, **data):
+        with closing(http.client.HTTPSConnection("api.telegram.org", timeout=42)) as c:
+            c.request(
+                "POST",
+                "/bot" + token + "/" + method,
+                json.dumps(data),
+                {"Content-Type": "application/json"},
+            )
+            result = json.loads(c.getresponse().read())
+            if not result.get("ok"):
+                raise RuntimeError()
+            return result["result"]
+
+    marker = Path("stats-offset")
+
+    def send():
+        result = api(
+            "sendMessage",
+            chat_id=owner,
+            text=snapshot(),
+            reply_markup=dict(
+                keyboard=[[dict(text=BUTTON)]], resize_keyboard=True, is_persistent=True
+            ),
+        )
+        if result["chat"]["id"] != owner:
+            raise ValueError()
+        print("Statistics keyboard delivered", flush=True)
+
+    offset = int(marker.read_text()) if marker.exists() else 0
+    while True:
+        try:
+            updates = api(
+                "getUpdates",
+                offset=offset,
+                timeout=25 if marker.exists() else 0,
+                allowed_updates=["message"],
+            )
+            if not marker.exists() or any(requested(u, owner) for u in updates):
+                send()
+            if updates or not marker.exists():
+                if updates:
+                    offset = updates[-1]["update_id"] + 1
+                tmp = marker.with_suffix(".tmp")
+                tmp.write_text(str(offset))
+                tmp.replace(marker)
+        except Exception as exc:
+            print("Stats retry", type(exc).__name__, flush=True)
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()

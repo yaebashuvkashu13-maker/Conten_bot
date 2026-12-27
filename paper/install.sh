@@ -39,5 +39,6 @@ systemctl restart arvi-paper
 sleep 12
 check
 systemctl enable --now arvi-report.timer
+systemctl enable --now arvi-stats.service
 systemctl is-active --quiet metro
 echo '::notice::Market restart timer metro ok'
