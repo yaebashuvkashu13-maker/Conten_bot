@@ -1,9 +1,8 @@
-name: TikTok Studio availability
+name: MLBB trial with rollback
 on:
   push:
     branches: [metro-visual]
     paths: [.github/workflows/studio-check.yml]
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency: metro-vps
@@ -16,7 +15,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 24f8a1f4efc07528cf7be36c00f4a984dd1e1372
+          ref: 74d2d58dd541cefcf259b8881ff2b825115d9d18
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -40,22 +39,19 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'PROVISION' | while IFS= read -r line; do case "$line" in Studio*) echo "::notice::$line";; esac; done
-          cd /tmp
-          runuser -u arvi-clips -- env PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 /opt/arvi-clips/bin/python - <<'PY'
-          from playwright.sync_api import sync_playwright
-          from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser=p.firefox.launch(headless=True)
-              page=browser.new_page(locale='en-US')
-              try:
-                  resp=page.goto("https://www.tiktok.com/tiktokstudio/upload", wait_until="domcontentloaded",timeout=45000)
-                  page.wait_for_timeout(8000)
-                  body=page.locator("body").inner_text().lower()
-                  print("Studio",resp.status,"login", "login" in urlsplit(page.url).path or "log in" in body,
-                        "QR", "qr code" in body,"challenge", "captcha" in body or "verify" in body,
-                        "upload", bool(page.locator("input[type=file]").count()),"length",len(body))
-              finally:
-                  browser.close()
+          remote 'bash -se' <<'UP' | grep '^Studio'
+          set -eu
+          umask 077
+          cd /var/lib/metro-bot
+          echo Studio disk $(df -Pm .|tail -1|awk '{print $4}') size $(du -sm . /opt/metro-bot/app|cut -f1)
+          echo Studio services $(systemctl list-units --type=service --state=running --no-legend|awk '/^(metro|arvi|content-bot|ollama)/{print $1}')
+          python3 - <<'PY'
+          import json,glob,os,urllib.request
+          print("Studio db",[(os.path.basename(f),os.stat(f).st_size) for f in glob.glob("*.sqlite3")])
+          c=json.load(open('/opt/metro-bot/app/scripts/mlbb_pool.json'))
+          print("Studio config",*[c.get(k) for k in ('active','target','capacity','ready_by')])
+          try:print("Studio models",[m["name"] for m in json.load(urllib.request.urlopen('http://127.0.0.1:11439/api/tags',timeout=4))['models']])
+          except Exception:print("Studio models unavailable")
           PY
-          PROVISION
+          UP
+          git ls-files -z 'scripts/*.py' scripts/mlbb_pool.json | xargs -0 sha256sum | remote 'cd /opt/metro-bot/app && sha256sum --quiet -c - 2>/dev/null || true' | sed 's/^/Studio diff /'
