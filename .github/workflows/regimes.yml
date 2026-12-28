@@ -1,0 +1,72 @@
+name: Validate market regimes on paper entries
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/regimes.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper level2.py stats_bot.py regimes.py test_regimes.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          echo "e973293096e320b13c8cb36905129b0e110949fde797ea1de120b87bd649a48b  $app/level2.py" |sha256sum -c -
+          echo "bc29f6ae79551742470f8cd8969cebc57a53790862a36081868b14ae14d3eb63  $app/stats_bot.py" |sha256sum -c -
+          test ! -f "$app/regimes.py" || cmp regimes.py "$app/regimes.py"
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_regimes
+          cp "$app/stats_bot.py" oldstats
+          cp "$app/level2.py" previous
+          trap 'cp oldstats "$app/stats_bot.py"; cp previous "$app/level2.py"; systemctl restart arvi-level2 arvi-stats' ERR
+          install -m644 regimes.py level2.py stats_bot.py "$app/"
+          systemctl restart arvi-level2
+          for i in {1..45}; do grep -q '"regime_v1"' /var/lib/arvi-level2/model.json && break; sleep 2; done
+          cd "$app"
+          runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import level2,json,stats_bot,regimes
+          s=json.loads(level2.STATE.read_text())[regimes.VERSION]
+          assert len(s['models'])==2
+          print("::notice::Historical observations",sum(v['past']['n'] for v in s['models'].values()))
+          assert 150<len(regimes.report(level2.STATE))<4000
+          assert "Зеркало" in stats_bot.snapshot()
+          assert stats_bot.detail_for("/regimes")==3
+          PY
+          systemctl restart arvi-stats
+          sleep 8
+          systemctl is-active arvi-stats arvi-level2 arvi-paper
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          UP

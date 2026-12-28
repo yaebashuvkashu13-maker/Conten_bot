@@ -1,6 +1,8 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
 import frames
 import protect
+import regimes
+REGIMES = "🔬 Режимы рынка"
 PROTECT = "🛡 Защита"
 FRAMES = "📈 Таймфреймы"
 import level2
@@ -21,7 +23,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -88,6 +90,15 @@ def snapshot():
         )
 
 
+def detail_for(text):
+    text = text.strip()
+    if text in (REGIMES, "/regimes"):
+        return 3
+    if text in (PROTECT, "/protect"):
+        return 2
+    return int(text in (FRAMES, "/frames"))
+
+
 def main():
     directory = Path(os.environ["CREDENTIALS_DIRECTORY"])
     token = (directory / "bot").read_text().strip()
@@ -114,9 +125,9 @@ def main():
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
+            text=regimes.report(level2.STATE) if detail==3 else protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
             reply_markup=dict(
-                keyboard=[[dict(text=BUTTON),dict(text=FRAMES),dict(text=PROTECT)]], resize_keyboard=True, is_persistent=True
+                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)]], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:
@@ -132,7 +143,7 @@ def main():
                 timeout=25 if marker.exists() else 0,
                 allowed_updates=["message"],
             )
-            requests = {2 if u["message"]["text"].strip() in (PROTECT,"/protect") else u["message"]["text"].strip() in (FRAMES,"/frames") for u in updates if requested(u,owner)}
+            requests = {detail_for(u["message"]["text"]) for u in updates if requested(u,owner)}
             for detail in requests:
                 send(detail)
             if updates or not marker.exists():

@@ -3,6 +3,7 @@
 import json
 import frames
 import protect
+import regimes
 import mirror
 import guard
 import exits, learner
@@ -235,6 +236,7 @@ def run():
                 guard.advance(db, s, learner.ML)
                 mirror.advance(db, s, learner.ML)
                 frames.advance(db, s)
+                regimes.advance(db, s, (learner.ML, learner.LEAD))
                 for name in (learner.ML,learner.LEAD):
                     protect.advance(db,s,name)
             tmp = STATE.with_suffix(".tmp")
