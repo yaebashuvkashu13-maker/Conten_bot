@@ -1,0 +1,120 @@
+name: Publish one approved YouTube clip
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/yt-one.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: bac2719ff26f6a1b0ab2f1be5edbb8e1ea7e0a9b
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: bccb084c0483c1d8c2562e4d8e27bf2edb9e77aa
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "bash -se" <<'UP'
+          set -eu
+          cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)"
+          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -B - <<'PY'
+          import json,requests,time,sqlite3,re
+          from pathlib import Path
+          OUT=Path("social-review")
+          def publish_reel(k,title,targets_for_post=("youtube","instagram")):
+              token=json.loads(Path("/etc/metro-news.json").read_text())["zernio"]
+              def z(path,body=None):
+                  response=requests.request("GET" if body is None else "POST","https://zernio.com/api/v1/"+path,
+                      headers={"Authorization":"Bearer "+token,**({"Idempotency-Key":f"mlbb-yt-once-{k}"} if path=="posts" else {})},json=body,timeout=90,allow_redirects=False)
+                  response.raise_for_status()
+                  return response.json()
+              accounts=z("accounts/health")["accounts"]
+              targets=[]
+              for p in targets_for_post:
+                  account,=[a for a in accounts if a["platform"]==p and a.get("canPost") is True
+                            and a.get("tokenValid") is not False and not a.get("needsReconnect")]
+                  target=dict(platform=p,accountId=account["accountId"])
+                  if p=="youtube":
+                      target["platformSpecificData"]=dict(title=title[:95],visibility="public")
+                  targets.append(target)
+              path=OUT/f"{k}.mp4"
+              media=z("media/presign",dict(filename=path.name,contentType="video/mp4",size=path.stat().st_size))
+              with path.open("rb") as f:
+                  r=requests.put(media["uploadUrl"],data=f,headers={"Content-Type":"video/mp4"},timeout=150,allow_redirects=False)
+                  if not 200<=r.status_code<300:
+                      raise ValueError("upload")
+              data=z("posts",dict(content=title+" #MLBB #MobileLegends #Shorts",platforms=targets,
+                  publishNow=True,externalId=f"mlbb-yt-once-{k}",mediaItems=[dict(type="video",url=media["publicUrl"])]))
+              post=data.get("post") or {}
+              return post["_id"]
+          def get(path):
+              r=requests.get('https://zernio.com/api/v1/'+path,headers={'Authorization':'Bearer '+json.load(open('/etc/metro-news.json'))['zernio']},timeout=12,allow_redirects=False)
+              if r.status_code!=200:print('::notice::http',r.status_code);return {}
+              return r.json()
+          accounts=get('accounts/health').get('accounts',[])
+          yt=[x for x in accounts if x['platform']=='youtube' and x.get('canPost') and x.get('tokenValid') is not False and not x.get('needsReconnect')]
+          print('::notice::eligible YT',len(yt))
+          assert len(yt)==1
+          marker=Path('yt-once-52359575839.json')
+          if marker.exists():
+              ref=json.loads(marker.read_text())['ref']
+          else:
+              db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+              for k,title,state,slot,prev in db.execute("""select id,title,state,slot,ref from reels where cleaned=0 and (state in ('vk_only','vk_done','published') or (state='queued' and slot%60=30)) order by case when slot%60=30 then 0 when state='published' then 2 else 1 end,id desc"""):
+                  if not (OUT/f'{k}.mp4').is_file() or not title:continue
+                  if state=='published' or prev:
+                      if not prev:continue
+                      plats=get('posts/'+prev).get('post',{}).get('platforms',[])
+                      if not plats or any(x['platform']=='youtube' for x in plats):continue
+                  print('::notice::chosen',k,state,title[:95],flush=True)
+                  with marker.open('x') as f:json.dump(dict(k=k),f)
+                  ref=publish_reel(k,title,('youtube',))
+                  marker.write_text(json.dumps(dict(k=k,ref=ref)))
+                  break
+              else:
+                  print('::notice::states',db.execute('select state,count(*) from reels where cleaned=0 group by state').fetchall())
+                  raise ValueError('no extra')
+          for i in range(20):
+              p=get('posts/'+ref).get('post',{})
+              y=next((x for x in p.get('platforms',[]) if x['platform']=='youtube'),{})
+              status=y.get('status',p.get('status'))
+              print('::notice::status',status,flush=True)
+              if status=='published':
+                  vid=str(y.get('platformPostId'))
+                  if re.fullmatch(r'[\w-]{11}',vid):print('::notice::https://www.youtube.com/shorts/'+vid)
+                  else:print('::notice::url',y.get('platformPostUrl'))
+                  break
+              if status in ('failed','draft'):raise ValueError(status)
+              time.sleep(5)
+          PY
+          UP
