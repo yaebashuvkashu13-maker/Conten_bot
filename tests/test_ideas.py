@@ -26,3 +26,8 @@ class Ideas(unittest.TestCase):
         db.executemany("UPDATE ideas SET sent=1 WHERE id=?",[(x,) for x in ids])
         self.assertEqual(len(s.pick(db)),2)
         db.close()
+    def test_instagram(self):
+        with s.connect(':memory:') as db:
+            for i in range(2):
+                s.instagram_item(db,dict(shortCode='ABCDEFGHIJK',caption='combo duo Mathilda',videoUrl=True))
+            self.assertEqual([x[0] for x in s.pick(db)],['ig:ABCDEFGHIJK'])

@@ -312,6 +312,14 @@ def ingest(db, row):
                       if isinstance(p,dict) and VIDEO_URL.fullmatch(p.get("videoUrl") or "")),None)
         if (row.get("type")=="Video" or row.get("videoUrl")) and not video:
             return 0
+    if video and not PROMOTION.search(caption):
+        try:
+            import mlbb_strategies as ideas
+            from contextlib import closing
+            with closing(ideas.connect()) as cache:
+                ideas.instagram_item(cache,row)
+        except Exception as exc:
+            logging.warning("Instagram ideas %s",type(exc).__name__)
     urls = [] if video else image_urls(row)
     title = " ".join(re.sub(r"https?://\S+|[#@]\S+", "", caption).split())[:650]
     topic = (r"end season sale|m[0-9]+ pass|skin|hero|event|patch|buff|nerf|revamp|starlight|update|"
