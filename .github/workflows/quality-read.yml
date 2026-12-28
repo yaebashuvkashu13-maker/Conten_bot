@@ -1,0 +1,73 @@
+name: Verify publishing formats
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/quality-read.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: bac2719ff26f6a1b0ab2f1be5edbb8e1ea7e0a9b
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: bccb084c0483c1d8c2562e4d8e27bf2edb9e77aa
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "bash -se" <<'UP'
+          set -eu
+          cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)"
+          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -B - <<'PY'
+          import json,subprocess,pathlib,sqlite3,requests,fractions
+          for folder in ('social-review','mlbb-ready-v2'):
+              files=[p for p in pathlib.Path(folder).glob('*.mp4') if '.preview' not in p.name]
+              for p in sorted(files,key=lambda p:p.stat().st_mtime,reverse=True)[:4]:
+                  streams=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(p)]))['streams']
+                  v=next(x for x in streams if x['codec_type']=='video')
+                  print('::notice::format',folder,v['width'],v['height'],round(float(fractions.Fraction(v['avg_frame_rate'])),2),v['codec_name'],int(v.get('bit_rate',0))//1000,[x['codec_name'] for x in streams if x['codec_type']=='audio'])
+          def get(path):
+              r=requests.get('https://zernio.com/api/v1/'+path,headers={'Authorization':'Bearer '+json.load(open('/etc/metro-news.json'))['zernio']},timeout=12,allow_redirects=False)
+              if r.status_code!=200:print('::notice::http',r.status_code);return {}
+              return r.json()
+          accounts=get('accounts/health').get('accounts',[])
+          yt=[x for x in accounts if x['platform']=='youtube' and x.get('canPost') and x.get('tokenValid') is not False and not x.get('needsReconnect')]
+          print('::notice::eligible YT',len(yt))
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          for ref, in db.execute("select ref from reels where state='published' and ref is not null order by slot desc limit 4"):
+              for x in get('posts/'+ref).get('post',{}).get('platforms',[]):
+                  if x['platform']=='youtube' and yt:
+                      old=x.get('accountId')
+                      if isinstance(old,dict):old=old.get('_id')
+                      if old: print('::notice::different from previous',old!=yt[0]['accountId']);quit()
+          PY
+          UP
