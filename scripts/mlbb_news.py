@@ -1111,7 +1111,7 @@ def m8_draft(db,msg,owner,api,channel):
                      VALUES(?,?,?,?,'review',?,?)""",(code,time.time(),f"M8 {a} {b}",body,sent["message_id"],channel))
 
 
-MENU = [('ai','Qwen · заметки редактора'),('review_video','Проверить спорную серию'),('m8','M8 · матчи и сборки MVP'),('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+MENU = [('ai','Qwen · заметки редактора'),('review_video','Проверить спорную серию'),('m8','M8 · матчи и сборки MVP'),('analytics','Аналитика видео'),('more_videos','Ещё видео'),('strategies','🧠 Ещё стратегии'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
         ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
 
 
@@ -1142,6 +1142,10 @@ def handle(update, owner, api):
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
     if owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+        if cmd[:1]==['/strategies']:
+            import mlbb_strategies
+            mlbb_strategies.request(owner,api)
+            return True
         if cmd[:1]==["/ai"]:
             import mlbb_agent
             v=video_db()
@@ -1577,6 +1581,8 @@ def scout(db):
 def start(owner, api):
     if CONFIG.exists():
         if owner > 0:
+            import mlbb_strategies
+            threading.Thread(target=mlbb_strategies.replenish,daemon=True).start()
             threading.Thread(target=configure_menu,args=(owner,api),daemon=True).start()
             threading.Thread(target=research, args=(owner,api),daemon=True).start()
             threading.Thread(target=publisher, args=(owner, api), daemon=True).start()
