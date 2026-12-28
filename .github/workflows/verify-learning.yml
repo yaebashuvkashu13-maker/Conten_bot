@@ -1,0 +1,52 @@
+name: Verify virtual learning
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/verify-learning.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          echo LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUF0VnkzcE1QdjkwYkRmWG52NWpxRAoyWmFHa1Fad0M4UUJXME5kNGp3QUM2Uiswek1iaW5TaFQzUXpIYStVdkFqSU5GWkJBTFRpbnlrUjYwQkYzWThMCndlL0YwMDcvRUJmT1FNV2RhTEp4ZDBHWVNkVGYzbU5rWExpM05lV3UybDYyM3htdk9qeWFSU1dML0tuQ1U5QnEKTG1EbGJmSzJMRDFoaTJhU1BwalFpcWVGN05kL0xObVBBak9IdmRHSy85YTZkRXVtdWdTcFNKbWRTOWN6K3ozWQozeUZxakJJZy8zaUh1RGI1OUZLTHlzRTJFRGVQK3FzV1pQS085RythKy9TaGVNcHdEd0dnM2o3R3U4eTdXb1V0CmNlNnc0cmRKb1E4N3VqTHJIQkk4VTl1WnIzVlVNSUl4UGJhSmI3SUwwdERuZmllaS8wTlRZM0I3LytLQ3E2QUIKNU1NWlBMSE1IT1M4U0hGbVRRQlpjOEk3d0FDMXdEMTVNVXNJRGZyUmFUOThHRE5XclJDeVpkWitQTWZIcW5PUgpkaldaZGhaNE9Ec3ZXVHc3akdoZ0J3emNLcFUwN0RMVXJjUnJwbElFdmZxL1ZSZTNhanBwamdxbm1lMTAvV3IxCjJJNVB1amsxSHRDaThYV1hLR3BTNlZpZ1VtRXF4MmovTWtBSTNaWDJBMVhuQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg== |base64 -d > public.pem
+          set -o pipefail
+          result=$(remote "runuser -u arvi-report -- python3 -B -" <<'PY' | openssl pkeyutl -encrypt -pubin -inkey public.pem -pkeyopt rsa_padding_mode:oaep | base64 -w0
+          import sqlite3,time,json
+          db=sqlite3.connect('file:/var/lib/arvi-paper/paper.db?mode=ro',uri=True)
+          def state():
+              return json.loads(db.execute('select data from learning where id=1').fetchone()[0])
+          a=state()
+          time.sleep(45)
+          s=state()
+          print(json.dumps([a['n'],s['n'],s['weights']!=a['weights'],round(time.time()-s['last']),s['abs'],s['base'],[db.execute('select count(*),sum(pnl>0),round(sum(pnl),2) from trades where name=? and end>=?',('Обучение 30с',t)).fetchone() for t in (0,time.time()-86400)]]))
+          PY
+          )
+          echo "sealed=$result"
