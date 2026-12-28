@@ -1,0 +1,74 @@
+name: Compare reversed paper signals
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/mirrorcheck.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          echo LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUFpbTE2MlJHQ2xKc2kyZjVqRzZ5cgpZY2JVcDRUdVFVWFJTenZiNm45M3hJNFNQN2szVzl1eVJ5a3lyUXFiMUk4bDBzWHJxS2JOM1QyWkMrSHRieTRVCkk2QTRPdVppSUt5RGd2ZHpzTVkwU1Fib0JYUVpWOGU5V3RMUm5nL3VYU25QNXFnRnpkMkpsN2VHSlRJRmVaWXAKMnJCTXdrbXVWbXo3UFZDVVJYbG1Hck9ZOXJtY0xrSVQ5TmE2eG9wNWdmb1NLSFJBUFZ1bHlaOER0N09iNFFIcwpnWGJJdklpSTNsZkpqV3ZvSnpHTi9YZmR5VkRpdXpRQkhnSWNndll6RHkzWkhub0FqVWtpRXR4V2F5bURNbkYzCnU0VjdLL0E1WWw2MzRWdktxN3F3aTJHOXdhVk5pWTVBa2lTQWRDRkEzQnZmK2RIVzRrdzV1b08rYUU4a0RjTysKendnSERCekpCd3NsUkU3a3ppdytTS2lxTjRWVWN4Vmh2K0VYb2Fib0pJU3B1Z1B5a0d1ZFBIbHd4akgzSFBzcAoxQmRFb01KdmY2MC8xamRkZW1vaG9WU21idnorT1dPdFo4R0hlVCtnVTd0MzdsNmRMQ2Q4eC9iejFWODNqVGl3CngwaGt6eWtQdlJUSHo3S1hHM250WW13Mi9uMGVDSndUYlgvY0hYUjRRNkFUQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg== |base64 -d > public.pem
+          result=$(remote "runuser -u arvi-report -- env PYTHONPATH=/opt/arvi-paper python3 -B -" <<'PY' | openssl pkeyutl -encrypt -pubin -inkey public.pem -pkeyopt rsa_padding_mode:oaep | base64 -w0
+          import json,sqlite3,guard,learner,level2
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          db.execute("CREATE TEMP VIEW trades AS SELECT rowid AS rowid,* FROM main.trades WHERE end<=1798455905.63")
+          def replay(start,side):
+              b,a=db.execute('select bid,ask from quotes where t=?',(start,)).fetchone()
+              entry=a*1.00005 if side==1 else b*.99995
+              prev=start
+              pending=False
+              for t,b,a in db.execute('select t,bid,ask from quotes where t>? and t<=? order by t',(start,start+60)):
+                  assert t-prev<=12
+                  prev=t
+                  px=b*.99995 if side==1 else a*1.00005
+                  ret=side*(px/entry-1)
+                  if pending:return t,ret
+                  pending=abs(ret)>=.001 or t-start>=30
+              raise ValueError('missing quote')
+          cash=mirror=10000
+          results=[]
+          last=0
+          overlaps=0
+          for start,end,side,pnl in db.execute('select start,end,side,pnl from trades where name=? order by start',(learner.ML,)):
+              t,r=replay(start,side)
+              assert t==end and abs(pnl-min(cash,10000)*r)<.0001
+              t,r=replay(start,-side)
+              overlaps+=int(start<last)
+              last=t
+              x=r*min(cash,10000)
+              mirror+=min(10000,mirror)*r
+              cash+=pnl
+              results.append((pnl,x))
+          print(json.dumps([len(results),round(cash-10000,2),round(mirror-10000,2),overlaps,sum(x>0 for p,x in results),sum(p<0 and x>0 for p,x in results),sum(p<0 and x<0 for p,x in results),round(sum(x for p,x in results),2),round(sum(max(x,0) for p,x in results),2)]))
+          PY
+          )
+          echo "sealed=$result"
