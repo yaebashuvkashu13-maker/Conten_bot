@@ -1,4 +1,5 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
+import level2
 
 import datetime as dt
 import http.client, json, os, sqlite3, time
@@ -76,6 +77,7 @@ def snapshot():
         return (
             f"📊 {now:%H:%M:%S} МСК · {health(db,now.timestamp())}\n"
             + daily(db, now.date()) + "\n\n"
+            + level2.status() + "\n\n"
             + report(db, now.date())
             + "\n\nЗа всё время · виртуальные сделки\n"
             + summary(db, "1", ())

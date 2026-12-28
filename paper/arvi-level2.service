@@ -1,0 +1,23 @@
+[Unit]
+Description=Read-only virtual trade evaluation
+After=arvi-paper.service
+[Service]
+User=arvi-report
+SupplementaryGroups=arvi-paper
+StateDirectory=arvi-level2
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/arvi-level2
+ExecStart=/usr/bin/python3 -B /opt/arvi-paper/level2.py
+Restart=on-failure
+RestartSec=30
+Nice=15
+CPUQuota=10%
+MemoryMax=96M
+PrivateNetwork=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+[Install]
+WantedBy=multi-user.target
