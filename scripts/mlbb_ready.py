@@ -67,6 +67,39 @@ def filter_queue(db):
         )
 
 
+        prune_overlaps(db)
+
+
+def overlaps(db, source, start, end, uid=""):
+    # Half-open intervals. Even rejected reviews have already been seen.
+    return db.execute("""
+        SELECT 1 FROM ml_selection s WHERE source=? AND start<? AND end>?
+        AND uid!=? AND (state IN ('ready','review','recut','sending','sent')
+        OR EXISTS(SELECT 1 FROM ml_shown h WHERE h.uid=s.uid)) LIMIT 1
+    """, (source,end,start,uid)).fetchone() is not None
+
+
+def prune_overlaps(db):
+    # Caller holds the SQLite write lock. Keep all owner decisions intact.
+    kept = {}
+    rows = db.execute("""
+        SELECT uid,source,start,end FROM ml_selection s
+        WHERE state IN ('ready','review') AND NOT EXISTS
+        (SELECT 1 FROM ml_shown h WHERE h.uid=s.uid)
+        ORDER BY state='ready' DESC,score DESC,end-start,uid
+    """).fetchall()
+    for uid,source,a,b in rows:
+        spans = kept.setdefault(source, [])
+        if any(x < b and y > a for x,y in spans) or db.execute("""
+            SELECT 1 FROM ml_selection s WHERE source=? AND start<? AND end>?
+            AND (state IN ('sent','sending','recut') OR EXISTS
+            (SELECT 1 FROM ml_shown h WHERE h.uid=s.uid)) LIMIT 1
+        """, (source,b,a)).fetchone():
+            db.execute("UPDATE ml_selection SET state='filtered' WHERE uid=?", (uid,))
+        else:
+            spans.append((a,b))
+
+
 def files(uid):
     return ROOT / (uid + ".mp4"), ROOT / (uid + ".preview.mp4")
 
@@ -326,7 +359,7 @@ def prepare(
                 ]
             )
             if (
-                any(
+                overlaps(db, key, a, b) or any(
                     similar(sig, r[0])
                     for r in db.execute(
                         "SELECT fingerprint FROM ml_selection WHERE fingerprint IS NOT NULL"
@@ -445,6 +478,7 @@ def send_review(db, api, owner, *, batch=False):
         db.execute("BEGIN IMMEDIATE")
         if batch and not remaining(db):
             return False
+        prune_overlaps(db)
         recent = [
             h
             for h, in db.execute(
@@ -492,7 +526,7 @@ def send_review(db, api, owner, *, batch=False):
             files={"video": f},
             data={
                 "chat_id": owner,
-                "caption": f"{number}Проверка · {hero} · серия {tier}? {why}",
+                "caption": f"{number}Проверка · по названию: {hero} · серия {tier}? {why}",
                 "reply_markup": json.dumps(review_markup(uid)),
             },
         )
@@ -691,7 +725,7 @@ def recut(db, bot, owner):
                     > 0.35
                 ):
                     raise ValueError("invalid cut")
-            if db.execute(
+            if overlaps(db, key, start, end, uid) or db.execute(
                 "SELECT 1 FROM ml_selection WHERE source=? AND start=? AND uid!=?",
                 (key, start, uid),
             ).fetchone():
@@ -762,6 +796,7 @@ def deliver(db, bot, owner):
     full, preview = files(uid)
     with db:
         db.execute("BEGIN IMMEDIATE")
+        prune_overlaps(db)
         if not db.execute(
             "UPDATE ml_selection SET state='sending' WHERE uid=? AND state='ready'",
             (uid,),
