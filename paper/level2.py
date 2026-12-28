@@ -1,6 +1,7 @@
 """Read-only paper-trade replay. No broker token, order client or Telegram sender."""
 
 import json
+import frames
 import mirror
 import guard
 import exits, learner
@@ -232,6 +233,7 @@ def run():
                 exits.advance(db, s, (learner.ML, learner.LEAD))
                 guard.advance(db, s, learner.ML)
                 mirror.advance(db, s, learner.ML)
+                frames.advance(db, s)
             tmp = STATE.with_suffix(".tmp")
             tmp.write_text(json.dumps(s, ensure_ascii=False))
             tmp.replace(STATE)

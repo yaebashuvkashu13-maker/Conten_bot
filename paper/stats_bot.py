@@ -1,4 +1,6 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
+import frames
+FRAMES = "📈 Таймфреймы"
 import level2
 
 import datetime as dt
@@ -17,7 +19,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -106,13 +108,13 @@ def main():
 
     marker = Path("stats-offset")
 
-    def send():
+    def send(detail=False):
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=snapshot()[:4000],
+            text=frames.report(level2.STATE) if detail else snapshot()[:4000],
             reply_markup=dict(
-                keyboard=[[dict(text=BUTTON)]], resize_keyboard=True, is_persistent=True
+                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)]], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:
@@ -128,8 +130,9 @@ def main():
                 timeout=25 if marker.exists() else 0,
                 allowed_updates=["message"],
             )
-            if any(requested(u, owner) for u in updates):
-                send()
+            requests = {u["message"]["text"].strip() in (FRAMES,"/frames") for u in updates if requested(u,owner)}
+            for detail in requests:
+                send(detail)
             if updates or not marker.exists():
                 if updates:
                     offset = updates[-1]["update_id"] + 1

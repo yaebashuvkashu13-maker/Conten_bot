@@ -1,0 +1,88 @@
+name: Study multi-minute paper signals
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/frames.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper level2.py stats_bot.py frames.py test_frames.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          echo "bd6b69e7cf90a93066b32232808870272fadcdbc87974ea838ec5632038dc488  $app/level2.py" |sha256sum -c -
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_frames
+          echo "579b7285ac52d8f93609eaee0d931731c016681df93f7ac20d2fb7d6a2f527cd  $app/stats_bot.py" |sha256sum -c -
+          cp "$app/stats_bot.py" oldstats
+          cp "$app/level2.py" previous
+          trap 'cp oldstats "$app/stats_bot.py"; cp previous "$app/level2.py"; systemctl restart arvi-level2 arvi-stats' ERR
+          install -m644 frames.py test_frames.py level2.py stats_bot.py "$app/"
+          systemctl restart arvi-level2
+          for i in {1..45}; do grep -q '"frames1"' /var/lib/arvi-level2/model.json && break; sleep 2; done
+          runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import level2,json,stats_bot
+          assert "frames1" in json.loads(level2.STATE.read_text())
+          assert 100<len(stats_bot.frames.report(level2.STATE))<4000
+          msg=stats_bot.snapshot()
+          assert "Зеркало" in msg and "Выходы 30 с" in msg and len(msg)<4000 and ("0,07%" in msg or "ждём полные" in msg)
+          PY
+          systemctl restart arvi-stats
+          sleep 8
+          systemctl is-active arvi-stats arvi-level2 arvi-paper
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          UP
+          echo LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUFpbTE2MlJHQ2xKc2kyZjVqRzZ5cgpZY2JVcDRUdVFVWFJTenZiNm45M3hJNFNQN2szVzl1eVJ5a3lyUXFiMUk4bDBzWHJxS2JOM1QyWkMrSHRieTRVCkk2QTRPdVppSUt5RGd2ZHpzTVkwU1Fib0JYUVpWOGU5V3RMUm5nL3VYU25QNXFnRnpkMkpsN2VHSlRJRmVaWXAKMnJCTXdrbXVWbXo3UFZDVVJYbG1Hck9ZOXJtY0xrSVQ5TmE2eG9wNWdmb1NLSFJBUFZ1bHlaOER0N09iNFFIcwpnWGJJdklpSTNsZkpqV3ZvSnpHTi9YZmR5VkRpdXpRQkhnSWNndll6RHkzWkhub0FqVWtpRXR4V2F5bURNbkYzCnU0VjdLL0E1WWw2MzRWdktxN3F3aTJHOXdhVk5pWTVBa2lTQWRDRkEzQnZmK2RIVzRrdzV1b08rYUU4a0RjTysKendnSERCekpCd3NsUkU3a3ppdytTS2lxTjRWVWN4Vmh2K0VYb2Fib0pJU3B1Z1B5a0d1ZFBIbHd4akgzSFBzcAoxQmRFb01KdmY2MC8xamRkZW1vaG9WU21idnorT1dPdFo4R0hlVCtnVTd0MzdsNmRMQ2Q4eC9iejFWODNqVGl3CngwaGt6eWtQdlJUSHo3S1hHM250WW13Mi9uMGVDSndUYlgvY0hYUjRRNkFUQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg== |base64 -d > public.pem
+          remote "runuser -u arvi-report -- env PYTHONPATH=/opt/arvi-paper python3 -B -" <<'PY' >parts
+          import json,level2,frames,base64,zlib,sqlite3
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          db.execute("BEGIN")
+          state={}
+          for _ in range(8):
+              frames.advance(db,state)
+              m=state["frames1"]
+              if m["next"]+60>m["cut"]:break
+          g=m['past']
+          for r in g['rows'].values():
+              for x in r:x[2]=round(x[2],2)
+          data=zlib.compress(json.dumps(g).encode())
+          for i in range(0,len(data),150):print(base64.b64encode(data[i:i+150]).decode())
+          PY
+          while read -r line; do
+            echo "sealed=$(printf %s "$line" | openssl pkeyutl -encrypt -pubin -inkey public.pem -pkeyopt rsa_padding_mode:oaep | base64 -w0)"
+          done <parts
+          remote 'curl -sS --max-time 6 --cacert /opt/arvi-paper/root.crt -o /dev/null -w "stream_http=%{http_code}" -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: $(openssl rand -base64 16)" https://invest-public-api.tbank.ru/ws' || true
