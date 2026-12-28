@@ -1,0 +1,78 @@
+name: Install MLBB interval filter
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/intervals.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 12762d3020b6cef4061f9b2f983ef663c1a2829d
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 358d62f05660126c0abbb80fb0842b1e338d20c4
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/mlbb_ready.py base/scripts/mlbb_ready.py tests/test_overlap.py | remote "tar xf - -C $d"
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          app=/opt/metro-bot/app/scripts
+          py=/opt/metro-bot/venv/bin/python
+          chmod 755 .
+          chmod -R a+rX scripts tests
+          for f in mlbb_ready.py; do
+            cmp -s "$app/$f" "base/scripts/$f" || cmp -s "$app/$f" "scripts/$f" || { echo "::error::Unexpected version $f"; exit 1; }
+          done
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p test_overlap.py
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app "$py" -B -c 'import pubg_auto,mlbb_ready;assert pubg_auto.pipeline.MLBB and hasattr(mlbb_ready.mix,"series_overlay")'
+          mkdir previous
+          cp "$app"/mlbb_ready.py previous/
+          trap 'cp previous/*.py "$app/";systemctl restart metro' ERR
+          install -m644 scripts/*.py "$app/"
+          systemctl restart metro
+          sleep 15
+          systemctl is-active --quiet metro
+          for f in scripts/*.py; do cmp "$f" "$app/${f##*/}"; done
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          cd "$wd"
+          trap - ERR
+          "$py" - <<'PY'
+          import sqlite3
+          db=sqlite3.connect("file:mlbb-only.sqlite3?mode=ro",uri=True)
+          print("::notice::pending overlaps",db.execute("""select count(*) from ml_selection a join ml_selection b on a.source=b.source and a.uid!=b.uid and a.start<b.end and b.start<a.end where a.state in ('ready','review') and a.uid not in (select uid from ml_shown) and (b.state in ('ready','review','sent','sending','recut') or b.uid in (select uid from ml_shown))""").fetchone()[0])
+          print("::notice::recent",db.execute("select hero,source,round(start,1),round(end,1),state from ml_selection join ml_shown using(uid) where hero in ('Layla','Melissa') order by stamp desc limit 6").fetchall())
+          PY
+          UP
