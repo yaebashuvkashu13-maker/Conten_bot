@@ -1,6 +1,7 @@
 """Read-only paper-trade replay. No broker token, order client or Telegram sender."""
 
 import json
+import mirror
 import guard
 import exits, learner
 import math
@@ -216,7 +217,7 @@ def status(path=STATE):
                 f"\nКандидаты {s['shadow']:+.2f} ₽ · исходные {s['control']:+.2f} ₽"
                 f"\nБлоков {s['blocks']} · замен {s['version']} · вне депозита"
             )
-        return line + "\n\n" + exits.report(s) + "\n\n" + guard.report(s)
+        return line + "\n\n" + exits.report(s) + "\n\n" + guard.report(s) + "\n\n" + mirror.report(s)
     except (OSError, ValueError, KeyError, TypeError):
         return "Уровень 2 · статистика недоступна"
 
@@ -230,6 +231,7 @@ def run():
                 advance(db, s)
                 exits.advance(db, s, (learner.ML, learner.LEAD))
                 guard.advance(db, s, learner.ML)
+                mirror.advance(db, s, learner.ML)
             tmp = STATE.with_suffix(".tmp")
             tmp.write_text(json.dumps(s, ensure_ascii=False))
             tmp.replace(STATE)
