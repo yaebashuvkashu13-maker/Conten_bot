@@ -1,0 +1,78 @@
+name: Shadow exit and entry evaluation
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/guard.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper level2.py guard.py test_guard.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          echo "b9c616bd297458c6c0dd99d21a9868aa4b1499c68e298569fc4acac550769fc5  $app/level2.py" |sha256sum -c -
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_guard
+          cp "$app/level2.py" previous
+          trap 'cp previous "$app/level2.py"; systemctl restart arvi-level2 arvi-stats' ERR
+          install -m644 guard.py test_guard.py level2.py "$app/"
+          systemctl restart arvi-level2
+          for i in {1..45}; do grep -q '"guard1"' /var/lib/arvi-level2/model.json && break; sleep 2; done
+          runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import level2,json,stats_bot
+          assert "guard1" in json.loads(level2.STATE.read_text())
+          msg=stats_bot.snapshot()
+          assert "Выходы 30 с" in msg and len(msg)<4000 and ("0,07%" in msg or "ждём полные" in msg)
+          PY
+          systemctl restart arvi-stats
+          sleep 8
+          systemctl is-active arvi-stats arvi-level2 arvi-paper
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          UP
+          echo LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUFpbTE2MlJHQ2xKc2kyZjVqRzZ5cgpZY2JVcDRUdVFVWFJTenZiNm45M3hJNFNQN2szVzl1eVJ5a3lyUXFiMUk4bDBzWHJxS2JOM1QyWkMrSHRieTRVCkk2QTRPdVppSUt5RGd2ZHpzTVkwU1Fib0JYUVpWOGU5V3RMUm5nL3VYU25QNXFnRnpkMkpsN2VHSlRJRmVaWXAKMnJCTXdrbXVWbXo3UFZDVVJYbG1Hck9ZOXJtY0xrSVQ5TmE2eG9wNWdmb1NLSFJBUFZ1bHlaOER0N09iNFFIcwpnWGJJdklpSTNsZkpqV3ZvSnpHTi9YZmR5VkRpdXpRQkhnSWNndll6RHkzWkhub0FqVWtpRXR4V2F5bURNbkYzCnU0VjdLL0E1WWw2MzRWdktxN3F3aTJHOXdhVk5pWTVBa2lTQWRDRkEzQnZmK2RIVzRrdzV1b08rYUU4a0RjTysKendnSERCekpCd3NsUkU3a3ppdytTS2lxTjRWVWN4Vmh2K0VYb2Fib0pJU3B1Z1B5a0d1ZFBIbHd4akgzSFBzcAoxQmRFb01KdmY2MC8xamRkZW1vaG9WU21idnorT1dPdFo4R0hlVCtnVTd0MzdsNmRMQ2Q4eC9iejFWODNqVGl3CngwaGt6eWtQdlJUSHo3S1hHM250WW13Mi9uMGVDSndUYlgvY0hYUjRRNkFUQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg== |base64 -d > public.pem
+          result=$(remote "runuser -u arvi-report -- python3 -B -" <<'PY' | openssl pkeyutl -encrypt -pubin -inkey public.pem -pkeyopt rsa_padding_mode:oaep | base64 -w0
+          import json,sqlite3,guard,learner,level2
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          db.execute("CREATE TEMP VIEW trades AS SELECT rowid AS rowid,* FROM main.trades WHERE end<=1798455905.63")
+          state={}
+          guard.advance(db,state,learner.ML)
+          def stats(g):
+              return [g['n'],g['miss'],g['wins'],[round(x,2) for x in g['pnl']],g['hits'],[round(x,4) for x in g['errors']]]
+          print(json.dumps([stats(state['guard1']),stats(json.loads(level2.STATE.read_text())['guard1'])],separators=(',',':')))
+          PY
+          )
+          echo "sealed=$result"
