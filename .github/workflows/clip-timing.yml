@@ -1,0 +1,65 @@
+name: Check clip timing
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/clip-timing.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: e58c060fdfd912dd35a96787272b62f243cfbfee
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: a85f9375e276bdd2ea0ffb588b59cd216050e245
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "runuser -u metro-bot -- python3 -B -" <<'PY'
+          import hashlib,sqlite3,json
+          db=sqlite3.connect('file:/var/lib/metro-bot/mlbb-only.sqlite3?mode=ro',uri=True)
+          rows=db.execute("""SELECT s.uid,s.source,s.start,s.end FROM ml_selection s LEFT JOIN ml_shown h USING(uid)
+          LEFT JOIN reels r ON r.id=s.clip_id WHERE coalesce(h.msg,r.msg) IS NOT NULL ORDER BY coalesce(h.msg,r.msg) DESC LIMIT 10""").fetchall()
+          counts=[0]*6
+          for uid,key,a,b in rows:
+              for event,tier,raw in db.execute("SELECT event,tier,details FROM ml_evidence WHERE source=?",(key,)):
+                  if hashlib.sha256(f"{key}:{event}".encode()).hexdigest()[:24]!=uid: continue
+                  detail=json.loads(raw)
+                  times=detail.get("changes") or []
+                  counts[0]+=1
+                  counts[1]+=bool(times)
+                  counts[2]+=not times and tier==3
+                  counts[3]+=not times and tier>=4
+                  counts[4]+=bool(detail.get("intro"))
+                  counts[5]+=not times and event-a < (45 if tier>=4 else 24)-0.1
+          print("::notice::timing",len(rows),counts)
+          PY
