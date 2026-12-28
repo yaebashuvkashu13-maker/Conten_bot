@@ -1,0 +1,69 @@
+name: Review simulated exits
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/windows.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Read paper quotes
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          echo LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQm9qQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FZOEFNSUlCaWdLQ0FZRUFpbTE2MlJHQ2xKc2kyZjVqRzZ5cgpZY2JVcDRUdVFVWFJTenZiNm45M3hJNFNQN2szVzl1eVJ5a3lyUXFiMUk4bDBzWHJxS2JOM1QyWkMrSHRieTRVCkk2QTRPdVppSUt5RGd2ZHpzTVkwU1Fib0JYUVpWOGU5V3RMUm5nL3VYU25QNXFnRnpkMkpsN2VHSlRJRmVaWXAKMnJCTXdrbXVWbXo3UFZDVVJYbG1Hck9ZOXJtY0xrSVQ5TmE2eG9wNWdmb1NLSFJBUFZ1bHlaOER0N09iNFFIcwpnWGJJdklpSTNsZkpqV3ZvSnpHTi9YZmR5VkRpdXpRQkhnSWNndll6RHkzWkhub0FqVWtpRXR4V2F5bURNbkYzCnU0VjdLL0E1WWw2MzRWdktxN3F3aTJHOXdhVk5pWTVBa2lTQWRDRkEzQnZmK2RIVzRrdzV1b08rYUU4a0RjTysKendnSERCekpCd3NsUkU3a3ppdytTS2lxTjRWVWN4Vmh2K0VYb2Fib0pJU3B1Z1B5a0d1ZFBIbHd4akgzSFBzcAoxQmRFb01KdmY2MC8xamRkZW1vaG9WU21idnorT1dPdFo4R0hlVCtnVTd0MzdsNmRMQ2Q4eC9iejFWODNqVGl3CngwaGt6eWtQdlJUSHo3S1hHM250WW13Mi9uMGVDSndUYlgvY0hYUjRRNkFUQWdNQkFBRT0KLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg== |base64 -d > public.pem
+          remote "runuser -u arvi-report -- python3 -B -" <<'PY' >parts
+          import sqlite3,json,base64,zlib
+          db=sqlite3.connect('file:/var/lib/arvi-paper/paper.db?mode=ro',uri=True)
+          db.execute('BEGIN')
+          rows=list(db.execute("select start,end,side,entry,pnl,reason from trades where name='Обучение 30с' order by end"))
+          out=[len(rows)]
+          for j in range(37,len(rows)+1):
+              a=rows[j-37:j]
+              if sum(x[2]==1 for x in a)!=9 or sum(x[4]>0 for x in a)!=13 or round(sum(x[4] for x in a),2)!=-102.29 or round(sum(max(x[4],0) for x in a),2)!=56.21:continue
+              if [sum(x[5]==r for x in a) for r in ['target','stop','timeout']]!=[3,8,26]:continue
+              details=[]
+              for i,(start,end,side,entry,pnl,why) in enumerate(a,1):
+                  q=list(db.execute("select t,bid,ask from quotes where t>? and t<=? order by t",(start,end)))
+                  pts=[(t-start,10000*side*((b*.99995 if side==1 else ask*1.00005)/entry-1)) for t,b,ask in q]
+                  good=[t for t,v in pts if v>0]
+                  hold=best=0
+                  since=None
+                  for t,v in pts:
+                      if v<=0:since=None
+                      elif since is None:since=t
+                      else:best=max(best,t-since)
+                  details.append([i,side,round(pnl,2),why[0:2],len(pts),round(max((v for t,v in pts),default=-999),3),len(good),round(best,2),round(min(good,default=-1),2),int(bool(q) and q[-1][0]==end)])
+              out=[j,a[0][0],a[-1][1],details]
+              break
+          data=zlib.compress(json.dumps(out).encode())
+          for i in range(0,len(data),150):print(base64.b64encode(data[i:i+150]).decode())
+          PY
+          while read -r line; do
+            echo "sealed=$(printf %s "$line" | openssl pkeyutl -encrypt -pubin -inkey public.pem -pkeyopt rsa_padding_mode:oaep | base64 -w0)"
+          done <parts
