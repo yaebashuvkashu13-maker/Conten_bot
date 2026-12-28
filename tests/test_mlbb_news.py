@@ -30,7 +30,7 @@ class Review(unittest.TestCase):
             for i,code in enumerate(['other','TG_tspiritmlbb_1','TG_mlbb_148','TG_team_yandex_mlbb_1009']+['TG_cayen_mlb_'+str(i) for i in range(6)]):
                 self.db.execute("INSERT INTO news(code,title,created) VALUES(?,?,?)",(code,'Новый герой '+str(i),n.time.time()))
         with patch.object(n,'telegram_feed',return_value=([],{'tspiritmlbb','mlbb','team_yandex_mlbb'})) as feed:
-            self.assertEqual(n.scan_tg(self.db,self.target,manual=True),7)
+            self.assertEqual(n.scan_tg(self.db,self.target,manual=True),len(n.TG_BASE))
             self.assertFalse(any(c.args[0].lower()=='tspiritmlbb' for c in feed.call_args_list))
         self.api.side_effect=[dict(message_id=i) for i in range(10,16)]
         with patch.object(n.time,'sleep'):

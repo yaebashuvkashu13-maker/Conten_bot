@@ -219,6 +219,48 @@ def frames_present(path, start, changes, times, thumbs, source):
         cap.release()
 
 
+def review_lead(hits, event, tier, ts, reads, motion):
+    """Estimate a start for human review only. Never upgrade weak evidence."""
+    # When a lower banner is present, bound only the kills preceding that banner.
+    anchor, rank = event, tier
+    for level in range(tier - 1, 1, -1):
+        times = [t for t, n in hits if n == level and 0.4 <= anchor-t <= 9.5]
+        if not times:
+            break
+        anchor, rank = min(times), level
+    earliest = anchor - 9 * (rank - 1) - 1
+    # Incomplete OCR can still locate a series if a single layout has repeated
+    # readings on each plateau, constant deaths and no jumps or scene cuts.
+    rows = [(t,d,m) for t,d,m in zip(ts,reads,motion)
+            if earliest-4 <= t <= event+2]
+    candidates = []
+    for mode in ("live","replay"):
+        stable = []
+        prev = None
+        for t,d,m in rows:
+            value = d.get(mode)
+            if m > 50:
+                stable.clear()
+                prev = None
+            if value and prev == value and (not stable or stable[-1][1] != value):
+                stable.append((t-0.5,value))
+            prev = value
+        rises = []
+        for (_,a),(t,b) in zip(stable,stable[1:]):
+            if b[1]!=a[1] or b[0]-a[0] not in (0,1) or b[2]-a[2] not in (0,1):
+                rises.clear()
+            elif b[0]>a[0]:
+                rises.append(t)
+        seq = rises[-tier:]
+        if (len(seq)==tier and event-2 <= seq[-1] <= event+1 and
+                all(y-x<=9 for x,y in zip(seq,seq[1:])) and
+                (rank==tier or abs(seq[rank-1]-anchor)<=2)):
+            candidates.append(seq[0])
+    if len(candidates)==1:
+        return candidates[0], "KDA приблизительно"
+    return earliest, "по баннерам" if rank<tier else "запас"
+
+
 def prepare(
     db,
     key,
@@ -241,7 +283,8 @@ def prepare(
     height = source["height"]
     ROOT.mkdir(exist_ok=True)
     added = 0
-    for event, tier in fights(banners(path, offset, span, pulse)):
+    hits = list(banners(path, offset, span, pulse))
+    for event, tier in fights(hits):
         if not 3 <= tier <= 5 or not start <= event < stop:
             continue
         if not room() or count(db) >= CFG["capacity"]:
@@ -253,11 +296,11 @@ def prepare(
             continue
         evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse)
         state = evidence.state
-        first = (
-            evidence.times[0]
-            if evidence.times
-            else max(0, event - (41 if tier >= 4 else 9 * (tier - 1) + 2))
-        )
+        if evidence.times:
+            first, timing = evidence.times[0], "KDA"
+        else:
+            first, timing = review_lead(hits, event, tier, ts, reads, motion)
+        first = max(0, first)
         a = max(0, last + 1, first - 4)
         b = min(
             max(event, evidence.times[-1] if evidence.times else event) + 5,
@@ -305,10 +348,13 @@ def prepare(
             reason=reason,
             layout=evidence.layout,
             coverage=evidence.confidence,
+            timing=timing,
             changes=evidence.times,
             ts=ts,
             kda=reads,
         )
+        if state == "review":
+            reason += " · начало: " + timing
         if state in ("ready", "review"):
             uid = hashlib.sha256(f"{key}:{event}".encode()).hexdigest()[:24]
             full, preview = files(uid)
@@ -316,7 +362,7 @@ def prepare(
             overlay = ""
             if state == "ready" and len(evidence.times) == tier:
                 overlay = mix.series_overlay(uid, hero[0], evidence.times, a, b-a,
-                                             source["width"], source["height"])
+                                             source.get("width",0), source["height"])
             details["intro"] = "series_v1" if overlay else "plain"
             if not mix.render(path, full, a, b - a, lead_in=4, long_series=True,
                               **({"overlay": overlay} if overlay else {})):

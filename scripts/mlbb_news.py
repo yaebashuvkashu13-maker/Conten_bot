@@ -86,11 +86,12 @@ def collect(config, db, extra=False):
 
 
 # Public Telegram previews only. No account session, invites or arbitrary URLs.
-TG_BASE = ('infomlbb','RedMoon_MLBB','cayen_mlb','mlbbcis','mlbbesports','AuroraMLBB','Aurevia_MLBB')
+TG_BASE = ('eternal_mlbb','warbarbie_mlbb','infomlbb','RedMoon_MLBB','cayen_mlb','mlbbcis','mlbbesports','AuroraMLBB','Aurevia_MLBB')
 TG_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_]{2,21}[A-Za-z0-9]')
 NO_CODES = re.compile(r'промо[\s_-]*код|код[ыа]?\s+(?:на наград|активац|обмен)|(?:promo|redeem|redemption|gift|bonus|kode)[\s_-]*(?:code|redeem)|\bredeem\b|cdkey',re.I)
 TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|ставк[аиу]|букмекер|казино|розыгрыш|разыгр|конкурс|реклам|партн[её]р|призов[а-я]* за|скидк|закаж|оплат|подписывай|переходи|покупай|рефераль|пополни|топап|store\b|giveaway|sponsor|top[ -]?up|shop now|join now|#ad\b|realme|1xbet|\.ru\b|\.com\b',re.I)
-TG_TOPIC = re.compile(r'скин|облик|геро|событи|патч|сезон|баланс|турнир|утечк|обновлен|коллаб|бафф|нерф|анонс|чемпионат|жеребь|плей-офф|финал|результат|трансфер|состав|\b[mм]\d+\b|wild card|драфт|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|season|playoff|roster',re.I)
+PLAY = re.compile(r'стратег|тактик|сборк|механик|комбо|контрпик|контрить|ротаци|драфт(?!ы)|strategy|rotation|combo|build\b',re.I)
+TG_TOPIC = re.compile(PLAY.pattern+r'|скин|облик|геро|событи|патч|сезон|баланс|турнир|утечк|обновлен|коллаб|бафф|нерф|анонс|чемпионат|жеребь|плей-офф|финал|результат|трансфер|состав|\b[mм]\d+\b|wild card|драфт|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|season|playoff|roster',re.I)
 TG_IMAGE = re.compile(r"https://cdn\d+\.(?:telesco\.pe|cdn-telegram\.org)/file/[\w.=-]+")
 def origin_url(code):
     if code.startswith("IGV_"):
@@ -130,11 +131,25 @@ def parse_feed(name,html):
         stamp=msg.select_one('time[datetime]')
         if not (match and stamp and text): continue
         caption=' '.join(text.get_text(' ',strip=True).split())
+        if name.lower()=='warbarbie_mlbb':
+            if not PLAY.search(caption[:180]) or re.search('spirit|яндекс|yandex|спирит',caption,re.I):
+                continue
+        if name.lower() in ('eternal_mlbb','redmoon_mlbb'):
+            marker = (r'\s+#EternalMLBB\b' if name.lower()=='eternal_mlbb'
+                      else r'\s+🌕\s*RedMoon\s*[—–-]\s*новости по MLBB')
+            clean=re.split(marker,caption,1,flags=re.I)[0].strip()
+            if clean!=caption:
+                for link in text.select('a[href]'):
+                    label=link.get_text(' ',strip=True)
+                    if label and label not in clean and re.search('алмаз|донат|только здесь|#EternalMLBB',label,re.I):
+                        link.decompose()
+                caption=clean
         if name.lower()=='k1son25':
             if NO_CODES.search(caption) or TG_AD.search(caption) or re.search('стрим|twitch|розыгрыш|донат',caption,re.I):
                 continue
             caption=re.sub(r'🔵 TG 🔵 ЧАТ 🔵 VK 🔵 YouTube$','',caption).strip()
         if name.lower()=='redmoon_mlbb':
+            if re.search('экзамен|пойду|мой стрим',caption,re.I): continue
             caption=re.split(r'\s+Выгодно оформить пополнение алмазов',caption,1,flags=re.I)[0]
         if name.lower()=='cayen_mlb':
             caption=re.split(r'\s+❤️?\s*Дайтимчик\b',caption,1,flags=re.I)[0]
@@ -193,6 +208,7 @@ def scan_tg(db, channel, manual=False):
         with db:
             if not db.execute("INSERT OR IGNORE INTO tg_checks VALUES(?,0,0)",(bucket,)).rowcount: return
     active=list(TG_BASE)+[x for x, in db.execute("SELECT name FROM tg_sources WHERE enabled=1")]
+    active=list({x.lower():x for x in active}.values())
     skip={"tspiritmlbb","mlbb","team_yandex_mlbb"}|{n.lower() for n in active}|{channel.lstrip('@').lower()}
     added=checked=0
     candidates=set()
@@ -300,6 +316,7 @@ def ingest(db, row):
     title = " ".join(re.sub(r"https?://\S+|[#@]\S+", "", caption).split())[:650]
     topic = (r"end season sale|m[0-9]+ pass|skin|hero|event|patch|buff|nerf|revamp|starlight|update|"
              r"collab|leak|m[0-9] world|mpl|нов|скин|геро|событи|патч|сезон|баланс|облик|турнир|утечк")
+    topic += "|" + PLAY.pattern
     if video:
         topic += r"|showcase|skill|mechanic|trailer|ability|efek|обзор|механик|навык"
     if (len(title)<(5 if video else 14) or not (re.search(topic,title,re.I) or (code.startswith("TG_") and TG_TOPIC.search(title))) or PROMOTION.search(title)
@@ -661,8 +678,11 @@ def previews(db, owner, api, channel, manual=False, instagram=False):
     if slots <= 0:
         return 0
     sent=0
-    for code, title, photo, saved in db.execute(
-            "SELECT code,title,photo,text FROM news WHERE state='ready' AND code NOT GLOB 'TG_tspiritmlbb_*' AND code NOT GLOB 'TG_mlbb_[0-9]*' AND code NOT GLOB 'TG_team_yandex_mlbb_*' AND (?=0 OR ((code GLOB 'TG_*')=? AND created>=?)) ORDER BY created DESC",(manual or instagram,not instagram,time.time()-86400)).fetchall():
+    candidates = db.execute(
+            "SELECT code,title,photo,text FROM news WHERE state='ready' AND code NOT GLOB 'TG_tspiritmlbb_*' AND code NOT GLOB 'TG_mlbb_[0-9]*' AND code NOT GLOB 'TG_team_yandex_mlbb_*' AND (?=0 OR ((code GLOB 'TG_*')=? AND created>=?)) ORDER BY created DESC",(manual or instagram,not instagram,time.time()-86400)).fetchall()
+    if manual or instagram:
+        candidates.sort(key=lambda r: bool(PLAY.search(r[1] or "")), reverse=True)
+    for code, title, photo, saved in candidates:
         try:
             if NO_CODES.search(title): continue
             body = saved or render(title, code)
@@ -714,10 +734,36 @@ def previews(db, owner, api, channel, manual=False, instagram=False):
     return sent
 
 
+def storyboard(body):
+    topic = " ".join(body.split("\n\nИсточник ")[0].split())
+    if PLAY.search(topic):
+        beats = ("Останови кадр перед решением. «Как бы ты сыграл здесь?»",
+                 "Отметь на карте угрозу и два возможных хода.",
+                 "Покажи выбор игрока и результат без склеек.",
+                 "Повтори ключевой момент и объясни, как этому помешать.")
+    elif re.search("патч|бафф|нерф|баланс|buff|nerf|patch|изменени",topic,re.I):
+        beats = ("Покажи результат. «Что изменилось в бою?»",
+                 "Выдели одну строку патча и версию сервера.",
+                 "Сравни до и после на одинаковом уровне и с теми же предметами.",
+                 "Назови одно действие, которое стоит изменить в игре.")
+    elif re.search("скин|облик|skin",topic,re.I):
+        beats = ("Начни с самого заметного эффекта без названия облика.",
+                 "Покажи героя и обычную версию навыка.",
+                 "Повтори тот же навык в новом облике с того же ракурса.",
+                 "Сравни эффекты рядом. «Какой лучше видно в замесе?»")
+    else:
+        beats = ("Покажи самый важный кадр новости.",
+                 "Назови событие и уточни источник.",
+                 "Покажи подтверждение крупно, выдели одну деталь.",
+                 "Объясни, что это меняет для игрока. Слухи отметь отдельно.")
+    return "🎬 Черновик · "+topic[:220]+"\n\n"+"\n".join(
+        t+" с · "+v for t,v in zip(("0–2","2–6","6–15","15–20"),beats))
+
+
 def keyboard(code, version=0):
     suffix = f":{version}" if version else ""
     return {"inline_keyboard": [
-        [dict(text="✏️ Изменить описание", callback_data="news:edit:"+code)],
+        [dict(text="✏️ Изменить описание", callback_data="news:edit:"+code), dict(text="🎬 Сценарий",callback_data="news:script:"+code)],
         [dict(text="✅ Опубликовать", callback_data="news:yes:"+code+suffix),
          dict(text="❌ Отклонить", callback_data="news:no:"+code+suffix)]]}
 
@@ -919,7 +965,7 @@ def decide(db, q, owner, api, channel):
     undo = re.fullmatch(r"news:undo:([0-9]{10})", q.get("data", ""))
     if undo and owner > 0 and msg.get("chat", {}).get("id") == q.get("from", {}).get("id") == owner:
         return unschedule(db, owner, api, channel, msg.get("message_id"), int(undo[1]))
-    match = re.fullmatch(r"news:(yes|no|edit|p[0-9]{1,2}):([\w-]{4,40})(?::([0-9]{1,12}))?", q.get("data", ""))
+    match = re.fullmatch(r"news:(yes|no|edit|script|p[0-9]{1,2}):([\w-]{4,40})(?::([0-9]{1,12}))?", q.get("data", ""))
     if (not match or q.get("from", {}).get("id") != owner or
             msg.get("chat", {}).get("id") != owner or owner <= 0):
         return "Нет доступа"
@@ -932,6 +978,12 @@ def decide(db, q, owner, api, channel):
             return "Уже обработано или устарело"
         if row[1] < time.time()-36*3600:
             action = "expired"
+        elif action == "script":
+            draft = storyboard(row[2] or "")
+            db.commit()
+            api("sendMessage",json=dict(chat_id=owner,text=draft,disable_web_page_preview=True,
+                reply_parameters=dict(message_id=msg["message_id"])))
+            return "Черновик сценария"
         elif action == "edit":
             return ask_edit(db, msg, owner, api)
         else:
