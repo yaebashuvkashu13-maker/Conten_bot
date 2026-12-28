@@ -162,7 +162,10 @@ def poll(owner):
     db = connect()
     mlbb_news.start(owner, api)
     import mlbb_translate
-    if pipeline.MLBB: mlbb_translate.init(db)
+    if pipeline.MLBB:
+        import mlbb_traffic
+        mlbb_traffic.init(db)
+        mlbb_translate.init(db)
     if pipeline.MLBB:
         with db:
             db.execute("UPDATE reels SET state='check' WHERE state='sending'")
@@ -180,11 +183,12 @@ def poll(owner):
                 json={
                     "offset": offset,
                     "timeout": 25,
-                    "allowed_updates": ["callback_query", "message"],
+                    "allowed_updates": ["callback_query", "message"] + (["chat_member"] if pipeline.MLBB else []),
                 },
             ):
                 guard.pulse()
                 msg=update.get("message",{})
+                if pipeline.MLBB and mlbb_traffic.handle(db,api,update,owner,mlbb_news.CONFIG):continue
                 if pipeline.MLBB and mlbb_translate.handle(db,api,update,owner):continue
                 if (pipeline.MLBB and owner>0 and msg.get("text")=="/vk" and
                         msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id")):
@@ -206,7 +210,7 @@ def poll(owner):
                                 db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
                             if query:
                                 answer=pipeline.mlbb_mode.ready.decide(db,query["data"],origin["message_id"])
-                                if answer in ("Отклонено","🤖 Отмечено. Ролик пропущен"):
+                                if answer in ("Отклонено","🤖 Отмечено. Ролик пропущен","Не тот герой. Новые нарезки из этой записи исключены"):
                                     api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=origin["message_id"],reply_markup={"inline_keyboard":[]}))
                                 api("answerCallbackQuery",json=dict(callback_query_id=query["id"],text=answer))
                             else:
@@ -503,6 +507,9 @@ def refresh_buttons(db, q, owner, saved):
                 }
                 for a, label in ACTIONS.items()
                 if a not in ("yes", "no", "why")
+                and not (a=="hero" and any(
+                    b.get("callback_data","").startswith("kda:hero:") for row in old for b in row
+                ))
             ]
             rows.extend(buttons[n : n + 2] for n in range(0, len(buttons), 2))
     rows.extend(r for r in old if r and r[0].get("callback_data","").startswith(("reel:","kda:bots:")))

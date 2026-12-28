@@ -269,6 +269,7 @@ def process(db, bot, owner):
             phase = "replace"
         with db:
             db.execute("BEGIN IMMEDIATE")
+            ready.quality.log_edit(db,uid,action,old_a,old_b,a,b)
             db.execute("UPDATE ml_selection SET start=?,end=? WHERE uid=?", (a, b, uid))
             db.execute("UPDATE clips SET start=?,end=? WHERE id=?", (a, b, k))
             db.execute("UPDATE video_length SET seconds=? WHERE id=?", (b - a, k))

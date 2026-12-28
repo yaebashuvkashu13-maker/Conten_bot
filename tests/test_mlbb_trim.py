@@ -108,6 +108,7 @@ class Trim(unittest.TestCase):
         with patch.object(r, "recut_source", side_effect=ValueError):
             trim.process(self.db, bot, 123)
         self.assertEqual(self.master.read_bytes(), b"old")
+        self.assertFalse(self.db.execute("SELECT 1 FROM ml_edit_log").fetchone())
         self.assertEqual(
             self.db.execute("select state from reels").fetchone()[0], "liked"
         )
@@ -157,3 +158,5 @@ class Trim(unittest.TestCase):
                 self.db.execute("select seconds from video_length").fetchone()[0],
                 duration,
             )
+        self.assertEqual(self.db.execute("SELECT action FROM ml_edit_log ORDER BY rowid").fetchall(),
+                         [('late',), ('early',), ('tail',), ('short',)])

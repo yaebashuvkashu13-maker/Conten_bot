@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import cv2
 import numpy as np
 import metro_mix as mix
+import mlbb_quality as quality
 from mlbb_counter import inspect
 
 CFG = json.loads(
@@ -54,6 +55,7 @@ def init(db):
       source TEXT,event REAL,tier INTEGER,details TEXT,PRIMARY KEY(source,event));
     CREATE TABLE IF NOT EXISTS ml_reserve_day(day TEXT PRIMARY KEY, ready INTEGER,target INTEGER);
     """)
+    quality.init(db)
     filter_queue(db)
 
 
@@ -187,8 +189,9 @@ def choose(db):
         return None
     if recent:
         rows = [r for r in rows if r[2] != recent[0]] or rows
+    bias = quality.source_bias(db)
     return max(
-        rows, key=lambda r: r[6] + 5 * WEIGHTS.get(r[2], 1) - 10 * recent.count(r[2])
+        rows, key=lambda r: r[6] + bias.get(r[0],0) + 5 * WEIGHTS.get(r[2], 1) - 10 * recent.count(r[2])
     )
 
 
@@ -291,6 +294,13 @@ def review_lead(hits, event, tier, ts, reads, motion):
             candidates.append(seq[0])
     if len(candidates)==1:
         return candidates[0], "KDA приблизительно"
+    if not candidates:
+        sparse = quality.sparse_start(ts, reads, motion, event, tier, earliest, hits)
+        if sparse:
+            return sparse
+        quiet = quality.quiet_lead(ts, motion, hits, earliest, event)
+        if quiet:
+            return quiet
     return earliest, "по баннерам" if rank<tier else "запас"
 
 
@@ -310,7 +320,8 @@ def prepare(
 ):
     """No mutation of the legacy pending queue. Checkpoint each candidate independently."""
     hero = db.execute("SELECT name FROM ml_heroes WHERE id=?", (key,)).fetchone()
-    if not hero or hero[0] not in HEROES:
+    if (not hero or hero[0] not in HEROES or
+            db.execute("SELECT 1 FROM ml_wrong_hero WHERE source=?", (key,)).fetchone()):
         return (0, last, stop) if checkpoint else (0, last)
     source = next(v for v in mix.probe(path)["streams"] if v["codec_type"] == "video")
     height = source["height"]
@@ -346,6 +357,9 @@ def prepare(
         if b - a > 55 or b - a < 12 or a > max(0, first - 4) + 0.01 or b - event < 2:
             state, reason = "reject", "недостаточно контекста"
         if state != "reject":
+            original_a, original_b = a, b
+            anchor = max(event, evidence.times[-1] if evidence.times else event)
+            a, b, learned = quality.adjust(db,timing,a,b,first,anchor,offset+span)
             motion = [m for t, m in zip(ts, motion) if a < t < b]
             if not motion:
                 raise ValueError("Missing KDA frames")
@@ -358,6 +372,7 @@ def prepare(
                     for j in (-3, -1, 1)
                 ]
             )
+            sequence = quality.sequence(ts, thumbs, a, b)
             if (
                 overlaps(db, key, a, b) or any(
                     similar(sig, r[0])
@@ -365,6 +380,7 @@ def prepare(
                         "SELECT fingerprint FROM ml_selection WHERE fingerprint IS NOT NULL"
                     )
                 )
+                or quality.duplicate(db, sequence)
                 or db.execute(
                     """SELECT 1 FROM clips c JOIN batches b ON c.id IN (b.first_id,b.second_id,b.third_id)
                    WHERE b.source=? AND c.sent=1 AND c.start<? AND c.end>?""",
@@ -429,6 +445,17 @@ def prepare(
                 if abs(float(info["format"]["duration"]) - (b - a)) > 0.35:
                     raise ValueError("truncated MLBB series")
             with db:
+                db.execute("BEGIN IMMEDIATE")
+                if (db.execute("SELECT 1 FROM ml_wrong_hero WHERE source=?", (key,)).fetchone()
+                        or overlaps(db, key, a, b)):
+                    details.update(state="reject",reason="исходник отклонён или повтор")
+                    db.execute("INSERT INTO ml_evidence VALUES(?,?,?,?)",
+                               (key,event,tier,json.dumps(details)))
+                    continue
+                db.execute("INSERT INTO ml_cut_plan VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (uid,timing,first,anchor,original_a,original_b,a,b,learned,time.time()))
+                if sequence:
+                    db.execute("INSERT INTO ml_sequence VALUES(?,?)",(uid,sequence))
                 db.execute(
                     """INSERT INTO ml_selection(uid,source,hero,start,end,tier,state,score,reason,fingerprint,created)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
@@ -509,8 +536,10 @@ def send_review(db, api, owner, *, batch=False):
             return False
         if recent:
             rows = [r for r in rows if r[1] != recent[0]] or rows
+        bias = quality.source_bias(db)
         uid, hero, tier, why, _ = max(
-            rows, key=lambda r: r[4] - 10 * recent.count(r[1])
+            rows, key=lambda r: r[4] + bias.get(r[0],0) - 10 * recent.count(r[1])
+                        - (8 if "начало: запас" in r[3] else 0)
         )
         db.execute("INSERT INTO ml_shown VALUES(?,?,NULL)", (uid, time.time()))
         number = f"{11-remaining(db)}/10 · " if batch else ""
@@ -518,7 +547,7 @@ def send_review(db, api, owner, *, batch=False):
         note = db.execute(
             "SELECT answer FROM ml_ai WHERE kind='video' AND ref=?", (uid,)
         ).fetchone()
-        if note:
+        if note and not note[0].startswith("Нет ответа"):
             why += "\nQwen · мнение по трём кадрам\n" + note[0][:400]
     with files(uid)[1].open("rb") as f:
         result = api(
@@ -537,10 +566,11 @@ def send_review(db, api, owner, *, batch=False):
 
 
 def bots_row(uid):
-    return [dict(text="🤖 Против ботов", callback_data=f"kda:bots:{uid}")]
+    return [dict(text="🤖 Против ботов", callback_data=f"kda:bots:{uid}"),
+            dict(text="Не тот герой", callback_data=f"kda:hero:{uid}")]
 
 
-def flag_bots(db, uid, mid):
+def flag_bots(db, uid, mid, wrong_hero=False):
     # Caller holds BEGIN IMMEDIATE. Never change approved or scheduled posts.
     if not mid:
         return "Недоступно"
@@ -561,6 +591,14 @@ def flag_bots(db, uid, mid):
         ).rowcount
     if not changed:
         return "Карточка уже обработана или недоступна"
+    if wrong_hero:
+        db.execute("INSERT INTO ml_wrong_hero SELECT uid,source,hero,? FROM ml_selection WHERE uid=?",
+                   (time.time(),uid))
+        db.execute("""UPDATE ml_selection SET state='filtered'
+                      WHERE source=(SELECT source FROM ml_wrong_hero WHERE uid=?)
+                      AND state IN ('review','ready') AND uid NOT IN (SELECT uid FROM ml_shown)""",
+                   (uid,))
+        return "Не тот герой. Новые нарезки из этой записи исключены"
     db.execute(
         "INSERT INTO ml_bot_flags SELECT uid,source,hero,start,end,tier,? FROM ml_selection WHERE uid=?",
         (time.time(), uid),
@@ -588,14 +626,14 @@ def decide(db, data, mid=None):
     if (
         len(parts) != 3
         or parts[0] != "kda"
-        or parts[1] not in ("yes", "no", "cut", "bots", "3", "4", "5")
+        or parts[1] not in ("yes", "no", "cut", "bots", "hero", "3", "4", "5")
     ):
         return "Недоступно"
     _, action, uid = parts
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if action == "bots":
-            return flag_bots(db, uid, mid)
+        if action in ("bots","hero"):
+            return flag_bots(db, uid, mid, action=="hero")
         row = db.execute(
             "SELECT tier,score,reason,msg,hero FROM ml_selection LEFT JOIN ml_shown USING(uid) WHERE uid=? AND state='review'",
             (uid,),
@@ -752,6 +790,7 @@ def recut(db, bot, owner):
             for p, dest in zip((full, preview), files(uid)):
                 p.replace(dest)
             with db:
+                quality.log_edit(db,uid,"recut",a,b,start,end)
                 db.execute(
                     "UPDATE ml_selection SET start=?,end=?,state='review' WHERE uid=?",
                     (start, end, uid),

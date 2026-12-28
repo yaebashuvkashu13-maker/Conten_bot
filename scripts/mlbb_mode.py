@@ -410,6 +410,7 @@ def stats(db, roles):
         lines.append(
             f"Готово {ready.count(db)}/{ready.CFG['target']} к {ready.CFG['ready_by']} МСК · спорные {ready.count(db,'review')} /review_video · не подтверждена отправка {ready.count(db,'sending')}"
         )
+        lines.append(ready.quality.summary(db))
     lines.extend(
         f"{roles[r]} · {note}"
         for r, note in db.execute("SELECT role,note FROM activity")
