@@ -1,5 +1,7 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
 import frames
+import protect
+PROTECT = "🛡 Защита"
 FRAMES = "📈 Таймфреймы"
 import level2
 
@@ -19,7 +21,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -112,9 +114,9 @@ def main():
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=frames.report(level2.STATE) if detail else snapshot()[:4000],
+            text=protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
             reply_markup=dict(
-                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)]], resize_keyboard=True, is_persistent=True
+                keyboard=[[dict(text=BUTTON),dict(text=FRAMES),dict(text=PROTECT)]], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:
@@ -130,7 +132,7 @@ def main():
                 timeout=25 if marker.exists() else 0,
                 allowed_updates=["message"],
             )
-            requests = {u["message"]["text"].strip() in (FRAMES,"/frames") for u in updates if requested(u,owner)}
+            requests = {2 if u["message"]["text"].strip() in (PROTECT,"/protect") else u["message"]["text"].strip() in (FRAMES,"/frames") for u in updates if requested(u,owner)}
             for detail in requests:
                 send(detail)
             if updates or not marker.exists():
