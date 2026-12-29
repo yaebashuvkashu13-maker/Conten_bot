@@ -5,6 +5,7 @@ import frames
 import protect
 import regimes
 import afterexit
+import fills
 from paper import MODELS
 import mirror
 import guard
@@ -238,6 +239,7 @@ def run():
                 guard.advance(db, s, learner.ML)
                 mirror.advance(db, s, learner.ML)
                 frames.advance(db, s)
+                fills.advance(db, s, MODELS)
                 afterexit.advance(db, s, MODELS, (learner.ML, learner.LEAD))
                 regimes.advance(db, s, (learner.ML, learner.LEAD))
                 for name in (learner.ML,learner.LEAD):

@@ -1,0 +1,93 @@
+name: Compare paired slippage and target scenarios
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/fills.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper level2.py stats_bot.py fills.py test_fills.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" > "$RUNNER_TEMP/verify.log" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          echo "7f9347f187cef31d7669889643fcb62495321f4089a8c32d8dbc82071eaa8ddb  $app/level2.py" |sha256sum -c -
+          echo "9d2fc3c34e93065febdca1f9a4c0604c053f56fa82fbdf2e4b3dace3c5f7acc8  $app/stats_bot.py" |sha256sum -c -
+          test ! -f "$app/fills.py" || cmp fills.py "$app/fills.py"
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_fills
+          cp "$app/stats_bot.py" oldstats
+          cp "$app/level2.py" previous
+          trap 'cp oldstats "$app/stats_bot.py"; cp previous "$app/level2.py"; systemctl restart arvi-level2 arvi-stats' ERR
+          install -m644 fills.py level2.py stats_bot.py "$app/"
+          systemctl restart arvi-level2
+          for i in {1..45}; do grep -q '"execution_v1"' /var/lib/arvi-level2/model.json && break; sleep 2; done
+          cd "$app"
+          runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import level2,json,stats_bot,fills
+          s=json.loads(level2.STATE.read_text())[fills.KEY]
+          assert len(s["models"])==5
+          report=fills.report(level2.STATE)
+          assert 150<len(report)<3900
+          assert stats_bot.detail_for("/fills")==5
+          assert "Зеркало" in stats_bot.snapshot()
+          import base64,zlib
+          data=zlib.compress(json.dumps(s).encode())
+          for i in range(0,len(data),160):
+              print("part="+base64.b64encode(data[i:i+160]).decode())
+          PY
+          systemctl restart arvi-stats
+          sleep 8
+          for unit in arvi-stats arvi-level2 arvi-paper; do systemctl is-active --quiet "$unit"; done
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          UP
+          echo "Verified read-only reports, services active and timer disabled"
+          cat > "$RUNNER_TEMP/public.pem" <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArYxxMy9OPpbLCrmWGUBm
+          BdEDtp1umjPD/Bgj59d5FH3LTOtgRkSbjhaVSRN7UdeaCtx4ai4gF1aiVf/8YyZB
+          VBLDUxZ93vZRwkTE5vSGY03Oi66Qz6JfD0o2YkDMpMH2ppzY4kQv/QvFgvdk+R3j
+          FLrFyDupAE0wFvx7b4Uazh9bVSs/aGiVtDge2w+lWmnoaZFKJf9BPyKUvEAudCtw
+          mGuHtCdT0HE07mkvJsLndq7wCzh9HyM9zBk/iUqwRz1N5AtzTIlYnX8D84YFhp+n
+          u/muHKlorfNtvqUuZcPYEaoks9todur0hVEp+n7L15iesau08uq9UxotNjW9MDT/
+          PuDY1IPQFGvdbrOwT5t/lNer3DvTExT+QuqbKw/ZQ/brIeYHRGHfF4C0q/JsAGQO
+          GCdoZ7Rzmc+l3C4yH2wcHp0cY3WNbDRyLtgwdqjMj+24rQT5rP+hm8LH8ZiNS+qw
+          jiCEQzkmKj1zZPYnaKlFRzjGxZui9egfeYpG12rhfSkJAgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+          while read -r line; do
+            echo "sealed=$(printf %s "$line" | openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/public.pem" -pkeyopt rsa_padding_mode:oaep | base64 -w0)"
+          done < <(sed -n 's/^part=//p' "$RUNNER_TEMP/verify.log")

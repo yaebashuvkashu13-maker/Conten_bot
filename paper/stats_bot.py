@@ -1,5 +1,8 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
 import afterexit
+import fills
+EXEC = "📉 Исполнение"
+FILL_COMMANDS = {EXEC: 5, "/fills": 5, **{f"/fills{i}": 5+i for i in range(1,len(fills.NAMES)+1)}}
 AFTER = "⏱ После выхода"
 import frames
 import protect
@@ -25,7 +28,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (*FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -94,6 +97,8 @@ def snapshot():
 
 def detail_for(text):
     text = text.strip()
+    if text in FILL_COMMANDS:
+        return FILL_COMMANDS[text]
     if text in (AFTER, "/after"):
         return 4
     if text in (REGIMES, "/regimes"):
@@ -129,9 +134,9 @@ def main():
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=afterexit.report(level2.STATE) if detail==4 else regimes.report(level2.STATE) if detail==3 else protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
+            text=fills.report(level2.STATE, detail-5) if detail>=5 else afterexit.report(level2.STATE) if detail==4 else regimes.report(level2.STATE) if detail==3 else protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
             reply_markup=dict(
-                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)],[dict(text=AFTER)]], resize_keyboard=True, is_persistent=True
+                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)],[dict(text=AFTER),dict(text=EXEC)]], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:
