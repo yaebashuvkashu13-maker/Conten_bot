@@ -1,4 +1,6 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
+import afterexit
+AFTER = "⏱ После выхода"
 import frames
 import protect
 import regimes
@@ -23,7 +25,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -92,6 +94,8 @@ def snapshot():
 
 def detail_for(text):
     text = text.strip()
+    if text in (AFTER, "/after"):
+        return 4
     if text in (REGIMES, "/regimes"):
         return 3
     if text in (PROTECT, "/protect"):
@@ -125,9 +129,9 @@ def main():
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=regimes.report(level2.STATE) if detail==3 else protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
+            text=afterexit.report(level2.STATE) if detail==4 else regimes.report(level2.STATE) if detail==3 else protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
             reply_markup=dict(
-                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)]], resize_keyboard=True, is_persistent=True
+                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)],[dict(text=AFTER)]], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:
