@@ -43,6 +43,7 @@ if (
 
 def init(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS ml_speed(stage TEXT,seconds REAL,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_bot_flags(uid TEXT PRIMARY KEY,source TEXT,hero TEXT,start REAL,end REAL,tier INTEGER,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_corrections(uid TEXT PRIMARY KEY,source TEXT,start REAL,end REAL,old_tier INTEGER,new_tier INTEGER,old_score INTEGER,new_score INTEGER,reason TEXT,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_shown(uid TEXT PRIMARY KEY,stamp REAL,msg INTEGER);
@@ -104,6 +105,45 @@ def prune_overlaps(db):
 
 def files(uid):
     return ROOT / (uid + ".mp4"), ROOT / (uid + ".preview.mp4")
+
+
+def measured(db, stage, started):
+    # Keep telemetry outside user transactions and never retry a sent video for it.
+    if db.in_transaction:
+        return
+    import sqlite3
+    try:
+        with db:
+            db.execute("INSERT INTO ml_speed VALUES(?,?,?)",
+                       (stage, time.monotonic()-started, time.time()))
+            db.execute("DELETE FROM ml_speed WHERE stage=? AND rowid NOT IN "
+                       "(SELECT rowid FROM ml_speed WHERE stage=? ORDER BY rowid DESC LIMIT 50)",
+                       (stage, stage))
+    except sqlite3.Error:
+        logging.warning("MLBB timing unavailable for %s", stage)
+
+
+def speed_stats(db):
+    values = db.execute("SELECT stage,avg(seconds),count(*) FROM ml_speed "
+                        "WHERE stamp>? GROUP BY stage", (time.time()-86400,)).fetchall()
+    return "Среднее за сутки, до 50 замеров · " + " · ".join(
+        f"{stage} {avg:.1f} с ({n})" for stage,avg,n in values
+    ) if values else "Время этапов · ждём замеры"
+
+
+def unseen(db, state="review"):
+    rows = db.execute("""SELECT uid,hero FROM ml_selection s
+        WHERE state=? AND tier BETWEEN 3 AND 5
+        AND NOT EXISTS (SELECT 1 FROM ml_shown h WHERE h.uid=s.uid)
+        AND source NOT IN (SELECT source FROM holds)
+        AND source NOT IN (SELECT source FROM rejected_recordings)
+        AND source IN (SELECT id FROM ml_dates WHERE uploaded>='20260101')""", (state,))
+    return sum(hero in HEROES and all(p.is_file() for p in files(uid)) for uid,hero in rows)
+
+
+def awaiting(db):
+    return db.execute("""SELECT count(*) FROM ml_selection JOIN ml_shown USING(uid)
+                         WHERE state='review' AND msg IS NOT NULL""").fetchone()[0]
 
 
 def count(db, state="ready"):
@@ -327,7 +367,9 @@ def prepare(
     height = source["height"]
     ROOT.mkdir(exist_ok=True)
     added = 0
+    started = time.monotonic()
     hits = list(banners(path, offset, span, pulse))
+    measured(db, "поиск баннеров", started)
     for event, tier in fights(hits):
         if not 3 <= tier <= 5 or not start <= event < stop:
             continue
@@ -338,7 +380,9 @@ def prepare(
             "SELECT 1 FROM ml_evidence WHERE source=? AND event=?", (key, event)
         ).fetchone():
             continue
+        started = time.monotonic()
         evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse)
+        measured(db, "проверка серии", started)
         state = evidence.state
         if evidence.times:
             first, timing = evidence.times[0], "KDA"
@@ -390,7 +434,7 @@ def prepare(
                 state, reason = "reject", "повтор"
             elif height < 720 or (state == "ready" and points < CFG["min_score"]):
                 state, reason = "reject", "порог качества"
-            elif state == "review" and count(db, "review") >= CFG["review_limit"]:
+            elif state == "review" and unseen(db) >= CFG["review_limit"]:
                 state, reason = "deferred", "лимит проверки"
         details = dict(
             state=state,
@@ -408,6 +452,7 @@ def prepare(
             uid = hashlib.sha256(f"{key}:{event}".encode()).hexdigest()[:24]
             full, preview = files(uid)
             pulse()
+            render_start = time.monotonic()
             overlay = ""
             if state == "ready" and len(evidence.times) == tier:
                 overlay = mix.series_overlay(uid, hero[0], evidence.times, a, b-a,
@@ -428,7 +473,7 @@ def prepare(
                 state = "review"
                 reason = "Кадры серии требуют проверки после монтажа"
                 details.update(state=state, reason=reason)
-                if count(db, "review") >= CFG["review_limit"]:
+                if unseen(db) >= CFG["review_limit"]:
                     details["state"] = "deferred"
                     with db:
                         db.execute(
@@ -477,6 +522,7 @@ def prepare(
                     "INSERT INTO ml_evidence VALUES(?,?,?,?)",
                     (key, event, tier, json.dumps(details)),
                 )
+            measured(db, "монтаж с превью", render_start)
             last = b
             added += state == "ready"
         else:
@@ -549,6 +595,7 @@ def send_review(db, api, owner, *, batch=False):
         ).fetchone()
         if note and not note[0].startswith("Нет ответа"):
             why += "\nQwen · мнение по трём кадрам\n" + note[0][:400]
+    started = time.monotonic()
     with files(uid)[1].open("rb") as f:
         result = api(
             "sendVideo",
@@ -562,6 +609,7 @@ def send_review(db, api, owner, *, batch=False):
 
     with db:
         db.execute("UPDATE ml_shown SET msg=? WHERE uid=?", (result["message_id"], uid))
+    measured(db, "Telegram", started)
     return True
 
 
@@ -811,7 +859,8 @@ def recut(db, bot, owner):
 
 
 def deliver(db, bot, owner):
-    if not room():
+    # Already rendered. Keep space for DB, temporary data and fallback copy.
+    if shutil.disk_usage(".").free < 1_000_000_000:
         return False
     row = db.execute(
         """SELECT uid,source,hero,start,end,tier,score,reason,msg FROM ml_selection JOIN ml_shown USING(uid)
@@ -875,6 +924,7 @@ def deliver(db, bot, owner):
             )
         raise
     # After the API call starts a timeout is ambiguous. Never retry blindly.
+    started = time.monotonic()
     with stream:
         if existing:
             bot.api(
@@ -909,6 +959,8 @@ def deliver(db, bot, owner):
         db.execute("INSERT INTO deliveries VALUES(?)", (stamp,))
         db.execute("INSERT INTO batches VALUES(?,?,?,NULL,NULL)", (source, stamp, key))
         db.execute("UPDATE ml_selection SET state='sent' WHERE uid=?", (uid,))
+    if not existing:
+        measured(db, "Telegram", started)
     full.unlink(missing_ok=True)
     preview.unlink(missing_ok=True)
     return True

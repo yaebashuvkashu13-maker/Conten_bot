@@ -5,7 +5,7 @@
   "ready_by": "09:00",
   "min_free_gb": 6,
   "min_score": 52,
-  "review_limit": 12,
+  "review_limit": 40,
   "exclude": [
     "Miya",
     "Hanabi",

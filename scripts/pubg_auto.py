@@ -679,9 +679,9 @@ def more_videos(db,owner):
             note="Готовлю ещё 10 видео. Пришлю по мере готовности."
     if pipeline.MLBB and pipeline.mlbb_mode.ready.ACTIVE:
         reserve=pipeline.mlbb_mode.ready
-        ready=reserve.count(db)
-        review=reserve.count(db,"review")
-        note=(f"Осталось {reserve.remaining(db)} из 10. Готово {ready}. "
+        ready=reserve.unseen(db,"ready")
+        review=reserve.unseen(db)
+        note=(f"Осталось {reserve.remaining(db)} из 10. Готово {ready}. Новых на проверку {review}. "
               "Если готовых не хватит, пришлю спорные сцены с пометкой «Проверка». "
               "Подтверждение серии открывает кнопки оценки, без публикации.")
         api("sendMessage",json=dict(chat_id=owner,text=note))

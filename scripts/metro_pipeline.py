@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -537,8 +538,11 @@ def download(db, bot):
                     progress_hooks=[hook],
                     outtmpl=str(folder / "src.%(ext)s"),
                 )
+                started = time.monotonic()
                 with YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=True)
+                if MLBB and mlbb_mode.ready.ACTIVE:
+                    mlbb_mode.ready.measured(db, "скачивание", started)
                 if MLBB and (
                     not info
                     or not mlbb_mode.eligible(info)
@@ -902,8 +906,16 @@ def worker(role, db, bot):
             delay, message = 30, "ошибка " + type(exc).__name__
         note(db, role, message)
         guard.progress(role)
-        time.sleep(delay)
-
+        if MLBB and mlbb_mode.ready.ACTIVE and message in ("дневная пауза", "дневной редактор", "смена задач"):
+            for _ in range(delay):
+                time.sleep(1)
+                try:
+                    if mlbb_mode.ready.remaining(db):
+                        break
+                except sqlite3.OperationalError:
+                    pass
+        else:
+            time.sleep(delay)
 
 def sweep_finished(db):
     for p in CACHE.glob("*.media"):

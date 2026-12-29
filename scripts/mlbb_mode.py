@@ -408,8 +408,9 @@ def stats(db, roles):
     ]
     if ready.ACTIVE:
         lines.append(
-            f"Готово {ready.count(db)}/{ready.CFG['target']} к {ready.CFG['ready_by']} МСК · спорные {ready.count(db,'review')} /review_video · не подтверждена отправка {ready.count(db,'sending')}"
+            f"Готово {ready.count(db)}/{ready.CFG['target']} к {ready.CFG['ready_by']} МСК · новых на проверку {ready.unseen(db)}/{ready.CFG['review_limit']} /review_video · уже показано без решения {ready.awaiting(db)} · не подтверждена отправка {ready.count(db,'sending')}"
         )
+        lines.append(ready.speed_stats(db))
         lines.append(ready.quality.summary(db))
     lines.extend(
         f"{roles[r]} · {note}"

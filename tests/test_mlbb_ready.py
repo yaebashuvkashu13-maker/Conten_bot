@@ -300,9 +300,33 @@ class Queue(unittest.TestCase):
         with patch.object(bot.pipeline, "mlbb_mode", m, create=True):
             self.assertEqual(bot.pipeline.next_recording(self.db, 100)[0], "Ling")
 
+    def test_speed_review(self):
+        import mlbb_agent
+        for i in range(12):
+            self.put(str(i), state="review")
+            self.db.execute("insert into ml_shown values(?,?,?)",(str(i),1,i+1))
+        self.put("fresh", state="review")
+        self.db.execute("insert into video_requests values(1,22)")
+        self.db.commit()
+        self.assertEqual(r.unseen(self.db),1)
+        self.assertEqual(r.awaiting(self.db),12)
+        self.assertEqual(r.CFG["review_limit"],40)
+        self.assertEqual(mlbb_agent.period(self.db,r.dt.datetime(2026,1,1,12,2,tzinfo=r.MSK)),"video")
+        with patch.object(r.shutil, "disk_usage", return_value=Mock(free=2_000_000_000)):
+            self.assertTrue(r.deliver(self.db,bot,123))
+        self.assertEqual(r.unseen(self.db),0)
+        self.assertEqual(r.awaiting(self.db),13)
+        self.assertIn("Telegram",r.speed_stats(self.db))
+        self.assertFalse(r.deliver(self.db,bot,123))
+
+    def test_speed_limit(self):
+        for i in range(55):
+            r.measured(self.db,"test",r.time.monotonic()-1)
+        self.assertIn("(50)",r.speed_stats(self.db))
+
     def test_scarcity(self):
         self.put("a", "Ling")
-        with patch.object(r, "room", return_value=False):
+        with patch.object(r.shutil, "disk_usage", return_value=Mock(free=500_000_000)):
             self.assertFalse(r.deliver(self.db, bot, 123))
         self.assertEqual(r.count(self.db), 1)
 

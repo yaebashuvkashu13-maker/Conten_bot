@@ -18,11 +18,7 @@ def period(db, now=None):
     reserve = ready.count(db)
     if reserve >= ready.CFG["target"]:
         return "editor"
-    if (
-        reserve < 10
-        and not ready.count(db, "review")
-        and ready.remaining(db)
-    ):
+    if ready.remaining(db):
         return "video"
     # Small guaranteed daytime slots for manual checks even with few OCR successes.
     return "editor" if now.minute < (10 if reserve < 10 else 40) else "video"
@@ -124,6 +120,7 @@ def cycle(db):
         db.execute("DELETE FROM ml_ai WHERE stamp<?", (now - 7 * 86400,))
     row = db.execute(
         """SELECT uid,end-start FROM ml_selection WHERE state='review'
+        AND uid NOT IN (SELECT uid FROM ml_shown)
         AND uid NOT IN (SELECT ref FROM ml_ai WHERE kind='video') ORDER BY tier DESC,created LIMIT 1"""
     ).fetchone()
     if db.execute(
