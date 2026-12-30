@@ -1,0 +1,91 @@
+name: Review one pending guide
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/guide-once.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 3b9b7626fc7de11fe05278613529f75ce08de651
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ac4e8ba21fead321fe3adf63f7ae2e501df7e0bd
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          cat > guide.py <<'PY'
+          import os,tempfile,fcntl,time
+          import mlbb_guides as g,pubg_auto as bot
+          def run():
+              owner=int(os.environ['OWNER_ID'])
+              assert owner>0
+              key='fA0PQqC7CI0'
+              db=g.connect()
+              row=db.execute("select author,fid from clips join supplied using(id) where id=? and status in ('new','retry')",(key,)).fetchone()
+              if not row:
+                  print("Guide inactive")
+                  return
+              author,fid=row
+              with tempfile.TemporaryDirectory() as tmp:
+                  print("Guide speech")
+                  lines=g.supplied(bot.api,fid,tmp)
+              print("Guide segments",len(lines))
+              if not lines:raise ValueError()
+              with open(".mlbb-resources.lock","a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX)
+                  print("Guide compose")
+                  body=g.compose(key,author,lines)
+                  if not body:
+                      body=g.compose(key,author,[(s,t) for s,t in lines if s>=120])
+              if not body:raise ValueError()
+              day=g.dt.datetime.now(g.ideas.MSK).date().isoformat()
+              if not db.execute("update clips set draft=?,day=?,status='sending' where id=? and status in ('new','retry') and exists(select 1 from supplied where id=? and fid=?) and (select count(*) from clips where day=?)<?",(body,day,key,key,fid,day,g.LIMIT)).rowcount:return
+              keys=[dict(text=t,callback_data='guide:'+a+':'+key) for a,t in [('yes','✅ В работу'),('no','❌ Пропустить')]]
+              result=bot.api('sendMessage',json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=[keys])))
+              db.execute("update clips set msg=?,status='review' where id=?",(result['message_id'],key))
+              print("Guide delivered")
+          try:run()
+          except Exception as exc:
+              print("Guide failed",type(exc).__name__)
+              raise SystemExit(1)
+          PY
+          chmod 755 .
+          chmod 644 guide.py
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=12 -p RuntimeMaxSec=1100 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/guide.py" </dev/null
+          UP
