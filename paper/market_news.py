@@ -7,7 +7,7 @@ from xml.etree import ElementTree as ET
 PATH = Path("/run/arvi-news/feed.json")
 FEEDS = {
     "ФРС": ("www.federalreserve.gov", "/feeds/press_monetary.xml"),
-    "CoinDesk": ("www.coindesk.com", "/arc/outboundfeeds/rss/"),
+    "Decrypt": ("decrypt.co", "/feed"),
     "Cointelegraph": ("cointelegraph.com", "/rss"),
 }
 

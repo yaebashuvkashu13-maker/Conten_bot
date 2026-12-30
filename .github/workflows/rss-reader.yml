@@ -1,0 +1,81 @@
+name: Verify independent market RSS readers
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/rss-reader.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper market_news.py arvi-news.service | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          unit=/etc/systemd/system/arvi-news.service
+          echo "70ed7500dfad212ff8462090c042b32d290dac99e69240c1544b927e8a83283d  $app/market_news.py" |sha256sum -c -
+          echo "75d88759c3c0b8bd14aaa806f234b16a8817cc5a4aad01b19880d091c23942dd  $unit" |sha256sum -c -
+          if ! id arvi-rss >/dev/null 2>&1; then useradd --system --no-create-home --shell /usr/sbin/nologin arvi-rss; fi
+          test "$(getent passwd arvi-rss |cut -d: -f7)" = /usr/sbin/nologin
+          cp "$app/market_news.py" oldnews
+          cp "$unit" oldunit
+          trap 'cp oldnews "$app/market_news.py"; cp oldunit "$unit"; systemctl daemon-reload; systemctl restart arvi-news' ERR
+          systemctl stop arvi-news
+          install -m644 market_news.py "$app/"
+          install -m644 arvi-news.service "$unit"
+          systemctl daemon-reload
+          systemctl start arvi-news
+          for i in {1..15}; do
+            sleep 2
+            if runuser -u arvi-paper -- env PYTHONPATH=$app python3 -B -c 'import market_news as m; exit(int(len(m.load()["ok"])<3))'; then break; fi
+          done
+          for user in arvi-paper arvi-report; do
+            runuser -u "$user" -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import market_news as m, json
+          s=json.loads(m.PATH.read_text())
+          for k in m.FEEDS: print(k, 'ok' if k in s['ok'] else 'unavailable')
+          assert s['ok']
+          PY
+          done
+          systemctl restart arvi-stats arvi-paper
+          sleep 12
+          for u in arvi-paper arvi-stats arvi-news arvi-level2; do systemctl is-active --quiet "$u"; done
+          runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import level2,expectancy,sqlite3,time
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          assert time.time()-db.execute('select max(t) from quotes').fetchone()[0]<15
+          assert "Decrypt" in expectancy.read(level2.SOURCE,"/news")
+          print('Closed simulated signals verified',bool(db.execute("select 1 from ev1 where state='done' limit 1").fetchone()))
+          PY
+          UP
