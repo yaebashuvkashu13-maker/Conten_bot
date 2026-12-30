@@ -1,0 +1,69 @@
+name: Check idle editorial inference
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/strategy-model.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: a5a5d409281849f4bca6d7d9f303a7d11df38bd9
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 6c8b77a56b208da908d603b10080210804adb7a6
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "bash -se" <<'TEST'
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          cd "$wd"
+          runuser -u metro-bot -- env PYTHONPATH=/opt/metro-bot/app/scripts OPENBLAS_NUM_THREADS=1 /opt/metro-bot/venv/bin/python -B - <<'PY'
+          import time,mlbb_strategies as s,fcntl,sqlite3
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          with open('.mlbb-resources.lock','a') as lock:
+              for attempt in range(120):
+                  try:
+                      fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                      break
+                  except BlockingIOError: time.sleep(1)
+              else:
+                  print("Model busy")
+                  exit()
+              if db.execute("select 1 from reels where state='editing'").fetchone():exit()
+              t=time.monotonic()
+              try:
+                  score,note=s.classify('Wait for the enemy to leave the jungle. Then take the blue buff with your team. Use the bushes to hide from the enemy.',[])
+                  print('Model test',round(time.monotonic()-t,1),score,len(note))
+              except Exception as e: print('Model test failed',type(e).__name__)
+          PY
+          TEST
