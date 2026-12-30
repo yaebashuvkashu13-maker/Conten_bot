@@ -5,6 +5,7 @@ import json, logging, re, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import closing
 import mlbb_strategies as ideas
+import mlbb_guide_cache as cache
 
 ROOT = Path(__file__).resolve()
 CHANNELS = ROOT.with_name("guide_channels.txt").read_text().split()
@@ -16,6 +17,7 @@ AD = re.compile(r'promo.?code|giveaway|sponsor|top.?up|subscribe|подписы�
 def connect():
     db=sqlite3.connect('guides.sqlite3',timeout=5,isolation_level=None)
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS guide_rejections(id TEXT PRIMARY KEY,stamp REAL);
     CREATE TABLE IF NOT EXISTS feeds(name TEXT PRIMARY KEY,due REAL,status TEXT);
     CREATE TABLE IF NOT EXISTS clips(id TEXT PRIMARY KEY,author TEXT,title TEXT,priority INTEGER,due REAL,attempts INTEGER DEFAULT 0,status TEXT DEFAULT 'new',draft TEXT,day TEXT,msg INTEGER);
     CREATE TABLE IF NOT EXISTS pending_guide(owner INTEGER PRIMARY KEY,clip TEXT,fid TEXT,expires REAL);
@@ -42,18 +44,34 @@ def scan(db,name,now):
                 (e['id'],name,title[:180],int(bool(TOPIC.search(title))),now)).rowcount
     return count
 
-def extract(key):
+def extract(key,root,limit):
     from yt_dlp import YoutubeDL
     if not re.fullmatch(r'[A-Za-z0-9_-]{11}',key):raise ValueError()
-    with YoutubeDL(dict(quiet=True,no_warnings=True,noplaylist=True,retries=0,extractor_retries=0,
-            ignore_no_formats_error=True,format='worstaudio',socket_timeout=8,
-            max_filesize=32000000,outtmpl='speech.%(ext)s')) as yt:
+    src,meta=cache.lookup(root,key)
+    if src:
+        date=ideas.publication(meta)
+        if not date or not 0<=time.time()-date[0]<=AGE or not 25<=meta['duration']<=2400:
+            return ['ineligible',0,[]]
+        return ['cached',date[0],transcribe(cache.audio(src,Path('track.wav')))]
+    def guard(progress):
+        if progress.get('downloaded_bytes',0)>limit or cache.size(Path('.'))>limit or __import__('shutil').disk_usage('.').free<8*cache.GB:
+            raise OSError('guide capacity')
+    with YoutubeDL(dict(quiet=True,no_warnings=True,noplaylist=True,retries=1,extractor_retries=0,
+            progress_hooks=[guard],fragment_retries=1,skip_unavailable_fragments=False,
+            merge_output_format='mkv',
+            ignore_no_formats_error=True,format=cache.FORMAT,socket_timeout=8,
+            max_filesize=limit,outtmpl='source.%(ext)s')) as yt:
         info=yt.extract_info('https://www.youtube.com/watch?v='+key,download=False)
         date=ideas.publication(info)
         length=float(info.get('duration') or 0)
         if info.get('id')!=key or not date:raise ValueError('missing metadata')
         if not 0<=time.time()-date[0]<=AGE or (length and not 25<=length<=2400):
             return ['ineligible',0,[]]
+        src=None
+        if limit>=100000000 and length and info.get('live_status') not in ('is_live','is_upcoming','post_live'):
+            try:src=cache.download(yt,info,root,limit)
+            except Exception:
+                if not (info.get('subtitles') or info.get('automatic_captions')):raise
         for tracks in (info.get('subtitles') or {},info.get('automatic_captions') or {}):
             for lang in sorted(tracks,key=lambda x:(not x.endswith('-orig'),x not in ('ru','en','id','fil')))[:2]:
                 sub=next((x for x in tracks[lang] if x.get('ext')=='json3'),None)
@@ -63,10 +81,8 @@ def extract(key):
                     lines=[[int(e['tStartMs']/1000),''.join(s.get('utf8','') for s in e['segs']).strip()] for e in events if e.get('segs')]
                     if sum(len(x[1]) for x in lines)>150:return ['captions',date[0],lines]
                 except Exception:continue
-        if not info.get('url'):raise ValueError()
-        yt.process_info(info)
-    src=next(Path('.').glob('speech.*'))
-    return ['speech',date[0],transcribe(src)]
+        if not src:raise ValueError('no media')
+    return ['speech',date[0],transcribe(cache.audio(src,Path('track.wav')))]
 
 def supplied(api,fid,tmp):
     path=api('getFile',json={'file_id':fid})['file_path']
@@ -116,6 +132,7 @@ def tick(api,owner):
     day=dt.datetime.now(ideas.MSK).date().isoformat()
     with closing(connect()) as db:
         if owner<=0 or not db.execute("INSERT INTO throttle VALUES(1,?) ON CONFLICT(id) DO UPDATE SET due=excluded.due WHERE due<=?",(now+90,now)).rowcount:return False
+        cache.sweep(db,now)
         feed=db.execute("SELECT name FROM feeds WHERE due<=? ORDER BY due LIMIT 1",(now,)).fetchone()
         if feed:
             name=feed[0]
@@ -128,13 +145,18 @@ def tick(api,owner):
            ORDER BY priority DESC,author IN (SELECT author FROM clips WHERE day=?),attempts,rowid LIMIT 1""",(now,day)).fetchone()
         if not row:return False
         key,author=row
+        limit=cache.budget()
+        if limit<100000000 and not (cache.GUIDES/(key+'.media')).exists() and not (cache.CACHE/(key+'.media')).exists() and not db.execute("SELECT 1 FROM supplied WHERE id=?",(key,)).fetchone():
+            db.execute("UPDATE clips SET due=? WHERE id=?",(now+3600,key))
+            return False
         db.execute("UPDATE clips SET attempts=attempts+1,status='retry',due=? WHERE id=?",(now+10800,key))
-        with tempfile.TemporaryDirectory() as tmp:
+        cache.GUIDES.mkdir(exist_ok=True,parents=True)
+        with tempfile.TemporaryDirectory(dir=cache.GUIDES) as tmp:
             file=db.execute("SELECT fid FROM supplied WHERE id=?",(key,)).fetchone()
             if file:
                 kind,lines='owner',supplied(api,file[0],tmp)
             else:
-                kind,stamp,lines=json.loads(subprocess.check_output([sys.executable,str(ROOT),key],cwd=tmp,timeout=320))
+                kind,stamp,lines=json.loads(subprocess.check_output([sys.executable,str(ROOT),key,str(Path.cwd()),str(limit)],cwd=tmp,timeout=750))
         body=compose(key,author,lines) if lines else None
         if not body:
             db.execute("UPDATE clips SET status=? WHERE id=?",('skip' if kind=='ineligible' else 'no_evidence',key))
@@ -227,6 +249,7 @@ def handle(update,owner,api):
         if match:
             ok=match[1]=='yes'
             changed=db.execute("UPDATE clips SET status=? WHERE id=? AND msg=? AND status='review'",('approved' if ok else 'rejected',match[2],msg['message_id'])).rowcount
+            if changed and not ok:db.execute('INSERT OR REPLACE INTO guide_rejections VALUES(?,?)',(match[2],time.time()))
             api('answerCallbackQuery',json=dict(callback_query_id=q['id'],text=('Сохранено для озвучки' if ok else 'Пропущено') if changed else 'Уже обработано'))
             if changed:api('editMessageReplyMarkup',json=dict(chat_id=owner,message_id=msg['message_id'],reply_markup=dict(inline_keyboard=[])))
         else:
@@ -242,4 +265,4 @@ def handle(update,owner,api):
     return True
 
 if __name__=='__main__':
-    print(json.dumps(extract(sys.argv[1])))
+    print(json.dumps(extract(sys.argv[1],Path(sys.argv[2]),int(sys.argv[3]))))

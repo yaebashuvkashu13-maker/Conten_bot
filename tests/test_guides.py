@@ -24,6 +24,7 @@ class Guides(unittest.TestCase):
         self.assertIsNone(run())
     @patch.object(g,'compose',return_value='draft')
     @patch('subprocess.check_output',return_value='["captions",1,[[1,"test"]]]')
+    @patch.object(g.cache,"budget",return_value=2000000000)
     def test_review(self,*args):
         with closing(g.connect()) as db:
             self.assertEqual(db.execute('select count(*) from feeds').fetchone()[0],8)
@@ -63,3 +64,55 @@ class Guides(unittest.TestCase):
             g.intake(media,1)
             self.assertFalse(db.execute('select * from supplied').fetchall())
             self.assertIsNone(g.intake({'text':'/guides'},1))
+
+    def test_video_reuse(self):
+        import subprocess,time,sqlite3
+        from pathlib import Path
+        c=g.cache
+        key='abcdefghi12'
+        c.CACHE.mkdir()
+        path=c.CACHE/(key+'.media')
+        subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i','color=blue:s=1280x720:r=1:d=31','-f','lavfi','-i','sine=duration=31','-c:v','mpeg4','-c:a','aac','-f','mp4',str(path)],check=True)
+        with closing(sqlite3.connect("mlbb-only.sqlite3")) as jobs, closing(g.connect()) as db:
+            jobs.execute("create table ml_dates(id,uploaded)")
+            jobs.execute("insert into ml_dates values(?,?)",(key,time.strftime('%Y%m%d',time.gmtime())))
+            jobs.commit()
+            db.execute("insert into clips(id,status) values(?,'approved')",(key,))
+            with patch('yt_dlp.YoutubeDL',side_effect=AssertionError),patch.object(g,'transcribe',return_value=[[0,'test']]):
+                self.assertEqual(g.extract(key,Path.cwd(),0)[0],'cached')
+            self.assertGreater(Path('track.wav').stat().st_size,950000)
+            self.assertEqual(c.size(c.CACHE),path.stat().st_size+(c.GUIDES/(key+'.json')).stat().st_size)
+            path.unlink()
+            saved=c.GUIDES/path.name
+            c.sweep(db,time.time()+10*c.DAY)
+            self.assertTrue(saved.exists())
+            db.execute("update clips set status='rejected'")
+            db.execute('insert into guide_rejections values(?,?)',(key,time.time()))
+            c.sweep(db,time.time()+3600)
+            self.assertTrue(saved.exists())
+            c.sweep(db,time.time()+2*c.DAY)
+            self.assertFalse(saved.exists())
+
+    def test_adopt(self):
+        import time
+        from pathlib import Path
+        c=g.cache
+        key='abcdefghi12'
+        info=dict(id=key,title='Ling',duration=800)
+        src=Path('input.mp4')
+        src.write_bytes(b'video')
+        retained=c.retain(Path.cwd(),key,src,info)
+        dest=c.CACHE/retained.name
+        with closing(g.connect()) as db:
+            db.execute("insert into clips(id,status) values(?,'review')",(key,))
+            db.execute('create table ml_heroes(id,name)')
+            db.execute("insert into ml_heroes values(?,'Ling')",(key,))
+            mode=Mock()
+            mode.eligible.return_value='Fanny'
+            self.assertFalse(c.adopt(key,dest,db,mode))
+            mode.eligible.return_value='Ling'
+            self.assertTrue(c.adopt(key,dest,db,mode))
+            self.assertTrue(dest.samefile(retained))
+            c.sweep(db,time.time()+8*c.DAY)
+            self.assertFalse(retained.exists())
+            self.assertTrue(dest.exists())

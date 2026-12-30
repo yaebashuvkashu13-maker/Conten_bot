@@ -295,6 +295,9 @@ def discover(db, bot):
 
 
 def used(folder):
+    if MLBB and folder==CACHE:
+        import mlbb_guide_cache
+        return mlbb_guide_cache.size(folder)
     total = 0
     for p in folder.glob("**/*"):
         try:
@@ -448,6 +451,9 @@ def download(db, bot):
         return 15, "нет доступных записей"
     key, platform, url = pick
     dest = original(key)
+    if MLBB and platform=="YouTube" and CACHE==Path("mlbb-cache") and not dest.exists():
+        import mlbb_guide_cache
+        mlbb_guide_cache.adopt(key,dest,db,mlbb_mode)
     replay = db.execute("SELECT 1 FROM replay WHERE id=?", (key,)).fetchone()
     if (
         db.execute(
