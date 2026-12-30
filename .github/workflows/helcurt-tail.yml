@@ -59,6 +59,14 @@ jobs:
           mid,state,hero,key,a,b=db.execute(sql,(k,)).fetchone()
           print('Tail status',state,round(b-a,3),hero=='Helcurt',ready.room(),bot.pipeline.original(key).exists(),db.execute("select exists(select 1 from holds where source=?),exists(select 1 from rejected_recordings where source=?)",(key,key)).fetchone())
           assert hero=='Helcurt' and abs(b-a-24.25)<.01 and ready.room() and t.current(db,k,mid)
+          #placeholder
+          from yt_dlp import YoutubeDL
+          import yt_dlp.version
+          with contextlib.redirect_stderr(io.StringIO()),contextlib.redirect_stdout(io.StringIO()):
+              with YoutubeDL(dict(quiet=True,noplaylist=True,ignore_no_formats_error=True,skip_download=True)) as ydl:
+                  info=ydl.extract_info('https://www.youtube.com/watch?v='+key,download=False)
+          print('Tail formats',yt_dlp.version.__version__,sorted(set((f.get('height') or 0,f.get('acodec')!='none') for f in info['formats'] if f.get('vcodec')!='none')))
+          print('Tail length',info['duration']-b,'master fps',ready.mix.probe(bot.OUT/f'{k}.mp4')['streams'][0]['avg_frame_rate'])
           with tempfile.TemporaryDirectory(dir=bot.OUT) as tmp:
               folder=Path(tmp)
               try:
@@ -86,5 +94,5 @@ jobs:
           chmod 755 .
           chmod 644 helcurt.py
           wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
-          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=12 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/helcurt.py" </dev/null
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=12 --setenv=PATH=/opt/metro-bot/node_modules/.bin:/opt/metro-bot/venv/bin:/usr/bin:/bin --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/helcurt.py" </dev/null
           UP
