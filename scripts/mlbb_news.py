@@ -35,6 +35,7 @@ def connect():
             code TEXT PRIMARY KEY, ids TEXT NOT NULL, mask INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS schedule(
             code TEXT PRIMARY KEY, slot INTEGER UNIQUE NOT NULL, body TEXT NOT NULL, file_id TEXT);
+        CREATE TABLE IF NOT EXISTS manual_sources(code TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS runs(day TEXT PRIMARY KEY, status TEXT);
     """)
     return db
@@ -256,7 +257,7 @@ def tg_status(db):
 VIDEO_URL = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:cdninstagram\.com|fbcdn\.net)/[^\s\\]+")
 
 
-def preview_video(url, owner, api, body, markup):
+def preview_video(url, owner, api, body, markup, clean_marks=False):
     import subprocess
     import tempfile
     if not VIDEO_URL.fullmatch(url):
@@ -283,11 +284,20 @@ def preview_video(url, owner, api, body, markup):
         if not 0 < duration <= 600 or video["width"]*video["height"]>9000000:
             raise ValueError("Video limits")
         codec = ["-c","copy"]
-        if src.stat().st_size>48_000_000 or video["codec_name"]!="h264" or any(
+        mark = None
+        if clean_marks:
+            try:
+                mark = static_mark(src)
+            except Exception:
+                logging.warning("No confirmed static label")
+            api("sendMessage",json=dict(chat_id=owner,text="Проверь обработку метки." if mark else "Постоянную метку не распознал. Видео без ретуши."))
+        if mark or src.stat().st_size>48_000_000 or video["codec_name"]!="h264" or any(
                 s["codec_type"]=="audio" and s["codec_name"]!="aac" for s in info["streams"]):
             rate = min(3500,int(350000/duration)-100)
             codec = ["-c:v","libx264","-threads","2","-preset","veryfast","-pix_fmt","yuv420p",
                      "-b:v",f"{rate}k","-c:a","aac","-b:a","96k"]
+        if mark:
+            codec = ["-vf",mark]+codec
         subprocess.run(["ffmpeg","-nostdin","-loglevel","error",*args,"-map","0:v:0","-map","0:a:0?",
                         "-map_metadata","-1",*codec,"-movflags","+faststart","-fs","50000000",str(dst)],
                        stderr=subprocess.DEVNULL,timeout=180,check=True)
@@ -1019,6 +1029,8 @@ def decide(db, q, owner, api, channel):
                 file_id = json.dumps(keep) if len(keep)>1 else next(iter(keep),None)
             if (row[3] or "").startswith("video_id:"):
                 file_id = row[3]
+            if db.execute("SELECT 1 FROM manual_sources WHERE code=?",(code,)).fetchone():
+                body += footer
             db.execute("INSERT INTO schedule VALUES(?,?,?,?)", (code, slot, body, file_id))
             db.execute("UPDATE edits SET prompt=NULL WHERE post=?", (msg["message_id"],))
         db.execute("UPDATE news SET state=? WHERE code=?", ("queued" if slot else action, code))
@@ -1797,3 +1809,84 @@ if __name__=="__main__":
             raw=sys.stdin.buffer.read()
             output,flag=vision(raw,json.loads(CONFIG.read_text())["sources"])
         sys.stdout.buffer.write(flag.encode()+b"\n"+output)
+
+
+def manual_post(owner, api, url, provider, problem):
+    """Import an owner's choice without consuming a scheduled discovery slot."""
+    from contextlib import closing
+    code = url.rstrip("/").split("/")[-1]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{5,32}", code):
+        raise problem("Не распознал ссылку Instagram.")
+    channel = json.loads(CONFIG.read_text())["channel"]
+    with closing(connect()) as db:
+        existing = db.execute("SELECT state,msg FROM news WHERE code IN (?,?) AND state NOT IN ('no','expired','ready')",
+                              (code, "IGV_"+code)).fetchone()
+        if existing:
+            api("sendMessage", json=dict(chat_id=owner, text="Пост уже на проверке, в очереди или опубликован.",
+                reply_parameters=dict(message_id=existing[1], allow_sending_without_reply=True)))
+            return
+        row = provider(url, post_data=True)
+        caption = row.get("caption") or ""
+        if row.get("shortCode") != code or NO_CODES.search(caption) or row.get("isSponsored"):
+            raise problem("Проверь источник. Реклама и промокоды исключены.")
+        title = " ".join(re.sub(r"https?://\S+|[#@]\S+", "", caption).split())[:650]
+        try:
+            body = render(title or "Новости игры",code)
+        except Exception:
+            body = render("Новости игры",code)
+            api("sendMessage",json=dict(chat_id=owner,text="Перевод недоступен. Впиши описание вручную."))
+        children = row.get("childPosts") or []
+        video = next((p["videoUrl"] for p in [row]+children if VIDEO_URL.fullmatch(p.get("videoUrl") or "")),None)
+        ids, photo = [], None
+        if video:
+            if len(children)>1:
+                api("sendMessage",json=dict(chat_id=owner,text="Из смешанного альбома беру только первое видео."))
+            msg = preview_video(video,owner,api,body,{},clean_marks=True)
+            photo = "video_id:"+msg["video"]["file_id"]
+        else:
+            urls = [u for u in image_urls(row) if VIDEO_URL.fullmatch(u)]
+            if not urls or row.get("type")=="Video":
+                raise problem("Instagram не отдал медиа поста.")
+            ids = preview_pictures(urls,owner,api)
+            if not ids:
+                raise problem("Не удалось загрузить фотографии.")
+            if len(ids)!=len(urls) or len(ids)>10:
+                api("sendMessage",json=dict(chat_id=owner,text=f"Загружено {len(ids)} из {len(urls)}. Выбери до 10 фото."))
+            msg = api("sendMessage",json=dict(chat_id=owner,text=body,disable_web_page_preview=True))
+        post = msg["message_id"]
+        with db:
+            changed = db.execute("""INSERT INTO news(code,created,title,text,photo,state,msg,target)
+            VALUES(?,?,?,?,?,'review',?,?) ON CONFLICT(code) DO UPDATE SET
+            created=excluded.created,title=excluded.title,text=excluded.text,photo=excluded.photo,
+            state='review',msg=excluded.msg,target=excluded.target WHERE news.state IN ('ready','expired','no')""",
+            (code,time.time(),title,body,photo,post,channel))
+            if not changed.rowcount:
+                raise problem("Этот пост уже обработан.")
+            db.execute("INSERT OR IGNORE INTO manual_sources VALUES(?)",(code,))
+            db.execute("DELETE FROM gallery WHERE code=?", (code,))
+            if ids:
+                db.execute("INSERT INTO gallery VALUES(?,?,?)",(code,json.dumps(ids),(1<<min(10,len(ids)))-1))
+        api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=post,reply_markup=buttons(db,code)))
+
+
+def static_mark(src):
+    """Only apply delogo to a stationary, recognised small label."""
+    import cv2
+    cap = cv2.VideoCapture(str(src))
+    try:
+        samples = []
+        for ratio in (.15,.5,.85):
+            cap.set(cv2.CAP_PROP_POS_FRAMES,int(cap.get(cv2.CAP_PROP_FRAME_COUNT)*ratio))
+            ok, frame = cap.read()
+            if not ok:
+                return None
+            h,w = frame.shape[:2]
+            samples.append(sparse(frame)[1])
+        for box in samples[0]:
+            x,y,r,b = box
+            if (r-x)*(b-y) > .035*w*h or min(x,y,w-r,h-b)<5:
+                continue
+            if all(any(max(abs(a-bb) for a,bb in zip(box,other))<=3 for other in boxes) for boxes in samples[1:]):
+                return f"delogo=x={x-3}:y={y-3}:w={r-x+6}:h={b-y+6}"
+    finally:
+        cap.release()

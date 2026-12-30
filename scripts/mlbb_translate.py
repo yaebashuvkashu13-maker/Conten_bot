@@ -104,7 +104,7 @@ def direct_media(url):
                     return fmt["url"]
 
 
-def reserve_media(url):
+def reserve_media(url, *, post_data=False):
     import mlbb_news as news
 
     config = json.loads(news.CONFIG.read_text())
@@ -128,6 +128,8 @@ def reserve_media(url):
     for row in rows:
         if row.get("shortCode") != code:
             continue
+        if post_data:
+            return row
         for post in [row] + (row.get("childPosts") or []):
             if post.get("videoUrl"):
                 return post["videoUrl"]
@@ -181,12 +183,16 @@ def handle(db, api, u, owner):
         return False
     if not q:
         raw = m.get("text", "").strip()
+        manual = bool(re.match(r"^/post(?:\s|$)", raw))
+        if manual:
+            raw = raw[5:].strip()
         url = instagram_link(raw)
-        if url or re.match(r"https?://(?:(?:www|m)\.)?instagram\.com/", raw, re.I):
+        manual = manual or bool(url and "/p/" in url and "/share/" not in url)
+        if manual or url or re.match(r"https?://(?:(?:www|m)\.)?instagram\.com/", raw, re.I):
             with db:
                 db.execute("UPDATE cursor_state SET offset=?", (u["update_id"] + 1,))
                 if url:
-                    fid = "ig:" + url
+                    fid = ("post:" if manual else "ig:") + url
                     duplicate = db.execute(
                         "select 1 from translations where fid=? and state in ('queued','working')",
                         (fid,),
@@ -199,10 +205,11 @@ def handle(db, api, u, owner):
                     text = (
                         "Этот ролик уже в очереди."
                         if duplicate
+                        else "Собираю черновик поста. Публикация только после подтверждения." if manual
                         else "Перевожу надписи из Instagram. Пришлю видео сюда без публикации."
                     )
                 else:
-                    text = "Пришли отдельным сообщением прямую ссылку на публичный Reel или пост с видео."
+                    text = "Пришли отдельным сообщением ссылку на публичный пост или Reel."
             api(
                 "sendMessage",
                 json=dict(
@@ -769,6 +776,14 @@ def process(db, bot, owner):
     try:
         if shutil.disk_usage(".").free < 6 * 1024**3:
             raise Problem("Недостаточно места для перевода.")
+        if fid.startswith(("post:", "ig:")):
+            resolved = resolve_share(fid.split(":", 1)[1])
+            if fid.startswith("post:") or "/p/" in resolved:
+                import mlbb_news
+                mlbb_news.manual_post(owner, bot.api, resolved, reserve_media, Problem)
+                with db:
+                    db.execute("UPDATE translations SET state='done' WHERE msg=?", (key,))
+                return True
         image = fid.startswith("img:")
         fid = fid.removeprefix("img:")
         ig = fid.startswith("ig:")
@@ -776,7 +791,6 @@ def process(db, bot, owner):
             folder = Path(tmp).resolve()
             src = folder / ("source.img" if image else "source.mp4")
             if ig:
-                resolved = resolve_share(fid[3:])
                 instagram_download(resolved, src)
             else:
                 path = bot.api("getFile", json={"file_id": fid})["file_path"]
