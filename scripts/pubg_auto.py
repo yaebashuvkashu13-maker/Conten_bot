@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import mlbb_tag
 import os
 import re
 import sqlite3
@@ -173,6 +174,7 @@ def poll(owner):
             db.execute("UPDATE tiktok_queue SET state='check' WHERE state='sending'")
         threading.Thread(target=vk_loop,args=(owner,),daemon=True).start()
         threading.Thread(target=publisher,args=(owner,),daemon=True).start()
+        threading.Thread(target=mlbb_tag.start,args=(DB,OUT,api,owner),daemon=True).start()
     next_allowed = 0
     while True:
         try:
@@ -709,7 +711,7 @@ def approve_video(db,k,now):
 
 def vk_send(k,title,platform="vk"):
     import socket
-    with socket.socket(socket.AF_UNIX) as sock, (OUT/f"{k}.mp4").open("rb") as media:
+    with socket.socket(socket.AF_UNIX) as sock, mlbb_tag.final(OUT/f"{k}.mp4").open("rb") as media:
         sock.settimeout(330)
         sock.connect("/run/arvi-upload.sock")
         sock.sendall((json.dumps([k,title] if platform=="vk" else [k,title,"tiktok"])+"\n").encode())
@@ -864,7 +866,7 @@ def publish_reel(k,title,targets_for_post=("youtube","instagram")):
         if p=="youtube":
             target["platformSpecificData"]=dict(title=title[:95],visibility="public")
         targets.append(target)
-    path=OUT/f"{k}.mp4"
+    path=mlbb_tag.final(OUT/f"{k}.mp4")
     media=z("media/presign",dict(filename=path.name,contentType="video/mp4",size=path.stat().st_size))
     with path.open("rb") as f:
         r=requests.put(media["uploadUrl"],data=f,headers={"Content-Type":"video/mp4"},timeout=150,allow_redirects=False)
@@ -926,6 +928,7 @@ def publisher(owner):
     while True:
         try:
             for k, in db.execute("SELECT id FROM reels WHERE state IN ('skip','published','vk_done') AND cleaned=0 AND NOT EXISTS (SELECT 1 FROM tiktok_queue t WHERE t.id=reels.id AND t.state!='submitted') AND NOT EXISTS (SELECT 1 FROM vk_queue v WHERE v.id=reels.id AND v.state!='published')").fetchall():
+                mlbb_tag.output(OUT/f"{k}.mp4").unlink(missing_ok=True)
                 (OUT/f"{k}.mp4").unlink(missing_ok=True)
                 with db:
                     db.execute("UPDATE reels SET cleaned=1 WHERE id=?", (k,))
