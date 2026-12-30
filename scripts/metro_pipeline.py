@@ -53,7 +53,11 @@ FEEDS = {
 def init(db):
     history.init(db)
     if MLBB:
+        import mlbb_mode
+        if mlbb_mode.ready.ACTIVE: mlbb_mode.ready.init(db)
+    if MLBB:
         db.executescript("""
+        CREATE TABLE IF NOT EXISTS ml_title_scores(id TEXT PRIMARY KEY,points INTEGER);
         CREATE TABLE IF NOT EXISTS ml_dates(id TEXT PRIMARY KEY,uploaded TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS ml_state(name TEXT PRIMARY KEY,value INTEGER);
         INSERT OR IGNORE INTO ml_state VALUES('turn',0);
@@ -418,14 +422,26 @@ def original(key):
 def download(db, bot):
     now = time.time()
     room = min(LIMIT - used(CACHE), shutil.disk_usage(".").free - 8 * GB)
+    if MLBB and mlbb_mode.ready.ACTIVE:
+        ready=mlbb_mode.ready
+        if ready.count(db)>=ready.check_target(db):return 30,"резерв готов"
+        if db.execute("SELECT 1 FROM pauses WHERE platform='YouTube' AND until>?",(now,)).fetchone():return 60,"пауза YouTube"
     if MLBB and mlbb_mode.recheck(db, original, now):
         return 3, "проверка даты загрузки"
     if not MLBB:
         history.schedule(db, now, room)
+    # Do not consume excluded jobs, even those discovered before the migration.
+    allowed=""
+    title_order=""
+    args=(now,now)
+    if MLBB and mlbb_mode.ready.ACTIVE:
+        allowed=" AND id IN (SELECT id FROM ml_heroes WHERE name IN ("+",".join("?" for _ in mlbb_mode.POOL)+")) "
+        args+=tuple(mlbb_mode.POOL)
+        title_order="coalesce((SELECT points FROM ml_title_scores t WHERE t.id=jobs.id),0) DESC,"
     pick = db.execute(
-        """SELECT id,platform,url FROM jobs WHERE state='new' AND due<=? AND platform NOT IN
-    (SELECT platform FROM pauses WHERE until>?) ORDER BY priority DESC,attempts,rowid LIMIT 1""",
-        (now, now),
+        f"""SELECT id,platform,url FROM jobs WHERE state='new'  AND due<=? AND platform NOT IN
+    (SELECT platform FROM pauses WHERE until>?) {allowed} ORDER BY priority DESC,attempts,{title_order} rowid LIMIT 1""",
+        args,
     ).fetchone()
     if not pick:
         return 15, "нет доступных записей"
@@ -434,7 +450,7 @@ def download(db, bot):
     replay = db.execute("SELECT 1 FROM replay WHERE id=?", (key,)).fetchone()
     if (
         db.execute(
-            "SELECT count(*) FROM jobs WHERE state='ready' AND priority=0"
+            f"SELECT count(*) FROM jobs WHERE state='ready' AND priority=0 {allowed}", args[2:]
         ).fetchone()[0]
         >= 8
         and not db.execute("SELECT priority FROM jobs WHERE id=?", (key,)).fetchone()[0]
@@ -622,11 +638,19 @@ def rejected(db, key):
 
 
 def next_recording(db, now):
+    if MLBB:
+        import mlbb_mode
     dated = (
         "AND j.id IN (SELECT id FROM ml_dates WHERE uploaded>='20260101')"
         if MLBB
         else ""
     )
+    names=()
+    title_order=""
+    if MLBB and mlbb_mode.ready.ACTIVE:
+        names=tuple(mlbb_mode.POOL)
+        title_order="coalesce((SELECT points FROM ml_title_scores t WHERE t.id=j.id),0) DESC,"
+        dated+=" AND j.id IN (SELECT id FROM ml_heroes WHERE name IN ("+",".join("?" for _ in names)+"))"
     # A cooldown changes order only. A lone stream can continue immediately.
     return db.execute(
         f"""
@@ -635,13 +659,13 @@ def next_recording(db, now):
         WHERE state='ready' AND due<=? AND id NOT IN (SELECT source FROM rejected_recordings)
         {dated}
         ORDER BY coalesce(r.resume,0)>?,
-          priority DESC,
+          priority DESC, {title_order}
           (SELECT count(*) FROM pending p WHERE p.source=j.id) % 3 DESC,
           CASE WHEN duration>0 AND duration-pos<=1800 THEN 0 ELSE 1 END,
           CASE WHEN duration>0 THEN duration-pos ELSE 999999 END,
           j.rowid LIMIT 1
     """,
-        (now, now),
+        (now, *names, now),
     ).fetchone()
 
 
@@ -659,7 +683,13 @@ def rotate(db, key, found, now):
 
 
 def analyze(db, bot):
-    if MLBB and mlbb_mode.stocked(db):
+    active=MLBB and mlbb_mode.ready.ACTIVE
+    if active:
+        ready=mlbb_mode.ready
+        ready.cleanup(db)
+        if not ready.room():return 30,"мало места"
+        if ready.count(db)>=ready.check_target(db):return 10,"резерв готов"
+    if MLBB and not active and mlbb_mode.stocked(db):
         return 60, "запас на 40 роликов собран"
     for blocked, platform in db.execute(
         "SELECT id,platform FROM jobs WHERE state='ready' AND id IN (SELECT source FROM rejected_recordings)"
@@ -668,7 +698,7 @@ def analyze(db, bot):
             db.execute("UPDATE jobs SET state='rejected' WHERE id=?", (blocked,))
         if platform != "Архив":
             original(blocked).unlink(missing_ok=True)
-    if shutil.disk_usage(".").free < 5 * GB or used(QUEUE) > 6 * GB:
+    if shutil.disk_usage(".").free < 5 * GB or (not active and used(QUEUE) > 6 * GB):
         return 30, "ожидание места для монтажа"
     row = next_recording(db, time.time())
     if not row:
@@ -696,9 +726,9 @@ def analyze(db, bot):
             if upcoming:
                 pos = min(upcoming)
         # Cover the longest extended scene on both sides.
-        left = max(0, pos - mix.MAX_SCENE)
-        stop = min(duration, pos + STEP)
-        span = min(duration, stop + mix.MAX_SCENE) - left
+        left = max(0, pos - (50 if active else mix.MAX_SCENE))
+        stop = min(duration, pos + (120 if active else STEP))
+        span = min(duration, stop + (45 if active else mix.MAX_SCENE)) - left
         with tempfile.TemporaryDirectory() as tmp:
 
             def record(t, x):
@@ -707,29 +737,35 @@ def analyze(db, bot):
 
             options = {"observe": record, "training": bool(replay)} if verified else {}
             window = mlbb_mode.window if MLBB else mix.window
-            scenes = window(
-                path,
-                Path(tmp),
-                bot.profile(db),
-                bot.preference_filter(db),
-                left,
-                span,
-                pos,
-                stop,
-                last,
-                lambda: guard.progress("analysis", key),
-                **options,
-            )
-            if rejected(db, key):
-                return 1, "исходник отклонён"
-            rows = []
-            for start, end, features, file in scenes:
-                target = QUEUE / f"{key}-{round(start*1000)}.mp4"
-                tmpfile = target.with_suffix(".tmp")
-                shutil.copyfile(file, tmpfile)
-                tmpfile.replace(target)
-                rows.append((key, str(target), start, end, json.dumps(features)))
-                last = end
+            if active:
+                n,last,stop=ready.prepare(db,key,path,left,span,pos,stop,last,
+                    lambda:guard.progress("analysis",key),mlbb_mode.banners,mlbb_mode.fights,checkpoint=True)
+                rows=[]
+            else:
+                scenes = window(
+                    path,
+                    Path(tmp),
+                    bot.profile(db),
+                    bot.preference_filter(db),
+                    left,
+                    span,
+                    pos,
+                    stop,
+                    last,
+                    lambda: guard.progress("analysis", key),
+                    **options,
+                )
+                if rejected(db, key):
+                    return 1, "исходник отклонён"
+                rows = []
+                for start, end, features, file in scenes:
+                    target = QUEUE / f"{key}-{round(start*1000)}.mp4"
+                    tmpfile = target.with_suffix(".tmp")
+                    shutil.copyfile(file, tmpfile)
+                    tmpfile.replace(target)
+                    rows.append((key, str(target), start, end, json.dumps(features)))
+                    last = end
+                n=len(rows)
             finished = stop >= duration or bool(
                 replay and stop > history.INDEX[key][-1][0]
             )
@@ -743,17 +779,17 @@ def analyze(db, bot):
                         stop,
                         duration,
                         last,
-                        len(rows),
+                        n,
                         key,
                     ),
                 )
                 if not finished:
-                    rotate(db, key, len(rows), time.time())
+                    rotate(db, key, n, time.time())
                 else:
                     db.execute("DELETE FROM rotation WHERE source=?", (key,))
                 if finished and not replay:
                     db.execute("INSERT OR IGNORE INTO empty VALUES(?)", (key,))
-        logging.info("Window completed %d scenes", len(rows))
+        logging.info("Window completed %d scenes", n)
     except Exception as exc:
         with db:
             db.execute(
@@ -765,13 +801,13 @@ def analyze(db, bot):
                     key,
                 ),
             )
-        if tries >= 2 and platform != "Архив":
+        if not active and tries >= 2 and platform != "Архив":
             path.unlink(missing_ok=True)
         logging.warning("Window failed %s", type(exc).__name__)
         return 5, "ошибка " + type(exc).__name__
     if finished and platform != "Архив":
         path.unlink(missing_ok=True)
-    return 1, f"отобрано {len(rows)}"
+    return 1, f"отобрано {n}"
 
 
 def cleanup(db):
@@ -803,6 +839,9 @@ def cleanup(db):
 def send_next(db, bot):
     if os.environ.get("VIDEO_DELIVERY_PAUSED") == "1":
         return 15, "отправка видео приостановлена"
+    if MLBB and mlbb_mode.ready.ACTIVE:
+        sent=mlbb_mode.ready.deliver(db,bot,int(os.environ["OWNER_ID"]))
+        return (1,"отправлено" if sent else "ожидание запроса или пополнения")
     cleanup(db)
     if MLBB:
         sent = bot.deliver(db, int(os.environ["OWNER_ID"]))
@@ -818,6 +857,10 @@ def send_next(db, bot):
 
 
 def worker(role, db, bot):
+    if MLBB and mlbb_mode.ready.ACTIVE and role=="analysis":
+        os.nice(7)
+        os.environ["OMP_THREAD_LIMIT"]="1"
+        mlbb_mode.cv2.setNumThreads(1)
     if role == "analysis":
         for p in QUEUE.glob("*.mp4"):
             if (
@@ -849,7 +892,11 @@ def worker(role, db, bot):
             if role == "delivery" and time.monotonic() >= next_cleanup:
                 next_cleanup = time.monotonic() + 3600
                 sweep_finished(db)
-            delay, message = functions[role](db, bot)
+            if MLBB and mlbb_mode.ready.ACTIVE and role in ("analysis","download","search"):
+                import mlbb_agent
+                delay,message=mlbb_agent.run_stage(role,db,bot,functions[role])
+            else:
+                delay, message = functions[role](db, bot)
         except Exception as exc:
             logging.warning("Stage %s failed %s", role, type(exc).__name__)
             delay, message = 30, "ошибка " + type(exc).__name__

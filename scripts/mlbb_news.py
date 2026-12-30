@@ -93,6 +93,9 @@ TG_AD = re.compile(r'донат|алмаз\w* (?:дешев|со скидк)|с�
 TG_TOPIC = re.compile(r'скин|облик|геро|событи|патч|сезон|баланс|турнир|утечк|обновлен|коллаб|бафф|нерф|анонс|чемпионат|жеребь|плей-офф|финал|результат|трансфер|состав|\b[mм]\d+\b|wild card|драфт|skin|hero|event|patch|buff|nerf|revamp|starlight|update|collab|leak|season|playoff|roster',re.I)
 TG_IMAGE = re.compile(r"https://cdn\d+\.(?:telesco\.pe|cdn-telegram\.org)/file/[\w.=-]+")
 def origin_url(code):
+    match=re.fullmatch(r"M8_([0-9]+)_[1-5]",code)
+    if match and int(match[1]) in M8_MATCHES:
+        return "https://youtu.be/"+M8_RU[M8_MATCHES[int(match[1])][0]]
     m=re.fullmatch(r'TG_(\w+)_(\d+)',code)
     if m:
         return f"https://t.me/{m[1]}/{m[2]}"
@@ -951,7 +954,76 @@ def instagram_batch(db,owner,api,config):
         note="Свежих новостей Instagram для показа нет. Проверь /report."
     api("sendMessage",json=dict(chat_id=owner,text=note))
 
-MENU = [('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+# Completed Wild Card matches from the official M8 archive. One RU broadcast per day.
+M8_RU = {17:"r2k1fpL3k3E",18:"4uJbqVTrYM4",19:"DQaRmpNoq-8",20:"HyUL9wp7bXw"}
+M8_MATCHES = {1: (17, 'SGP', 'TEC', 1, 0),
+ 2: (17, 'GZG', 'LYON', 0, 1),
+ 3: (17, 'SGP', 'TY', 0, 1),
+ 4: (17, 'TEC', 'GZG', 1, 0),
+ 5: (17, 'LYON', 'TY', 0, 1),
+ 6: (17, 'SGP', 'GZG', 0, 1),
+ 7: (17, 'TEC', 'TY', 0, 1),
+ 8: (17, 'SGP', 'LYON', 1, 0),
+ 9: (17, 'GZG', 'TY', 0, 1),
+ 10: (17, 'TEC', 'LYON', 1, 0),
+ 11: (18, 'TEN', 'FUT', 0, 1),
+ 12: (18, 'LEON', 'ARV', 0, 1),
+ 13: (18, 'TEN', 'DFYG', 0, 1),
+ 14: (18, 'FUT', 'LEON', 1, 0),
+ 15: (18, 'ARV', 'DFYG', 0, 1),
+ 16: (18, 'TEN', 'LEON', 0, 1),
+ 17: (18, 'FUT', 'DFYG', 1, 0),
+ 18: (18, 'TEN', 'ARV', 0, 1),
+ 19: (18, 'LEON', 'DFYG', 1, 0),
+ 20: (18, 'FUT', 'ARV', 0, 1),
+ 21: (19, 'SGP', 'LEON', 3, 0),
+ 22: (19, 'FUT', 'TEC', 3, 2),
+ 23: (20, 'SGP', 'FUT', 0, 3)}
+
+
+def m8_menu(owner, api):
+    lines = ["🏆 M8 · Wild Card · декабрь 2026"]
+    for day_no in M8_RU:
+        lines.append(f"\n{day_no} декабря")
+        for mid,(date,a,b,x,y) in M8_MATCHES.items():
+            if date == day_no:
+                lines.append(f"№{mid}  {a}  {x}–{y}  {b}")
+    lines.append("\nДля черновика пришли одно фото со сборкой и подписью вида\n"
+                 "/mvp 23 1 Ник | Герой | 8/2/5\n"
+                 "23 — номер матча, 1 — номер карты. Данные в примере условные. "
+                 "Проверь MVP по эфиру. Предметы останутся на фото.")
+    keys = [[dict(text=f"▶ {d} декабря · RU",url="https://youtu.be/"+video)]
+            for d,video in M8_RU.items()]
+    api("sendMessage",json=dict(chat_id=owner,text="\n".join(lines),
+                               reply_markup=dict(inline_keyboard=keys)))
+
+
+def m8_draft(db,msg,owner,api,channel):
+    def note(text):
+        api("sendMessage",json=dict(chat_id=owner,text=text))
+    match=re.fullmatch(r"/mvp +(\d{1,2}) +([1-5]) +([^|\n]{1,40})\|([^|\n]{1,40})\| *(\d{1,2}/\d{1,2}/\d{1,2})",msg.get("caption","").strip())
+    if not match or not msg.get("photo") or msg.get("media_group_id"):
+        return note("Пришли одно фото с подписью по образцу в /m8")
+    mid,num,player,hero,kda=(v.strip() for v in match.groups())
+    row=M8_MATCHES.get(int(mid))
+    if not row or int(num)>sum(row[3:]) or not player or not hero:
+        return note("Проверь номер матча, карту, игрока и героя в /m8")
+    date,a,b,x,y=row
+    code=f"M8_{int(mid)}_{num}"
+    body=(f"🏆 M8 Wild Card · {date} декабря 2026\n{a} — {b} · карта {num}\n\n"
+          f"MVP — {player} на {hero}\nУбийства / смерти / помощь — {kda}\n"
+          f"Сборка игрока — на фото.\n\nИсточник {origin_url(code)}")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM news WHERE code=? AND state NOT IN ('no','expired')",(code,)).fetchone():
+            return note("Для этой карты уже есть пост или черновик.")
+        fid=msg["photo"][-1]["file_id"]
+        sent=api("sendPhoto",json=dict(chat_id=owner,photo=fid,caption=body,reply_markup=keyboard(code)))
+        db.execute("""INSERT OR REPLACE INTO news(code,created,title,text,state,msg,target)
+                     VALUES(?,?,?,?,'review',?,?)""",(code,time.time(),f"M8 {a} {b}",body,sent["message_id"],channel))
+
+
+MENU = [('ai','Qwen · заметки редактора'),('review_video','Проверить спорную серию'),('m8','M8 · матчи и сборки MVP'),('analytics','Аналитика видео'),('more_videos','Ещё видео'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
         ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
 
 
@@ -981,6 +1053,24 @@ def handle(update, owner, api):
     q = update.get("callback_query", {})
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
+    if owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+        if cmd[:1]==["/ai"]:
+            import mlbb_agent
+            v=video_db()
+            try: body=mlbb_agent.report(v)
+            finally: v.close()
+            api("sendMessage",json=dict(chat_id=owner,text=body,link_preview_options={"is_disabled":True}))
+            return True
+        if cmd[:1]==["/m8"]:
+            m8_menu(owner,api)
+            return True
+        if (msg.get("caption") or msg.get("text") or "").split()[:1]==["/mvp"]:
+            db=connect()
+            try:
+                m8_draft(db,msg,owner,api,json.loads(CONFIG.read_text())["channel"])
+            finally:
+                db.close()
+            return True
     if cmd and cmd[0] in ("/analytics","/tgnews","/tgadd","/report","/more_news","/more_ig") and owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
         db=connect()
         try:
@@ -1301,6 +1391,9 @@ def report(db):
             JOIN jobs j ON p.source=j.id JOIN ml_dates d ON d.id=j.id WHERE d.uploaded>='20260101'
             AND p.source NOT IN (SELECT source FROM holds) AND p.source NOT IN (SELECT source FROM rejected_recordings)
             GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed'))""").fetchone()[0]
+        if v.execute("SELECT 1 FROM sqlite_master WHERE name='ml_selection'").fetchone():
+            states=dict(v.execute("SELECT state,count(*) FROM ml_selection GROUP BY state"))
+            lines.append(f"Резерв v2 · готово {states.get('ready',0)} · на проверке {states.get('review',0)} /review_video · без подтверждения {states.get('sending',0)}")
         lines.append('Запас до монтажа · около %d роликов. Свободно %.1f ГБ' % (stock,shutil.disk_usage('.').free/1024**3))
         lines.append('За 24 ч · отправлено %d, опубликовано через Zernio %d' % (
             v.execute('SELECT count(*) FROM deliveries WHERE stamp>?',(time.time()-86400,)).fetchone()[0],

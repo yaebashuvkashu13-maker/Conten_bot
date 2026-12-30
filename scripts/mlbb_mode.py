@@ -1,6 +1,7 @@
 """One hero per long-form YouTube recording. Never enqueue generic streams."""
 
 import re
+import random
 from datetime import date
 import subprocess
 import time
@@ -11,32 +12,37 @@ from yt_dlp import YoutubeDL
 from mlbb_kill_banner import classify_banner_text
 from metro_mix import render
 
-# Closed list: fighters, marksmen and assassins only. Never expand via search tags.
-POOL = (
-    "Argus",
-    "Alucard",
-    "Moskov",
-    "Hanabi",
-    "Hayabusa",
-    "Ling",
-    "Fanny",
-    "Lancelot",
-    "Gusion",
-    "Miya",
+import mlbb_ready as ready
+
+POOL = ready.HEROES
+EXCLUDED = set(ready.CFG["exclude"]) | (set(ready.CFG["heroes"]) - set(POOL))
+NAME_MAP = {h.casefold(): h for h in POOL}
+NAME_PATTERN = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, sorted(POOL, key=len, reverse=True))) + r")\b",
+    re.I,
 )
 BLOCK = re.compile(
-    r"\b(?:tank\w*|support\w*|roam\w*|танк\w*|саппорт\w*|franco|johnson|tigreal|mathilda|floryn|angela|estes|diggie|atlas|edith|fredrinn|hylos|grock|khufra|akai|gatotkaca|lolita|minotaur|belerick|carmilla|baxia|chip|rafaela|kaja|faramis|khaleed|chou|compilation|montage|reaction|shorts|vs|highlights|spectator|mpl|guide|tutorial)\b",
+    r"\b(?:tank\w*|support\w*|roam\w*|танк\w*|саппорт\w*|franco|johnson|tigreal|floryn|angela|estes|diggie|atlas|edith|fredrinn|hylos|grock|khufra|akai|gatotkaca|lolita|minotaur|belerick|carmilla|baxia|chip|rafaela|kaja|faramis|compilation|montage|reaction|shorts|vs|highlights|spectator|mpl|guide|tutorial)\b",
     re.I,
 )
 
 
 def hero(title):
     title = title.replace("_", " ")
+    title = re.sub(r"\byi[ -]?sun[ -]?shin\b", "Yi Sun-shin", title, flags=re.I)
+    if any(re.search(r"\b" + re.escape(n) + r"\b", title, re.I) for n in EXCLUDED):
+        return None
     if BLOCK.search(title) or not re.search(
         r"\b(?:mlbb|mobile legends?|mobilelegends\w*|млбб)\b", title, re.I
     ):
         return None
-    names = [h for h in POOL if re.search(r"\b" + h + r"\b", title, re.I)]
+    names = list(
+        dict.fromkeys(
+            NAME_MAP[v.casefold()]
+            for v in NAME_PATTERN.findall(title)
+            if v.casefold() in NAME_MAP
+        )
+    )
     return names[0] if len(names) == 1 else None
 
 
@@ -59,15 +65,24 @@ def blocked(info):
 
 
 def has_handle(info):
-    return any(re.search(r"(?:^|/)@[^/]+", str(info.get(k) or ""))
-               for k in ("uploader_id", "uploader_url", "channel_url"))
+    return any(
+        re.search(r"(?:^|/)@[^/]+", str(info.get(k) or ""))
+        for k in ("uploader_id", "uploader_url", "channel_url")
+    )
 
 
 def verify_date(db, key, info):
-    if not info or info.get("id") != key or not recent(info) or blocked(info) or not has_handle(info):
+    if (
+        not info
+        or info.get("id") != key
+        or not recent(info)
+        or blocked(info)
+        or not has_handle(info)
+    ):
         return False
     with db:
-        remember(db,key,info)
+        remember(db, key, info)
+        remember_title(db, key, info.get("title"))
         db.execute(
             "INSERT OR REPLACE INTO ml_dates VALUES(?,?)", (key, info["upload_date"])
         )
@@ -111,7 +126,11 @@ def recheck(db, original, now):
     with db:
         db.execute(
             "UPDATE jobs SET state=?,due=0,error=? WHERE id=?",
-            (state if ok else "skipped", "" if ok else ("channel blocked" if blocked(info) else "upload date"), key),
+            (
+                state if ok else "skipped",
+                "" if ok else ("channel blocked" if blocked(info) else "upload date"),
+                key,
+            ),
         )
     if not ok and state == "ready":
         original(key).unlink(missing_ok=True)
@@ -128,21 +147,94 @@ def eligible(info):
     )
 
 
+def title_score(title):
+    """Hints for ordering VODs only. Never establish an actual kill or rank."""
+    import unicodedata
+
+    text = (
+        unicodedata.normalize("NFKC", title or "")
+        .casefold()
+        .replace("_", " ")
+        .replace("ё", "е")
+    )
+    immortal = re.search(
+        r"\b(?:mythic(?:al)?[\s-]*immortal|мифическ\w*[\s-]+бессмертн\w*)\b", text
+    )
+    stars = any(
+        int(x) > 50
+        for x in re.findall(
+            r"(?<![\w.,])([0-9]{1,4})\s*\+?\s*(?:stars?\b|звезд\w*\b|bintang\b|[⭐★🌟])",
+            text,
+        )
+    )
+    streak = re.search(r"\b(?:savage|maniac|маньяк|беспощадн\w*)\b", text)
+    return (4 if immortal else 3 if stars else 0) + (2 if streak else 0)
+
+
+def remember_title(db, key, title):
+    if ready.ACTIVE and title:
+        db.execute(
+            "INSERT OR REPLACE INTO ml_title_scores(id,points) VALUES(?,?)",
+            (key, title_score(title)),
+        )
+
+
 def discover(db, bot):
-    if db.execute("SELECT count(*) FROM jobs WHERE state='new'").fetchone()[0] >= 60:
+    if ready.ACTIVE and (
+        ready.count(db) >= ready.check_target(db)
+        or db.execute(
+            "SELECT 1 FROM pauses WHERE platform='YouTube' AND until>?", (time.time(),)
+        ).fetchone()
+    ):
+        return 90, "пауза поиска"
+    queued = sum(
+        n
+        for h, n in db.execute(
+            "SELECT h.name,count(*) FROM jobs j JOIN ml_heroes h ON j.id=h.id WHERE state='new' AND j.due<=? GROUP BY h.name",
+            (time.time(),),
+        )
+        if h in POOL
+    )
+    if queued >= 60:
         return 90, "очередь заполнена"
     n = db.execute("SELECT value FROM ml_state WHERE name='turn'").fetchone()[0]
     with db:
         db.execute("UPDATE ml_state SET value=value+1 WHERE name='turn'")
-    name = pick_hero(db,n)
+    name = pick_hero(db, n)
+    broaden = ready.ACTIVE and ready.count(db) < ready.CFG["target"] and n % 3 == 2
     term = ("savage", "maniac", "triple kill", "top global")[n // len(POOL) % 4]
-    with YoutubeDL(
-        dict(quiet=True, extract_flat=True, socket_timeout=20, retries=1)
-    ) as yt:
-        entries = yt.extract_info(
-            f"ytsearch20:{name} MLBB {term} full gameplay after:2025-12-31",
-            download=False,
-        )["entries"]
+    if ready.ACTIVE:
+        term = (
+            "mythic immortal savage",
+            "mythic immortal maniac",
+            "mythic immortal",
+            "100 stars",
+            "savage",
+            "maniac",
+            "triple kill",
+            "top global",
+        )[n % 8]
+    if broaden:
+        term = ("ranked", "gameplay", "pro player")[(n // 3) % 3]
+    try:
+        with YoutubeDL(
+            dict(quiet=True, extract_flat=True, socket_timeout=20, retries=1)
+        ) as yt:
+            entries = yt.extract_info(
+                f"ytsearch20:{name} MLBB {term} full gameplay after:2025-12-31",
+                download=False,
+            )["entries"]
+    except Exception as exc:
+        if not ready.ACTIVE or "HTTP Error 403" not in str(exc):
+            raise
+        with db:
+            db.execute(
+                """INSERT INTO pauses VALUES('YouTube',?,'HTTP 403')
+                ON CONFLICT(platform) DO UPDATE SET until=excluded.until,reason=excluded.reason
+                WHERE pauses.until<excluded.until""",
+                (time.time() + 600,),
+            )
+        return 60, "YouTube 403 · пауза 10 мин"
     count = 0
     with db:
         for item in entries:
@@ -154,6 +246,7 @@ def discover(db, bot):
             ):
                 continue
             key = item["id"]
+            remember_title(db, key, item.get("title"))
             count += db.execute(
                 "INSERT OR IGNORE INTO jobs(id,platform,url) VALUES(?,'YouTube',?)",
                 (key, "https://www.youtube.com/watch?v=" + key),
@@ -170,6 +263,8 @@ def streak(text):
     ):
         return 0
     hit = classify_banner_text(text)
+    if ready.ACTIVE and hit and hit.label == "double":
+        return 2
     if hit and hit.label in ("triple", "maniac", "savage"):
         return hit.tier
     return 0
@@ -195,6 +290,16 @@ def ocr(rows):
 
 
 def banners(path, offset, span, pulse):
+    # Limit work per decode on 1440p AV1. Preserve the half-second sampling grid.
+    if ready.ACTIVE and span > 45:
+        hits = []
+        while span > 0.001:
+            pulse()
+            step = min(span, 45)
+            hits.extend(banners(path, offset, step, pulse))
+            offset += step
+            span -= step
+        return hits
     # Top-center, below the permanent team score. Sample twice per second.
     data = subprocess.check_output(
         [
@@ -263,7 +368,7 @@ def fights(hits):
         groups[-1].append((t, tier))
     for group in groups:
         t, tier = max(group, key=lambda e: e[1])
-        if group[-1][0] - group[0][0] <= 20:
+        if tier >= 3 and (ready.ACTIVE or group[-1][0] - group[0][0] <= 20):
             yield t, tier
 
 
@@ -297,10 +402,14 @@ def stats(db, roles):
     counts = dict(db.execute("SELECT state,count(*) FROM jobs GROUP BY state"))
     one = lambda sql: db.execute(sql).fetchone()[0]
     lines = [
-        "Mobile Legends · 10 героев",
+        f"Mobile Legends · {len(POOL)} героев",
         f"В очереди {counts.get('new',0)} · загружено {counts.get('ready',0)} · обработано {counts.get('done',0)}",
         f"Сцен {one('SELECT coalesce(sum(found),0) FROM jobs')} · отправлено {one('SELECT count(*) FROM deliveries')} · оценок {one('SELECT count(*) FROM clips WHERE sent AND vote!=0')}",
     ]
+    if ready.ACTIVE:
+        lines.append(
+            f"Готово {ready.count(db)}/{ready.CFG['target']} к {ready.CFG['ready_by']} МСК · спорные {ready.count(db,'review')} /review_video · не подтверждена отправка {ready.count(db,'sending')}"
+        )
     lines.extend(
         f"{roles[r]} · {note}"
         for r, note in db.execute("SELECT role,note FROM activity")
@@ -313,41 +422,92 @@ def stats(db, roles):
     )
     return "\n".join(lines)
 
+
 def stocked(db):
-    return db.execute("""SELECT coalesce(sum(n),0)>=40 FROM (
+    return db.execute(
+        """SELECT coalesce(sum(n),0)>=40 FROM (
         SELECT (count(*)+2)/3 n FROM pending p JOIN jobs j ON j.id=p.source
         JOIN ml_dates d ON d.id=p.source AND d.uploaded>='20260101'
         WHERE p.source NOT IN (SELECT source FROM holds)
           AND p.source NOT IN (SELECT source FROM rejected_recordings)
-        GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed'))""").fetchone()[0]
+        GROUP BY p.source HAVING count(*)>=3 OR j.state IN ('done','failed'))"""
+    ).fetchone()[0]
 
 
-def remember(db,key,info):
-    db.execute("""CREATE TABLE IF NOT EXISTS ml_market(id TEXT PRIMARY KEY,author TEXT,hero TEXT,uploaded TEXT,views INTEGER,checked REAL)""")
-    name=hero(info.get('title') or '')
+def remember(db, key, info):
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS ml_market(id TEXT PRIMARY KEY,author TEXT,hero TEXT,uploaded TEXT,views INTEGER,checked REAL)"""
+    )
+    name = hero(info.get("title") or "")
     if name:
-        db.execute('INSERT OR REPLACE INTO ml_market VALUES(?,?,?,?,?,?)',
-            (key,str(info.get('uploader_id') or info.get('channel') or '')[:60],name,
-             info['upload_date'],info.get('view_count'),time.time()))
+        db.execute(
+            "INSERT OR REPLACE INTO ml_market VALUES(?,?,?,?,?,?)",
+            (
+                key,
+                str(info.get("uploader_id") or info.get("channel") or "")[:60],
+                name,
+                info["upload_date"],
+                info.get("view_count"),
+                time.time(),
+            ),
+        )
 
 
-def pick_hero(db,n):
-    # Half of searches are round-robin. Smoothed like rates and 24h views bias the others.
-    default=POOL[n%len(POOL)]
-    if (n//len(POOL))%2==0: return default
-    import math,random,sqlite3
+def pick_hero(db, n):
+    # Legacy mode: half of searches are round-robin. Smoothed like rates and 24h views bias the others.
+    default = POOL[n % len(POOL)]
+    if ready.ACTIVE:
+        # Seed priority heroes early, but keep exploration independent of feedback.
+        order = sorted(POOL, key=lambda name: -ready.WEIGHTS.get(name, 1))
+        if n % 3 == 0:
+            return order[(n // 3) % len(order)]
+        recent = [
+            name
+            for name, in db.execute(
+                "SELECT h.name FROM batches b JOIN ml_heroes h ON h.id=b.source ORDER BY b.stamp DESC LIMIT 10"
+            )
+        ]
+        stock = dict(
+            db.execute(
+                "SELECT hero,count(*) FROM ml_selection WHERE state='ready' GROUP BY hero"
+            )
+        )
+        weights = [
+            ready.WEIGHTS.get(h, 1) / (1 + stock.get(h, 0) + recent.count(h))
+            for h in POOL
+        ]
+        return random.choices(POOL, weights)[0]
+    if (n // len(POOL)) % 2 == 0:
+        return default
+    import math, sqlite3
+
     try:
-        votes=db.execute("""SELECT h.name,count(*),sum(r.state!='skip') FROM reels r
+        votes = db.execute(
+            """SELECT h.name,count(*),sum(r.state!='skip') FROM reels r
             JOIN batches b ON b.first_id=r.id JOIN ml_heroes h ON h.id=b.source
-            WHERE r.state!='new' AND b.stamp>? GROUP BY h.name""",(time.time()-30*86400,)).fetchall()
-        weights={name:0.6+(yes+2)/(total+5) for name,total,yes in votes}
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_metrics'").fetchone():
-            scores=db.execute("""SELECT h.name,avg(m.views) FROM ml_metrics m JOIN batches b ON b.first_id=m.id
-                JOIN ml_heroes h ON h.id=b.source WHERE m.h=24 AND m.checked>? GROUP BY h.name HAVING count(*)>=3""",(time.time()-30*86400,)).fetchall()
-            if len(scores)>=2:
-                baseline=1+sum(s for _,s in scores)/len(scores)
-                for name,score in scores:
-                    weights[name]=weights.get(name,1)*min(1.5,max(.65,math.sqrt((1+score)/baseline)))
-        if not weights: return default
-        return random.choices(POOL,[weights.get(h,1) for h in POOL])[0]
-    except sqlite3.OperationalError: return default
+            WHERE r.state!='new' AND b.stamp>? GROUP BY h.name""",
+            (time.time() - 30 * 86400,),
+        ).fetchall()
+        weights = {name: 0.6 + (yes + 2) / (total + 5) for name, total, yes in votes}
+        if (
+            not ready.ACTIVE
+            and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='ml_metrics'"
+            ).fetchone()
+        ):
+            scores = db.execute(
+                """SELECT h.name,avg(m.views) FROM ml_metrics m JOIN batches b ON b.first_id=m.id
+                JOIN ml_heroes h ON h.id=b.source WHERE m.h=24 AND m.checked>? GROUP BY h.name HAVING count(*)>=3""",
+                (time.time() - 30 * 86400,),
+            ).fetchall()
+            if len(scores) >= 2:
+                baseline = 1 + sum(s for _, s in scores) / len(scores)
+                for name, score in scores:
+                    weights[name] = weights.get(name, 1) * min(
+                        1.5, max(0.65, math.sqrt((1 + score) / baseline))
+                    )
+        for h in POOL:
+            weights[h] = weights.get(h, 1) * ready.WEIGHTS.get(h, 1)
+        return random.choices(POOL, [weights.get(h, 1) for h in POOL])[0]
+    except sqlite3.OperationalError:
+        return default

@@ -78,6 +78,9 @@ def connect():
                 "INSERT OR IGNORE INTO clips(id,source) VALUES(1000000000,'mlbb-reserved')"
             )
     pipeline.init(db)
+    if pipeline.MLBB:
+        import mlbb_trim
+        mlbb_trim.init(db)
     return db
 
 
@@ -189,6 +192,23 @@ def poll(owner):
                         db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
                     more_videos(db,owner)
                     continue
+                if pipeline.MLBB and owner>0 and pipeline.mlbb_mode.ready.ACTIVE:
+                    import mlbb_trim
+                    if mlbb_trim.handle(db,sys.modules[__name__],update,owner):continue
+                    query=update.get("callback_query",{})
+                    origin=query.get("message",msg)
+                    if origin.get("chat",{}).get("id")==owner== (query or msg).get("from",{}).get("id"):
+                        if msg.get("text")=="/review_video" or query.get("data","").startswith("kda:"):
+                            with db:
+                                db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
+                            if query:
+                                answer=pipeline.mlbb_mode.ready.decide(db,query["data"],origin["message_id"])
+                                if answer in ("Отклонено","🤖 Отмечено. Ролик пропущен"):
+                                    api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=origin["message_id"],reply_markup={"inline_keyboard":[]}))
+                                api("answerCallbackQuery",json=dict(callback_query_id=query["id"],text=answer))
+                            else:
+                                pipeline.mlbb_mode.ready.send_review(db,api,owner)
+                            continue
                 if mlbb_news.handle(update, owner, api):
                     with db:
                         db.execute("UPDATE cursor_state SET offset=?", (update["update_id"] + 1,))
@@ -482,7 +502,7 @@ def refresh_buttons(db, q, owner, saved):
                 if a not in ("yes", "no", "why")
             ]
             rows.extend(buttons[n : n + 2] for n in range(0, len(buttons), 2))
-    rows.extend(r for r in old if r and r[0].get("callback_data","").startswith("reel:"))
+    rows.extend(r for r in old if r and r[0].get("callback_data","").startswith(("reel:","kda:bots:")))
     if rows != old:
         api(
             "editMessageReplyMarkup",
@@ -622,13 +642,23 @@ def book(db, now):
 def more_videos(db,owner):
     with db:
         db.execute("BEGIN IMMEDIATE")
-        count=db.execute("SELECT count(*) FROM reels").fetchone()[0]
+        active=pipeline.MLBB and pipeline.mlbb_mode.ready.ACTIVE
+        count=pipeline.mlbb_mode.ready.offered(db) if active else db.execute("SELECT count(*) FROM reels").fetchone()[0]
         goal=db.execute("SELECT target FROM video_requests WHERE id=1").fetchone()
         if goal and goal[0]>count:
             note=f"Подборка готовится. Осталось {goal[0]-count} из 10."
         else:
             db.execute("INSERT OR REPLACE INTO video_requests VALUES(1,?)",(count+10,))
             note="Готовлю ещё 10 видео. Пришлю по мере готовности."
+    if pipeline.MLBB and pipeline.mlbb_mode.ready.ACTIVE:
+        reserve=pipeline.mlbb_mode.ready
+        ready=reserve.count(db)
+        review=reserve.count(db,"review")
+        note=(f"Осталось {reserve.remaining(db)} из 10. Готово {ready}. "
+              "Если готовых не хватит, пришлю спорные сцены с пометкой «Проверка». "
+              "Подтверждение серии открывает кнопки оценки, без публикации.")
+        api("sendMessage",json=dict(chat_id=owner,text=note))
+        return
     api("sendMessage",json=dict(chat_id=owner,text=note))
 
 
@@ -741,6 +771,7 @@ def reel_action(db,q,owner):
     if not m or owner<=0 or q["from"]["id"]!=owner or msg["chat"]["id"]!=owner:
         return "Недоступно"
     action,k=m.groups()
+    if db.execute("SELECT 1 FROM reels WHERE id=? AND state='editing'",(k,)).fetchone():return "Идёт монтаж"
     if action=="download":
         if not db.execute("SELECT 1 FROM reels WHERE id=? AND msg=?", (k,msg["message_id"])).fetchone():
             return "Видео не найдено"

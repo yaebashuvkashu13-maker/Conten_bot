@@ -455,3 +455,32 @@ class NewsVideo(unittest.TestCase):
         with patch.object(n,"preview_video",side_effect=ValueError):
             self.assertEqual(n.previews(self.db,9,api,"@channel"),0)
         api.assert_not_called()
+
+class WildCard(unittest.TestCase):
+    def test_owner_and_links(self):
+        api=Mock()
+        msg={"text":"/m8","from":{"id":7},"chat":{"id":7}}
+        self.assertFalse(n.handle({"message":msg},8,api))
+        api.assert_not_called()
+        self.assertTrue(n.handle({"message":msg},7,api))
+        self.assertEqual(api.call_args.kwargs["json"]["text"].count("№"),23)
+
+    def test_photo(self):
+        with patch.object(n,"DB",":memory:"):
+            db=n.connect()
+        self.addCleanup(db.close)
+        api=Mock(return_value={"message_id":15})
+        msg=dict(photo=[dict(file_id="photo")],caption="/mvp 23 4 Test | Hero | 8/2/5")
+        n.m8_draft(db,msg,7,api,"channel")
+        self.assertEqual(api.call_args.args[0],"sendMessage")
+        msg["caption"]=msg["caption"].replace("23 4","23 1")
+        n.m8_draft(db,msg,7,api,"channel")
+        self.assertEqual(api.call_args.args[0],"sendPhoto")
+        n.m8_draft(db,msg,7,api,"channel")
+        self.assertEqual(api.call_args.args[0],"sendMessage")
+        self.assertFalse(db.execute("select * from schedule").fetchall())
+        q={"from":{"id":7},"message":{"chat":{"id":7},"message_id":15,"photo":msg["photo"]},"data":"news:yes:M8_23_1"}
+        n.decide(db,q,7,api,"channel")
+        body,fid=db.execute("select body,file_id from schedule").fetchone()
+        self.assertEqual(fid,"photo")
+        self.assertNotIn("youtu",body)

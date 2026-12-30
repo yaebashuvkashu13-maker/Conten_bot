@@ -1,0 +1,461 @@
+{
+  "active": false,
+  "target": 30,
+  "capacity": 40,
+  "ready_by": "09:00",
+  "min_free_gb": 6,
+  "min_score": 52,
+  "review_limit": 12,
+  "exclude": [
+    "Miya",
+    "Hanabi",
+    "Lesley",
+    "Zilong"
+  ],
+  "weights": {
+    "Ling": 2,
+    "Lancelot": 2,
+    "Fanny": 1.35,
+    "Hayabusa": 1.35,
+    "Gusion": 1.35
+  },
+  "heroes": {
+    "Hirara": [
+      "Assassin"
+    ],
+    "Sora": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Suyou": [
+      "Assassin",
+      "Fighter"
+    ],
+    "Nolan": [
+      "Assassin"
+    ],
+    "Arlott": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Joy": [
+      "Assassin"
+    ],
+    "Julian": [
+      "Assassin",
+      "Fighter"
+    ],
+    "Yin": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Aamon": [
+      "Assassin"
+    ],
+    "Paquito": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Mathilda": [
+      "Support",
+      "Assassin"
+    ],
+    "Benedetta": [
+      "Assassin",
+      "Fighter"
+    ],
+    "Ling": [
+      "Assassin"
+    ],
+    "Kadita": [
+      "Mage",
+      "Assassin"
+    ],
+    "Hanzo": [
+      "Assassin"
+    ],
+    "Selena": [
+      "Assassin",
+      "Mage"
+    ],
+    "Gusion": [
+      "Assassin"
+    ],
+    "Lesley": [
+      "Marksman",
+      "Assassin"
+    ],
+    "Helcurt": [
+      "Assassin"
+    ],
+    "Lancelot": [
+      "Assassin"
+    ],
+    "Harley": [
+      "Assassin",
+      "Mage"
+    ],
+    "Yi Sun-shin": [
+      "Assassin",
+      "Marksman"
+    ],
+    "Natalia": [
+      "Assassin"
+    ],
+    "Hayabusa": [
+      "Assassin"
+    ],
+    "Fanny": [
+      "Assassin"
+    ],
+    "Zilong": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Karina": [
+      "Assassin"
+    ],
+    "Alucard": [
+      "Fighter",
+      "Assassin"
+    ],
+    "Saber": [
+      "Assassin"
+    ],
+    "Dori": [
+      "Mage"
+    ],
+    "Aulus": [
+      "Fighter"
+    ],
+    "Marcel": [
+      "Support"
+    ],
+    "Eudora": [
+      "Mage"
+    ],
+    "Obsidia": [
+      "Marksman"
+    ],
+    "Zetian": [
+      "Mage"
+    ],
+    "Kalea": [
+      "Support",
+      "Fighter"
+    ],
+    "Lukas": [
+      "Fighter"
+    ],
+    "Zhuxin": [
+      "Mage"
+    ],
+    "Chip": [
+      "Support",
+      "Tank"
+    ],
+    "Cici": [
+      "Fighter"
+    ],
+    "Ixia": [
+      "Marksman"
+    ],
+    "Novaria": [
+      "Mage"
+    ],
+    "Fredrinn": [
+      "Tank",
+      "Fighter"
+    ],
+    "Xavier": [
+      "Mage"
+    ],
+    "Melissa": [
+      "Marksman"
+    ],
+    "Floryn": [
+      "Support"
+    ],
+    "Edith": [
+      "Tank",
+      "Marksman"
+    ],
+    "Valentina": [
+      "Mage"
+    ],
+    "Natan": [
+      "Marksman"
+    ],
+    "Phoveus": [
+      "Fighter"
+    ],
+    "Beatrix": [
+      "Marksman"
+    ],
+    "Gloo": [
+      "Tank"
+    ],
+    "Yve": [
+      "Mage"
+    ],
+    "Brody": [
+      "Marksman"
+    ],
+    "Barats": [
+      "Tank",
+      "Fighter"
+    ],
+    "Khaleed": [
+      "Fighter"
+    ],
+    "Luo Yi": [
+      "Mage"
+    ],
+    "Yu Zhong": [
+      "Fighter"
+    ],
+    "Popol and Kupa": [
+      "Marksman"
+    ],
+    "Atlas": [
+      "Tank"
+    ],
+    "Carmilla": [
+      "Support",
+      "Tank"
+    ],
+    "Cecilion": [
+      "Mage"
+    ],
+    "Silvanna": [
+      "Fighter"
+    ],
+    "Wanwan": [
+      "Marksman"
+    ],
+    "Masha": [
+      "Fighter",
+      "Tank"
+    ],
+    "Baxia": [
+      "Tank"
+    ],
+    "Lylia": [
+      "Mage"
+    ],
+    "Dyrroth": [
+      "Fighter"
+    ],
+    "X.Borg": [
+      "Fighter"
+    ],
+    "Terizla": [
+      "Fighter",
+      "Tank"
+    ],
+    "Esmeralda": [
+      "Tank",
+      "Mage"
+    ],
+    "Guinevere": [
+      "Fighter"
+    ],
+    "Granger": [
+      "Marksman"
+    ],
+    "Khufra": [
+      "Tank"
+    ],
+    "Badang": [
+      "Fighter"
+    ],
+    "Faramis": [
+      "Support",
+      "Mage"
+    ],
+    "Minsitthar": [
+      "Fighter"
+    ],
+    "Harith": [
+      "Mage"
+    ],
+    "Thamuz": [
+      "Fighter"
+    ],
+    "Kimmy": [
+      "Marksman",
+      "Mage"
+    ],
+    "Belerick": [
+      "Tank"
+    ],
+    "Lunox": [
+      "Mage"
+    ],
+    "Leomord": [
+      "Fighter"
+    ],
+    "Vale": [
+      "Mage"
+    ],
+    "Claude": [
+      "Marksman"
+    ],
+    "Aldous": [
+      "Fighter"
+    ],
+    "Kaja": [
+      "Support"
+    ],
+    "Chang'e": [
+      "Mage"
+    ],
+    "Hanabi": [
+      "Marksman"
+    ],
+    "Uranus": [
+      "Tank"
+    ],
+    "Martis": [
+      "Fighter"
+    ],
+    "Valir": [
+      "Mage"
+    ],
+    "Angela": [
+      "Support"
+    ],
+    "Jawhead": [
+      "Fighter"
+    ],
+    "Pharsa": [
+      "Mage"
+    ],
+    "Zhask": [
+      "Mage"
+    ],
+    "Hylos": [
+      "Tank"
+    ],
+    "Diggie": [
+      "Support"
+    ],
+    "Odette": [
+      "Mage"
+    ],
+    "Argus": [
+      "Fighter"
+    ],
+    "Grock": [
+      "Tank",
+      "Fighter"
+    ],
+    "Irithel": [
+      "Marksman"
+    ],
+    "Gatotkaca": [
+      "Tank",
+      "Fighter"
+    ],
+    "Karrie": [
+      "Marksman"
+    ],
+    "Roger": [
+      "Fighter",
+      "Marksman"
+    ],
+    "Vexana": [
+      "Mage"
+    ],
+    "Lapu-Lapu": [
+      "Fighter"
+    ],
+    "Aurora": [
+      "Mage"
+    ],
+    "Hilda": [
+      "Fighter",
+      "Tank"
+    ],
+    "Estes": [
+      "Support"
+    ],
+    "Cyclops": [
+      "Mage"
+    ],
+    "Johnson": [
+      "Tank",
+      "Support"
+    ],
+    "Moskov": [
+      "Marksman"
+    ],
+    "Ruby": [
+      "Fighter"
+    ],
+    "Alpha": [
+      "Fighter"
+    ],
+    "Sun": [
+      "Fighter"
+    ],
+    "Chou": [
+      "Fighter"
+    ],
+    "Kagura": [
+      "Mage"
+    ],
+    "Gord": [
+      "Mage"
+    ],
+    "Freya": [
+      "Fighter"
+    ],
+    "Lolita": [
+      "Support",
+      "Tank"
+    ],
+    "Minotaur": [
+      "Tank",
+      "Support"
+    ],
+    "Layla": [
+      "Marksman"
+    ],
+    "Rafaela": [
+      "Support"
+    ],
+    "Clint": [
+      "Marksman"
+    ],
+    "Bruno": [
+      "Marksman"
+    ],
+    "Bane": [
+      "Fighter",
+      "Mage"
+    ],
+    "Franco": [
+      "Tank"
+    ],
+    "Akai": [
+      "Tank"
+    ],
+    "Tigreal": [
+      "Tank"
+    ],
+    "Nana": [
+      "Mage"
+    ],
+    "Alice": [
+      "Tank",
+      "Mage"
+    ],
+    "Miya": [
+      "Marksman"
+    ],
+    "Balmond": [
+      "Fighter"
+    ]
+  }
+}
