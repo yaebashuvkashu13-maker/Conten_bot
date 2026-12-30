@@ -37,3 +37,10 @@ class Guides(unittest.TestCase):
             q['callback_query']['data']='guide:no:abcdefghijk'
             g.handle(q,1,self.api)
             self.assertEqual(db.execute('select status from clips').fetchone()[0],'approved')
+
+    def test_supply(self):
+        with closing(g.connect()) as db:
+            db.execute("insert into clips(id,author,status) values('abcdefghijk','test','retry')")
+            msg={'message':{'chat':{'id':1},'from':{'id':1},'audio':{'mime_type':'audio/mpeg','file_id':'file','file_size':123},'caption':'/guide https://youtu.be/abcdefghijk'}}
+            self.assertTrue(g.handle(msg,1,self.api))
+            self.assertEqual(db.execute('select fid from supplied').fetchone()[0],'file')

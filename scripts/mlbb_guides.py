@@ -1,5 +1,6 @@
 """Private, source-linked drafts. No publisher access."""
 import datetime as dt
+import os,requests
 import json, logging, re, sqlite3, subprocess, sys, tempfile, time
 from pathlib import Path
 from contextlib import closing
@@ -17,6 +18,7 @@ def connect():
     db.executescript("""
     CREATE TABLE IF NOT EXISTS feeds(name TEXT PRIMARY KEY,due REAL,status TEXT);
     CREATE TABLE IF NOT EXISTS clips(id TEXT PRIMARY KEY,author TEXT,title TEXT,priority INTEGER,due REAL,attempts INTEGER DEFAULT 0,status TEXT DEFAULT 'new',draft TEXT,day TEXT,msg INTEGER);
+    CREATE TABLE IF NOT EXISTS supplied(id TEXT PRIMARY KEY,fid TEXT);
     CREATE TABLE IF NOT EXISTS throttle(id INTEGER PRIMARY KEY,due REAL);
     """)
     db.executemany("INSERT OR IGNORE INTO feeds VALUES(?,0,'waiting')",[(x,) for x in CHANNELS])
@@ -48,7 +50,8 @@ def extract(key):
         info=yt.extract_info('https://www.youtube.com/watch?v='+key,download=False)
         date=ideas.publication(info)
         length=float(info.get('duration') or 0)
-        if info.get('id')!=key or not date or not 0<=time.time()-date[0]<=AGE or not 25<=length<=2400:
+        if info.get('id')!=key or not date:raise ValueError('missing metadata')
+        if not 0<=time.time()-date[0]<=AGE or (length and not 25<=length<=2400):
             return ['ineligible',0,[]]
         for tracks in (info.get('subtitles') or {},info.get('automatic_captions') or {}):
             for lang in sorted(tracks,key=lambda x:(not x.endswith('-orig'),x not in ('ru','en','id','fil')))[:2]:
@@ -62,11 +65,24 @@ def extract(key):
         if not info.get('url'):raise ValueError()
         yt.process_info(info)
     src=next(Path('.').glob('speech.*'))
+    return ['speech',date[0],transcribe(src)]
+
+def supplied(api,fid,tmp):
+    path=api('getFile',json={'file_id':fid})['file_path']
+    src=Path(tmp)/'input'
+    with requests.get(f"https://api.telegram.org/file/bot{os.environ['BOT_TOKEN']}/{path}",stream=True,timeout=30,allow_redirects=False) as r,src.open('wb') as out:
+        r.raise_for_status()
+        for data in r.iter_content(65536):
+            if out.tell()+len(data)>20000000:raise ValueError()
+            out.write(data)
+    return transcribe(src)
+
+def transcribe(src):
     code="""from faster_whisper import WhisperModel
 import sys,json
 m=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root='/opt/metro-bot/speech-v1/models',local_files_only=True)
 print(json.dumps([[int(t.start),t.text] for t in m.transcribe(sys.argv[1],beam_size=1,vad_filter=True,clip_timestamps='0,300')[0]]))"""
-    return ['speech',date[0],json.loads(subprocess.check_output(['/opt/metro-bot/speech-v1/env/bin/python','-c',code,src],timeout=230))]
+    return json.loads(subprocess.check_output(['/opt/metro-bot/speech-v1/env/bin/python','-c',code,src],timeout=230))
 
 def compose(key,author,lines):
     import requests
@@ -108,12 +124,16 @@ def tick(api,owner):
             return True
         if db.execute('SELECT count(*) FROM clips WHERE day=?',(day,)).fetchone()[0]>=LIMIT:return False
         row=db.execute("""SELECT id,author FROM clips WHERE due<=? AND attempts<3 AND status IN ('new','retry')
-           ORDER BY author IN (SELECT author FROM clips WHERE day=?),priority DESC,attempts,rowid LIMIT 1""",(now,day)).fetchone()
+           ORDER BY priority DESC,author IN (SELECT author FROM clips WHERE day=?),attempts,rowid LIMIT 1""",(now,day)).fetchone()
         if not row:return False
         key,author=row
         db.execute("UPDATE clips SET attempts=attempts+1,status='retry',due=? WHERE id=?",(now+10800,key))
         with tempfile.TemporaryDirectory() as tmp:
-            kind,stamp,lines=json.loads(subprocess.check_output([sys.executable,str(ROOT),key],cwd=tmp,timeout=320))
+            file=db.execute("SELECT fid FROM supplied WHERE id=?",(key,)).fetchone()
+            if file:
+                kind,lines='owner',supplied(api,file[0],tmp)
+            else:
+                kind,stamp,lines=json.loads(subprocess.check_output([sys.executable,str(ROOT),key],cwd=tmp,timeout=320))
         body=compose(key,author,lines) if lines else None
         if not body:
             db.execute("UPDATE clips SET status=? WHERE id=?",('skip' if kind=='ineligible' else 'no_evidence',key))
@@ -129,6 +149,21 @@ def handle(update,owner,api):
     msg=q.get('message') or update.get('message',{})
     if owner<=0 or (q or msg).get('from',{}).get('id')!=owner or msg.get('chat',{}).get('id')!=owner:return False
     match=re.fullmatch(r'guide:(yes|no):([\w-]{11})',q.get('data',''))
+    direct=re.fullmatch(r'/guide\s+(?:https?://(?:www\.)?(?:youtu\.be/|youtube\.com/watch\?v=))?([a-zA-Z0-9_-]{11})(?:[?&]\S*)?',msg.get('caption','').strip())
+    if not q and direct:
+        media=msg.get('audio') or msg.get('video') or msg.get('document') or {}
+        with closing(connect()) as db:
+            key=direct[1]
+            text='Пришли MP3 или видео до 20 МБ с подписью /guide и ссылкой из списка.'
+            if media.get('mime_type','').startswith(('audio/','video/')) and media.get('file_size',20000001)<=20000000:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute("UPDATE clips SET priority=5,due=0,attempts=0,status='new' WHERE id=? AND status IN ('new','retry','skip','no_evidence')",(key,)).rowcount:
+                    db.execute("INSERT OR REPLACE INTO supplied VALUES(?,?)",(key,media['file_id']))
+                    text='Принято. Проверю первые пять минут в дневное окно.'
+                else:text='Ссылка не из списка или сценарий уже обработан.'
+                db.commit()
+        api('sendMessage',json=dict(chat_id=owner,text=text))
+        return True
     if not match and (q or msg.get('text','').strip()!='/guides'):return False
     with closing(connect()) as db:
         if match:
@@ -140,7 +175,10 @@ def handle(update,owner,api):
             counts=dict(db.execute("SELECT status,count(*) FROM clips GROUP BY status"))
             good=db.execute("SELECT count(*) FROM feeds WHERE status='ok'").fetchone()[0]
             body=f"🧠 Гайды · доступны {good}/{len(CHANNELS)} каналов\nНа проверке {counts.get('review',0)} · Одобрено {counts.get('approved',0)}\nБез подтверждения {counts.get('no_evidence',0)} · Ошибки загрузки или анализа {counts.get('retry',0)}\nДневная проверка автоматическая. До 3 сценариев в день."
-            api('sendMessage',json=dict(chat_id=owner,text=body))
+            links=db.execute("SELECT id,title FROM clips WHERE status IN ('new','retry') ORDER BY priority DESC,attempts DESC,rowid LIMIT 3").fetchall()
+            if links:
+                body+='\n\nКандидаты. Если YouTube не отдаёт звук, пришли исходник до 20 МБ с подписью /guide и ссылкой.\n'+'\n'.join(f'{title[:85]}\n/guide https://youtu.be/{key}' for key,title in links)
+            api('sendMessage',json=dict(chat_id=owner,text=body,disable_web_page_preview=True))
             for mid, in db.execute("SELECT msg FROM clips WHERE status IN ('review','approved') ORDER BY day DESC,rowid DESC LIMIT 3"):
                 api('sendMessage',json=dict(chat_id=owner,text='К сценарию ↑',reply_parameters=dict(message_id=mid,allow_sending_without_reply=True)))
     return True
