@@ -1,4 +1,4 @@
-name: Deploy verified full coverage tag
+name: Deploy smaller translucent full coverage tag
 on:
   push:
     branches: [metro-visual]
@@ -15,11 +15,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 247551830ea42ced2ed77688e72eb6206a871633
+          ref: 44527113fe504ab8d1d036e369e53a8784fd355b
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 3b9b7626fc7de11fe05278613529f75ce08de651
+          ref: 3f4fe39b8ed3e671e2ab2067be51450ce36d1348
           path: base
       - name: Prepare SSH client
         run: |
