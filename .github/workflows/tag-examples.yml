@@ -1,0 +1,120 @@
+name: Send continuous private examples
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/tag-examples.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 3b9b7626fc7de11fe05278613529f75ce08de651
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ac4e8ba21fead321fe3adf63f7ae2e501df7e0bd
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          cat > demo.py <<'PY'
+          import os,sqlite3,tempfile,subprocess,inspect
+          from pathlib import Path
+          import cv2,numpy as np,mlbb_tag as m,pubg_auto as bot
+          cv2.setNumThreads(1)
+          owner=int(os.environ['OWNER_ID'])
+          assert owner>0
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          rows=db.execute("""SELECT v.id FROM vk_queue v JOIN reels r ON r.id=v.id LEFT JOIN ml_green_trial t ON t.id=v.id WHERE r.cleaned=0 AND r.state IN ('queued','vk_only','submitted','published','vk_done') ORDER BY t.coverage DESC,v.approved DESC""").fetchall()
+          choices=[]
+          for k, in rows:
+              src=Path('social-review',f'{k}.mp4').resolve()
+              if not src.is_file():continue
+              path=m.tracks(src)
+              runs=[]
+              for i,x,y in m.segments(path):
+                  if not runs or i-j>5 or max(abs(x-u),abs(y-v))>10:runs.append([])
+                  runs[-1].append((i,x,y))
+                  j,u,v=i,x,y
+              if not runs:continue
+              run=max(runs,key=lambda a:a[-1][0]-a[0][0])
+              start=run[0][0]
+              n=run[-1][0]-start+1
+              choices.append((n==len(path),n,k,start,src,run))
+              print('Demo length',n,len(path))
+              if sum(c[0] for c in choices)>=3 or (len(choices)>=12 and sum(c[1]>=75 for c in choices)>=3):break
+          sent=0
+          for full,n,k,start,src,run in sorted(choices,reverse=True):
+              if sent>=3 or n<40:break
+              marker=Path(f'.green100-{k}')
+              if marker.exists():
+                  sent+=1
+                  continue
+              ts,xs,ys=zip(*run)
+              points=[(round(float(np.interp(i,ts,xs))),round(float(np.interp(i,ts,ys)))) for i in range(start,start+n)]
+              with tempfile.TemporaryDirectory() as tmp:
+                  ass=inspect.getsource(m.render).split('ass="""')[1].split('"""')[0]
+                  for i,(x,y) in enumerate(points):
+                      ass+=f'Dialogue: 0,{m.stamp(i)},{m.stamp(i+1)},Tag,,0,0,0,,{{\\pos({x},{y})}}{m.TAG}\n'
+                  Path(tmp,'tag.ass').write_text(ass)
+                  dst=Path(tmp,'sample.mp4')
+                  subprocess.run(['ffmpeg','-nostdin','-v','error','-threads','1','-ss',str(start/15),'-i',str(src),'-t',str(n/15),'-vf','fps=30,ass=tag.ass','-c:v','libx264','-threads','2','-preset','veryfast','-crf','17','-c:a','aac','-movflags','+faststart',str(dst)],cwd=tmp,check=True,timeout=300)
+                  cap=cv2.VideoCapture(str(dst))
+                  count=0
+                  while True:
+                      ok,frame=cap.read()
+                      if not ok:break
+                      x,y=points[min(count//2,n-1)]
+                      patch=frame[y-30:y+3,x-70:x+70]
+                      if (patch.min(2)>185).sum()<90 or (patch.max(2)<100).sum()<700:break
+                      count+=1
+                  total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                  cap.release()
+                  print('Demo check',count,total)
+                  if count!=total or count<2*n-2 or dst.stat().st_size>48000000:continue
+                  label='Ролик' if full else 'Фрагмент'
+                  marker.touch(exist_ok=False)
+                  with dst.open('rb') as f:
+                      r=bot.api('sendVideo',files={'video':f},data=dict(chat_id=owner,supports_streaming='true',caption=f'{label} · {count/30:.1f} с · @MLKotleta виден 100% времени. Привязка к зелёной шкале.'))
+                  assert r['chat']['id']==owner and r.get('video')
+                  sent+=1
+                  print('Demo sent',full,count)
+          print('Demo total',sent)
+          assert sent>=2
+          PY
+          chmod 755 .
+          chmod 644 demo.py
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=12 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/demo.py" </dev/null
+          UP
