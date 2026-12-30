@@ -1,0 +1,85 @@
+name: Deploy manual Instagram review
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/manual-post.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 522b05435f7d7ba33e619803ce8e76dda5fa4b1a
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 44527113fe504ab8d1d036e369e53a8784fd355b
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/mlbb_news.py scripts/mlbb_translate.py tests/test_manual_post.py base/scripts/mlbb_news.py base/scripts/mlbb_translate.py | remote "tar xf - -C $d"
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          app=/opt/metro-bot/app/scripts
+          py=/opt/metro-bot/venv/bin/python
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          chmod 755 .
+          chmod 755 base base/scripts
+          chmod -R a+rX scripts tests
+          for f in base/scripts/*; do
+            cmp -s "$app/${f##*/}" "$f" || { echo "::error::Unexpected version ${f##*/}"; exit 1; }
+          done
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p test_manual_post.py < /dev/null
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B - "$wd" <<'PY'
+          import sys,sqlite3,time,pubg_auto,mlbb_ready
+          assert pubg_auto.pipeline.MLBB
+          db=sqlite3.connect("file:"+sys.argv[1]+"/mlbb-only.sqlite3?mode=ro",uri=True)
+          busy="""SELECT EXISTS(SELECT 1 FROM translations WHERE state='working' AND stamp>strftime('%s','now')-600) OR EXISTS(SELECT 1 FROM ml_shown WHERE msg IS NULL AND stamp>strftime('%s','now')-90) OR EXISTS(SELECT 1 FROM reels WHERE state IN ('sending','editing'))
+                 OR EXISTS(SELECT 1 FROM ml_selection WHERE state IN ('sending','recut'))
+                 OR EXISTS(SELECT 1 FROM vk_queue WHERE state='sending')
+                 OR EXISTS(SELECT 1 FROM tiktok_queue WHERE state='sending')"""
+          for _ in range(60):
+              if not db.execute(busy).fetchone()[0]:break
+              time.sleep(3)
+          else: raise RuntimeError("Busy, left unchanged")
+          PY
+          mkdir previous
+          cp "$app/mlbb_news.py" "$app/mlbb_translate.py" previous/
+          trap 'cp previous/* "$app/";systemctl restart metro' ERR
+          install -m644 scripts/* "$app/"
+          systemctl restart metro
+          sleep 20
+          systemctl is-active --quiet metro
+          for f in scripts/*;do cmp "$f" "$app/${f##*/}";done
+          runuser -u metro-bot -- env PYTHONPATH=$app "$py" -B -c 'import mlbb_news,mlbb_translate;assert callable(mlbb_news.manual_post)'
+          trap - ERR
+          UP
