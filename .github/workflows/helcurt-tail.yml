@@ -1,0 +1,90 @@
+name: Recover requested tail edit
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/helcurt-tail.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 3b9b7626fc7de11fe05278613529f75ce08de651
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ac4e8ba21fead321fe3adf63f7ae2e501df7e0bd
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          journalctl -u metro --since "3 hours ago" --no-pager | grep -oE "MLBB manual edit [A-Za-z]+" | tail -3 || true
+          cat > helcurt.py <<'PY'
+          import os,sqlite3,tempfile,time,contextlib,io
+          import pubg_auto as bot,mlbb_trim as t,mlbb_ready as ready
+          from pathlib import Path
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=rw',uri=True,timeout=15)
+          k=1000000381
+          sql='select r.msg,r.state,s.hero,s.source,s.start,s.end from reels r join ml_selection s on s.clip_id=r.id where r.id=?'
+          mid,state,hero,key,a,b=db.execute(sql,(k,)).fetchone()
+          print('Tail status',state,round(b-a,3),hero=='Helcurt',ready.room(),bot.pipeline.original(key).exists(),db.execute("select exists(select 1 from holds where source=?),exists(select 1 from rejected_recordings where source=?)",(key,key)).fetchone())
+          assert hero=='Helcurt' and abs(b-a-24.25)<.01 and ready.room() and t.current(db,k,mid)
+          with tempfile.TemporaryDirectory(dir=bot.OUT) as tmp:
+              folder=Path(tmp)
+              try:
+                  with contextlib.redirect_stderr(io.StringIO()),contextlib.redirect_stdout(io.StringIO()):
+                      src=ready.recut_source(db,key,hero,folder)
+                  print('Tail spare',round(float(ready.mix.probe(src)['format']['duration'])-b,2))
+                  t.render(src,a,b-a+5,folder/'new.mp4',folder/'preview.mp4')
+              except Exception as e:
+                  print('Tail error',type(e).__name__,[w for w in ['403','429','blocked','source mismatch','invalid render','outside recording','Sign in','format','disk','timed out','not enough values','too many values','unavailable'] if w in str(e)])
+                  raise SystemExit(1)
+              with db:
+                  db.execute('BEGIN IMMEDIATE')
+                  assert t.current(db,k,mid)==(a,b,state)
+                  db.execute("INSERT INTO trim_work VALUES(?,?, 'tail',5,?,?,?,'upload')",(k,mid,a,b+5,state))
+                  db.execute("UPDATE reels SET state='editing' WHERE id=?",(k,))
+                  for name,suffix in [('new',''),('preview','.preview')]:
+                      (folder/f'{name}.mp4').replace(bot.OUT/f'.edit-{k}{suffix}.mp4')
+          for _ in range(60):
+              if db.execute(sql,(k,)).fetchone()[1]!='editing':break
+              time.sleep(3)
+          row=db.execute(sql,(k,)).fetchone()
+          print('Tail result',row[1],row[-1]-row[-2],ready.mix.probe(bot.OUT/f'{k}.mp4')['format']['duration'])
+          assert row[-1]==b+5
+          PY
+          chmod 755 .
+          chmod 644 helcurt.py
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=12 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/helcurt.py" </dev/null
+          UP
