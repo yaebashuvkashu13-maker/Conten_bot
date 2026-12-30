@@ -73,7 +73,7 @@ jobs:
           else: raise RuntimeError("Busy, left unchanged")
           PY
           mkdir previous
-          for f in scripts/*;do cp "$app/${f##*/}" previous/;done
+          cp "$app/pubg_auto.py" previous/
           trap 'cp previous/* "$app/";systemctl restart metro' ERR
           install -m644 scripts/* "$app/"
           systemctl restart metro
