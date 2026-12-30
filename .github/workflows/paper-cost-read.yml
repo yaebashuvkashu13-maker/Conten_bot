@@ -1,0 +1,72 @@
+name: Audit paper execution costs on matched timestamps
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/paper-cost-read.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Read aggregate simulation statistics
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "cd /opt/arvi-paper && runuser -u arvi-report -- python3 -B -" > "$RUNNER_TEMP/verify.log" <<'PY'
+          import sqlite3,json,datetime as dt,base64,zlib
+          import level2,report,stats_bot,fills,afterexit
+          now=dt.datetime.now(report.MSK)
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          db.execute('BEGIN')
+          s=json.loads(level2.STATE.read_text())
+          cut=s[fills.KEY]['cut']
+          out=dict(now=str(now),cut=cut,health=report.health(db,now.timestamp()),daily=stats_bot.daily(db,now.date()),summary=report.summary(db,'1',()),today=report.report(db,now.date()),learning=level2.status(),cost={},after=afterexit.report(level2.STATE),executions=s[fills.KEY])
+          for tag,where in [('new','a.signal>?'),('all','a.signal<=? OR a.signal>?')]:
+              rows=db.execute("""SELECT a.name,count(*),round(sum(10000*a.side*((x.bid+x.ask)/(e.bid+e.ask)-1)),2),
+                round(sum(10000*a.side*((case a.side when 1 then x.bid/e.ask else x.ask/e.bid end)-1)),2),
+                round(sum(10000*a.side*(a.exit/a.entry-1)),2),round(sum(a.pnl),2),
+                sum(a.side*((x.bid+x.ask)-(e.bid+e.ask))>0),sum(a.pnl>0)
+                FROM trades a JOIN quotes e ON e.t=a.start JOIN quotes x ON x.t=a.end
+                WHERE a.reason!='gap' AND ("""+where+") GROUP BY a.name", (cut,)*where.count('?'))
+              out['cost'][tag]=list(rows)
+          data=zlib.compress(json.dumps(out).encode())
+          for i in range(0,len(data),160):
+              print("part="+base64.b64encode(data[i:i+160]).decode())
+          PY
+          cat > "$RUNNER_TEMP/public.pem" <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAtAQApwlSQJKV5z4csr0v
+          eJCbG4gk+cuolJZr1veuVnTPecz0wqp0Rpy0JxZsUTqqbQzgu4cbUe8lV2dFX9Qr
+          gSreUFHC/7/HVd9PwVxWc6igbzPyBfVOI3ZeCica08J3YX6wT2LQvlR5NcdnNFEY
+          Ra0x/M0QqqS5BlvmHpgv5f8CYV98AfB+lXIsNVrhBUJ5I527OXGpOD/F2qKCry2j
+          NdWH51WTF7VmguiGcK1cvtCvCtS9+lFZsIfHR2KFHY4SQtd5oIv8V8N37cJxKMum
+          cu0X7cjB/e1tbwdsfq/EFhdCmxqcVmOeotou5NAgUYp5ZIXBv2egbi3/xkLGDbMj
+          06lZE2cAdBRCL6V2ipwY/9mZExHGRnV0Qh6X1MrjD+UFxQrlLgA35s8iS3jwxEL4
+          85GXLqJiiDn545L1SwtTc/2VRS/oFtDE3gIINE8o8sgNqblFagpF3vjTM+HDS12I
+          X8hAVAryE4hr93QHtr81jvmfJtPINwHgIFbd9WU1fHZ3AgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+          while read -r line; do
+            echo "sealed=$(printf %s "$line" | openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/public.pem" -pkeyopt rsa_padding_mode:oaep | base64 -w0)"
+          done < <(sed -n 's/^part=//p' "$RUNNER_TEMP/verify.log")
