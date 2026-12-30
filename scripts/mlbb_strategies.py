@@ -1,6 +1,11 @@
 """Private discovery. Never mix suggestions into the publishing queue."""
+import datetime as dt
 import logging, math, re, sqlite3, threading, time
 from contextlib import closing
+
+WEEK = 7 * 86400
+MSK = dt.timezone(dt.timedelta(hours=3))
+DETAIL_LIMIT = 2
 
 QUERIES = (
     "Mathilda fast jungle clear double buff", "combo duo hero unik",
@@ -20,12 +25,14 @@ TOPICS = [
 ]
 lock = threading.Lock()
 
-def candidate(e,instagram=False):
+def candidate(e,instagram=False,allow_missing_duration=False):
     key=e.get('id') or ''
     title=' '.join((e.get('title') or '').split())
     author=e.get('channel') or e.get('uploader') or ''
     duration=e.get('duration') or 0
-    if not re.fullmatch('[a-zA-Z0-9_-]{11}',key) or (not (instagram and not duration) and not 8<=duration<=180):
+    if not re.fullmatch('[a-zA-Z0-9_-]{11}',key):
+        return
+    if not 8<=duration<=180 and not (duration==0 and (instagram or allow_missing_duration)):
         return
     if 'gameplayproplayer' in re.sub(r'[^a-z]','',(author+str(e.get('uploader_id'))+str(e.get('channel_url'))).lower()):
         return
@@ -33,11 +40,56 @@ def candidate(e,instagram=False):
         return
     if re.search(r'promo|giveaway|diamond|top.?up|hack|cheat|промокод|алмаз|розыгрыш|vs\.? bots?|\bai mode|https?://|t\.me/',title,re.I):
         return
+    if re.search(r'\b(?:re-?upload(?:ed)?|repost|old patch|patch lama|перезалив\w*|стар(?:ый|ом|ого) патч\w*)\b',title,re.I):
+        return
     tags=[name for name,rx in TOPICS if re.search(rx,title,re.I)]
     if not tags: return
     views=max(0,int(e.get('view_count') or 0))
     score=round(4*math.log10(1+views))+6*min(len(tags),3)+5*(0<duration<=65)+8*(tags[0]==TOPICS[0][0])
     return ('ig:'+key if instagram else key),title[:180],author[:80],int(duration),views,tags[0],score
+
+def publication(info, *, flat=False):
+    """No discovery-time fallback. yt-dlp flat timestamps come from relative labels."""
+    raw = info.get("timestamp")
+    try:
+        if isinstance(raw, (float, int)) and not isinstance(raw, bool):
+            return float(raw), "approx" if flat else "exact"
+        if raw:
+            value = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if value.tzinfo:
+                return value.timestamp(), "exact"
+        day = info.get("upload_date")
+        if isinstance(day, str) and re.fullmatch(r"[0-9]{8}", day):
+            value = dt.datetime.strptime(day, "%Y%m%d")
+            return value.replace(tzinfo=dt.timezone.utc).timestamp(), "day"
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+def publication_label(stamp, precision):
+    if precision == "day":
+        return dt.datetime.fromtimestamp(stamp, dt.timezone.utc).strftime("%d.%m.%Y UTC")
+    date = dt.datetime.fromtimestamp(stamp, MSK)
+    if precision == "approx":
+        return date.strftime("≈ %d.%m.%Y МСК")
+    return date.strftime("%d.%m.%Y %H:%M МСК")
+
+def save(db, item, published):
+    now = time.time()
+    if not published or not 0 <= now - published[0] < WEEK:
+        return
+    key, title = item[:2]
+    with db:
+        if db.execute("SELECT 1 FROM ideas WHERE sent=1 AND (id=? OR title=? COLLATE NOCASE)",
+                      (key, title)).fetchone():
+            return
+        db.execute("INSERT OR IGNORE INTO ideas VALUES(?,?,?,?,?,?,?,?,0)", (*item, now))
+        # Backfill undated legacy rows on rediscovery. Repeated relative labels
+        # must never advance a video's original publication time.
+        db.execute("""INSERT INTO idea_dates VALUES(?,?,?)
+            ON CONFLICT(id) DO UPDATE SET published=excluded.published, precision=excluded.precision
+            WHERE excluded.precision='exact' AND idea_dates.precision!='exact'""",
+            (key, *published))
 
 def instagram_item(db,row):
     key=row.get("shortCode","")
@@ -49,35 +101,88 @@ def instagram_item(db,row):
                         view_count=row.get("videoViewCount") or row.get("videoPlayCount"),
                         duration=int(row.get("videoDuration") or 0)),instagram=True)
     if item:
-        with db:
-            db.execute("INSERT OR IGNORE INTO ideas VALUES(?,?,?,?,?,?,?,?,0)",(*item,time.time()))
+        save(db, item, publication(row))
 
-def collect():
-    with closing(connect()) as db, closing(sqlite3.connect("file:news.sqlite3?mode=ro",uri=True)) as news:
-        for code,title in news.execute("SELECT code,title FROM news WHERE created>? AND photo LIKE 'video%' AND state IN ('ready','review') AND code NOT GLOB 'IGV_*' AND code NOT GLOB 'TG_*'",(time.time()-7*86400,)):
-            instagram_item(db,dict(shortCode=code,caption=title,videoUrl=True))
+def collect(source="news.sqlite3", cache="mlbb-ideas.sqlite3"):
+    with closing(connect(cache)) as db, closing(sqlite3.connect(f"file:{source}?mode=ro",uri=True)) as news:
+        for code,title,created in news.execute("SELECT code,title,created FROM news WHERE created>? AND photo LIKE 'video%' AND state IN ('ready','review') AND code NOT GLOB 'IGV_*' AND code NOT GLOB 'TG_*'",(time.time()-7*86400,)):
+            instagram_item(db,dict(shortCode=code,caption=title,videoUrl=True,timestamp=created))
+
+def query(term):
+    cutoff = dt.datetime.fromtimestamp(time.time() - WEEK, dt.timezone.utc).date()
+    return f"MLBB {term} #shorts after:{cutoff.isoformat()}"
 
 def search(term):
     from yt_dlp import YoutubeDL
     with YoutubeDL(dict(quiet=True,no_warnings=True,extract_flat=True,retries=0,
+                        extractor_args={"youtubetab":{"approximate_date":["true"]}},
                         extractor_retries=0,socket_timeout=10)) as yt:
-        return yt.extract_info('ytsearch20:MLBB '+term+' #shorts',download=False)['entries']
+        return yt.extract_info('ytsearch20:'+query(term),download=False)['entries']
+
+def details(key):
+    from yt_dlp import YoutubeDL
+    with YoutubeDL(dict(quiet=True, no_warnings=True, skip_download=True,
+                        noplaylist=True, retries=0, extractor_retries=0,
+                        ignore_no_formats_error=True, socket_timeout=6)) as yt:
+        return yt.extract_info("https://www.youtube.com/watch?v="+key, download=False)
+
+def cache_search(db, entries):
+    checked = 0
+    for e in entries:
+        if not e or e.get("live_status") in ("is_upcoming", "is_live"):
+            continue
+        key = e.get("id") or ""
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{11}",key):
+            continue
+        if db.execute("""SELECT 1 FROM ideas LEFT JOIN idea_dates USING(id)
+                WHERE id=? AND (sent=1 OR published IS NOT NULL)""", (key,)).fetchone():
+            continue
+        published = publication(e, flat=True)
+        if published and not 0 <= time.time()-published[0] < WEEK:
+            continue
+        if not candidate(e, allow_missing_duration=True):
+            continue
+        if not published or not e.get('duration'):
+            if checked >= DETAIL_LIMIT:
+                continue
+            checked += 1
+            try:
+                info = details(key)
+            except Exception as exc:
+                logging.warning("MLBB strategy metadata %s", type(exc).__name__)
+                checked = DETAIL_LIMIT
+                continue
+            if not info or info.get("id") != key or info.get("live_status") in ("is_upcoming","is_live"):
+                continue
+            published = publication(info) or published
+            e = info
+        item = candidate(e)
+        if item:
+            save(db, item, published)
 
 def connect(path='mlbb-ideas.sqlite3'):
     db=sqlite3.connect(path,timeout=5)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS ideas(id TEXT PRIMARY KEY,title TEXT,author TEXT,
       duration INTEGER,views INTEGER,topic TEXT,score INTEGER,stamp REAL,sent INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS idea_dates(id TEXT PRIMARY KEY, published REAL NOT NULL, precision TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idea_recent ON idea_dates(published DESC);
     CREATE TABLE IF NOT EXISTS cursor_ideas(id INTEGER PRIMARY KEY,pos INTEGER,until REAL);
     INSERT OR IGNORE INTO cursor_ideas VALUES(1,0,0);
     """)
     return db
 
 def pick(db):
-    rows=db.execute("SELECT id,title,author,duration,views,topic,score FROM ideas WHERE sent=0 AND stamp>? ORDER BY score DESC LIMIT 200",(time.time()-7*86400,)).fetchall()
+    now = time.time()
+    rows = db.execute("""SELECT id,title,author,duration,views,topic,score,published,precision
+        FROM ideas JOIN idea_dates USING(id)
+        WHERE sent=0 AND published>? AND published<=?
+        ORDER BY published DESC,score DESC,id LIMIT 200""", (now-WEEK,now)).fetchall()
     result=[]
     while rows and len(result)<5:
-        best=max(rows,key=lambda x:x[6]-14*sum(x[5]==y[5] for y in result)-18*sum(x[2]==y[2] and bool(x[2]) for y in result))
+        # Within a single publication time keep the old quality/diversity ranking.
+        best=max(rows,key=lambda x:(x[7],
+            x[6]-14*sum(x[5]==y[5] for y in result)-18*sum(x[2]==y[2] and bool(x[2]) for y in result)))
         result.append(best)
         rows=[x for x in rows if x[1].casefold()!=best[1].casefold()]
     return result
@@ -89,15 +194,16 @@ def refresh(db):
     with closing(sqlite3.connect("file:mlbb-only.sqlite3?mode=ro",uri=True)) as video:
         if video.execute("SELECT 1 FROM pauses WHERE platform='YouTube' AND until>?",(time.time(),)).fetchone(): return
     with db:
-        db.execute("UPDATE cursor_ideas SET pos=?,until=?",(pos+1,time.time()+90))
-        db.execute("DELETE FROM ideas WHERE sent=0 AND stamp<?",(time.time()-7*86400,))
+        if not db.execute("UPDATE cursor_ideas SET pos=?,until=? WHERE until<=?",
+                          (pos+1,time.time()+90,time.time())).rowcount:
+            return
+        db.execute("""DELETE FROM ideas WHERE sent=0 AND id IN (
+            SELECT id FROM idea_dates WHERE published<=?)""",
+            (time.time()-WEEK,))
+        db.execute("DELETE FROM idea_dates WHERE id NOT IN (SELECT id FROM ideas)")
     try:
         entries=search(QUERIES[pos%len(QUERIES)])
-        with db:
-            for e in entries:
-                row=candidate(e) if e else None
-                if row:
-                    db.execute("INSERT OR IGNORE INTO ideas VALUES(?,?,?,?,?,?,?,?,0)",(*row,time.time()))
+        cache_search(db, entries)
     except Exception as exc:
         logging.warning("MLBB strategy lookup %s",type(exc).__name__)
         with db: db.execute("UPDATE cursor_ideas SET until=?,pos=-abs(pos)",(time.time()+900,))
@@ -105,10 +211,13 @@ def refresh(db):
 def replenish():
     while True:
         try:
-            collect()
+            try:
+                collect()
+            except sqlite3.Error:
+                logging.warning("Instagram strategy cache unavailable")
             with closing(connect()) as db:
-                if db.execute("SELECT count(*) FROM ideas WHERE sent=0 AND stamp>?",(time.time()-7*86400,)).fetchone()[0]<30:
-                    refresh(db)
+                # A full cache must not stop discovery of newer publications.
+                refresh(db)
         except Exception:
             logging.exception("Strategy cache")
         time.sleep(1200)
@@ -125,14 +234,14 @@ def deliver(owner,api):
             if not rows:
                 from urllib.parse import quote_plus
                 pos,until=db.execute("SELECT pos,until FROM cursor_ideas").fetchone()
-                status="Поиск YouTube временно недоступен." if pos<0 else "Готовых стратегий пока нет."
-                buttons=[[dict(text=label,url="https://www.youtube.com/results?search_query="+quote_plus("MLBB "+QUERIES[i]+" #shorts"))] for label,i in (("Матильда и два баффа",0),("Комбо для двоих",1),("Вторжение в лес",3),("Кража Лорда",7),("Скрытые механики",5))]
+                status="Поиск YouTube временно недоступен." if pos<0 else "Пока нет новых стратегий с датой публикации за последние 7 дней."
+                buttons=[[dict(text=label,url="https://www.youtube.com/results?search_query="+quote_plus(query(QUERIES[i])))] for label,i in (("Матильда и два баффа",0),("Комбо для двоих",1),("Вторжение в лес",3),("Кража Лорда",7),("Скрытые механики",5))]
                 api("sendMessage",json=dict(chat_id=owner,text=status+" Можно открыть поиск вручную. Бот продолжит искать в фоне.",reply_markup=dict(inline_keyboard=buttons)))
-            for key,title,author,duration,views,topic,score in rows:
+            for key,title,author,duration,views,topic,score,published,precision in rows:
                 count=f'{views:,}'.replace(',',' ') if views else 'нет данных'
                 url='https://www.instagram.com/p/'+key[3:]+'/' if key.startswith('ig:') else 'https://youtu.be/'+key
                 length=f'{duration} с' if duration else 'Instagram'
-                send(f'🧠 {topic} · {length}\n{title}\n{author} · просмотры {count}\n{url}')
+                send(f'🧠 {topic} · {length}\nОпубликовано {publication_label(published, precision)}\n{title}\n{author} · просмотры {count}\n{url}')
                 with db: db.execute("UPDATE ideas SET sent=1 WHERE id=? OR title=?",(key,title))
     except Exception:
         logging.exception("Strategy delivery")
