@@ -4,7 +4,7 @@ import email.utils, hashlib, http.client, json, re, time
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-PATH = Path("/run/arvi-news/feed.json")
+PATH = Path("/run/arvi-public-rss/feed.json")
 FEEDS = {
     "ФРС": ("www.federalreserve.gov", "/feeds/press_monetary.xml"),
     "Decrypt": ("decrypt.co", "/feed"),

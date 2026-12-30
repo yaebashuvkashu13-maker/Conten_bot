@@ -43,6 +43,8 @@ jobs:
           remote "cd $dir && bash -se" <<'UP'
           set -eu
           app=/opt/arvi-paper
+          chmod 755 .
+          test ! -L /run/arvi-public-rss
           unit=/etc/systemd/system/arvi-news.service
           echo "70ed7500dfad212ff8462090c042b32d290dac99e69240c1544b927e8a83283d  $app/market_news.py" |sha256sum -c -
           echo "75d88759c3c0b8bd14aaa806f234b16a8817cc5a4aad01b19880d091c23942dd  $unit" |sha256sum -c -
