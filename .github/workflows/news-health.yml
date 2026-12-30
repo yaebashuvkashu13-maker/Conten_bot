@@ -1,0 +1,56 @@
+name: Check public RSS service health
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/news-health.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "cd /opt/arvi-paper && bash -se" <<'UP'
+          set -eu
+          systemctl show arvi-news -p NRestarts -p ActiveState -p SubState
+          stat -c '%a %F' /run/arvi-news /run/arvi-news/feed.json || true
+          journalctl -u arvi-news --no-pager -o cat -n 40 |grep -Eo '([A-Za-z]+Error|[A-Za-z]+Exception|CoinDesk|Cointelegraph|ФРС|Failed at step [A-Z]+)' |sort |uniq -c || true
+          runuser -u arvi-report -- python3 -B - <<'PY'
+          import market_news as m,level2,sqlite3
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          print('EV records present',bool(db.execute('select 1 from ev1 limit 1').fetchone()))
+          print('Feeds available',len(m.load()['ok']))
+          for source in m.FEEDS:
+              try:
+                  m.fetch(source)
+                  print(source,'available')
+              except Exception as exc:
+                  print(source,type(exc).__name__,exc.errno if isinstance(exc,OSError) else exc.args[0] if type(exc)==ValueError and exc.args and type(exc.args[0])==int else '-')
+          PY
+          UP
