@@ -83,10 +83,10 @@ def scan(src, points=None):
                 path.append(p)
             else:
                 x,y=points[i]
-                tag=f[y-30:y,x-76:x+76]
+                tag=f[y-27:y,x-68:x+69]
                 if ((tag[:,:,0]>150)&(tag[:,:,2]<90)).sum()<800:return None
-                if (tag[:,30:].min(2)>185).sum()<90:return None
-                if (tag[:,:30].min(2)>185).sum()<15:return None
+                if (tag[:,27:].min(2)>185).sum()<90:return None
+                if (tag[:,:27].min(2)>185).sum()<15:return None
         if cap.read()[0]:return None
         if points is not None:return True
         coords=[(x,y) for _,x,y in segments(path)]
@@ -117,10 +117,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         for i,(x,y) in enumerate(points):
             def line(layer,a,b,style,text):
                 return fr'Dialogue: {layer},{stamp(i,fps)},{stamp(i+1,fps)},Tag,,0,0,0,,{{\pos({a},{b})\bord0\shad0{style}}}{text}'+'\n'
-            ass+=line(0,x-76,y-28,r'\an7\p1\1c&H422609&\1a&H45&',pill)
-            ass+=line(1,x-76,y-30,r'\an7\p1\1c&HD98A06&',pill)
-            ass+=line(2,x-68,y-23,r'\an7\p1\1c&HFFFFFF&',plane)
-            ass+=line(3,x+11,y-15,r'\an5\fs20',TAG)
+            ass+=line(0,x-68,y-26,r'\an7\fscx90\fscy90\p1\1c&H422609&\1a&HCE&',pill)
+            ass+=line(1,x-68,y-27,r'\an7\fscx90\fscy90\p1\1c&HD98A06&\1a&H33&',pill)
+            ass+=line(2,x-61,y-21,r'\an7\fscx90\fscy90\p1\1c&HFFFFFF&',plane)
+            ass+=line(3,x+10,y-14,r'\an5\fs18',TAG)
         (folder/'tag.ass').write_text(ass)
         subprocess.run(['nice','-n','12','ffmpeg','-v','error','-nostdin','-threads','1','-i',str(src.resolve()),
             '-vf','ass=tag.ass','-c:v','libx264','-preset','veryfast','-threads','2','-crf','16',
@@ -136,7 +136,7 @@ def output(src):
 
 def identity(src):
     st=src.stat()
-    return f'tg-full-v1:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'.encode()
+    return f'tg-full-v2:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'.encode()
 
 def final(src):
     try:

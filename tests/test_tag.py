@@ -22,6 +22,16 @@ class Tag(unittest.TestCase):
         self.assertTrue(m.prepare(src))
         self.assertEqual(src.read_bytes(),before)
         self.assertEqual(m.final(src),m.output(src))
+        import cv2, numpy as np
+        cap=cv2.VideoCapture(str(m.output(src)))
+        ok, frame=cap.read()
+        cap.release()
+        self.assertTrue(ok)
+        blue=frame[830:885,410:610,0]
+        _,_,w,h=cv2.boundingRect((blue>110).astype('uint8'))
+        self.assertLessEqual(abs(w-137),2)
+        self.assertLessEqual(abs(h-27),2)
+        self.assertTrue(155<np.median(blue[blue>110])<195)
         src.touch()
         self.assertEqual(m.final(src),src)
         raw=subprocess.check_output(['ffmpeg','-v','error','-ss','0.5','-i',str(m.output(src)),'-vf','crop=130:30:440:850','-frames:v','1','-pix_fmt','gray','-f','rawvideo','-'])
