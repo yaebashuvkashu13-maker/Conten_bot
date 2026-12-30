@@ -58,7 +58,7 @@ jobs:
           for f in base/scripts/*; do
             cmp -s "$app/${f##*/}" "$f" || { echo "::error::Unexpected version ${f##*/}"; exit 1; }
           done
-          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p test_tag.py
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p test_tag.py < /dev/null
           runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B - "$wd" <<'PY'
           import sys,sqlite3,time,pubg_auto,mlbb_ready
           assert pubg_auto.pipeline.MLBB
