@@ -46,7 +46,7 @@ jobs:
           }
           d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
           [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
-          tar -cf - scripts/mlbb_guides.py tests/test_guides.py base/scripts/mlbb_guides.py | remote "tar xf - -C $d"
+          tar -cf - scripts/mlbb_guides.py scripts/guide_channels.txt tests/test_guides.py base/scripts/mlbb_guides.py base/scripts/guide_channels.txt | remote "tar xf - -C $d"
           remote "cd $d && bash -se" <<'UP'
           set -eu
           app=/opt/metro-bot/app/scripts
