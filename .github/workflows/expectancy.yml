@@ -1,0 +1,97 @@
+name: Verify paper expectancy and public RSS
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/expectancy.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/upgrade.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/upgrade\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper paper.py stats_bot.py expectancy.py market_news.py arvi-news.service test_ev.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          echo "2123ff333d3cb66646ae2b0ab96ab621a5f1a5ec9d820bcb4e70b7f80e9b3246  $app/paper.py" |sha256sum -c -
+          echo "f315babf4344a41de47d555d81d4ed20e82183ccd42acfbd48f4559d6ca21de6  $app/stats_bot.py" |sha256sum -c -
+          for f in expectancy.py market_news.py; do test ! -f "$app/$f" || cmp "$f" "$app/$f"; done
+          unit=/etc/systemd/system/arvi-news.service
+          test ! -f "$unit" || cmp arvi-news.service "$unit"
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_ev
+          cp "$app/stats_bot.py" oldstats
+          cp "$app/paper.py" oldpaper
+          rollback() {
+            trap - ERR
+            cp oldstats "$app/stats_bot.py"
+            cp oldpaper "$app/paper.py"
+            systemctl disable --now arvi-news || true
+            systemctl restart arvi-paper arvi-stats
+          }
+          trap rollback ERR
+          install -m644 market_news.py expectancy.py "$app/"
+          install -m644 arvi-news.service "$unit"
+          systemctl daemon-reload
+          systemctl enable --now arvi-news
+          install -m644 paper.py stats_bot.py "$app/"
+          systemctl restart arvi-paper
+          for i in {1..30}; do
+            sleep 2
+            if runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import sqlite3,time,level2,market_news
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          ok=db.execute("select 1 from sqlite_master where name='ev1'").fetchone()
+          raise SystemExit(0 if ok and time.time()-db.execute('select max(t) from quotes').fetchone()[0]<15 and len(market_news.load()['ok'])==3 else 1)
+          PY
+            then break; fi
+          done
+          runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import level2,stats_bot,expectancy,market_news,sqlite3,time
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          t,b,a=db.execute('select t,bid,ask from quotes order by t desc limit 1').fetchone()
+          assert time.time()-t < 20
+          assert expectancy.forecast(db,expectancy.fills.NAMES[0],t,1,b,a)['arms']
+          assert 'МО ·' in expectancy.read(level2.SOURCE,'/ev')
+          assert 'RSS' in expectancy.read(level2.SOURCE,'/news')
+          assert 'Зеркало' in stats_bot.snapshot()
+          for k in market_news.FEEDS:
+              print(k,'ok' if k in market_news.load()['ok'] else 'unavailable')
+          PY
+          systemctl restart arvi-stats
+          sleep 8
+          for u in arvi-paper arvi-stats arvi-news arvi-level2; do systemctl is-active --quiet "$u"; done
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          echo 'Verified virtual filter, reports and service health'
+          UP

@@ -1,0 +1,20 @@
+[Unit]
+Description=Public market RSS monitor
+After=network-online.target
+[Service]
+DynamicUser=yes
+RuntimeDirectory=arvi-news
+RuntimeDirectoryPreserve=restart
+UMask=0022
+ExecStart=/usr/bin/python3 -B /opt/arvi-paper/market_news.py
+Restart=always
+RestartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=80M
+CPUQuota=10%
+Nice=15
+[Install]
+WantedBy=multi-user.target

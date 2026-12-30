@@ -12,6 +12,7 @@ import ssl
 import time
 import learner
 import feeds
+import expectancy as ev
 
 MSK = dt.timezone(dt.timedelta(hours=3))
 UTC = dt.timezone.utc
@@ -95,6 +96,7 @@ def init(db):
     CREATE TABLE IF NOT EXISTS marks(day TEXT,name TEXT,balance REAL,equity REAL,peak REAL,dd REAL,PRIMARY KEY(day,name));
     """)
     with db:
+        ev.init(db)
         learner.bootstrap(db, SLIP)
         for name in MODELS:
             db.execute(
@@ -178,6 +180,7 @@ def step(db, t, ts, bids, asks):
                         s["start"] - s["signal"],
                     ),
                 )
+                ev.safe(ev.finish, db, name, s["signal"], s["start"], t, side, reason == "gap")
                 s.update(
                     cash=s["cash"] + pnl,
                     side=0,
@@ -202,6 +205,10 @@ def step(db, t, ts, bids, asks):
                     signal=t,
                     pending=signal([v for _, v in reversed(bars)], name),
                 )
+        if not s["side"] and s.get("pending") and s.get("signal") == t:
+            ev.safe(ev.record, db, name, t, s["pending"], bid, ask)
+        if not side and pending and not s["side"]:
+            ev.safe(db.execute, "UPDATE ev1 SET state='invalid' WHERE name=? AND state='pending' AND signal<?", (name,t))
         s["seen"] = t
         equity = s["cash"]
         if s["side"]:
