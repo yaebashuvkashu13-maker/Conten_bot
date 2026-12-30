@@ -1,10 +1,10 @@
-"""Private approval-only derivative for 1080x1920 MLBB exports."""
-import logging, sqlite3, subprocess, tempfile, time
+"""Verified post-approval derivative for 1080x1920 MLBB exports."""
+import os, logging, sqlite3, subprocess, tempfile, time
 from pathlib import Path
 from contextlib import closing
 
 TAG='@MLKotleta'
-FPS=15
+
 
 def locate(frame):
     import cv2, numpy as np
@@ -28,19 +28,6 @@ def locate(frame):
         if other.sum(axis=1).max()>28:continue
         hits.append((x+38,y))
     return hits[0] if len(hits)==1 else None
-
-def tracks(src):
-    import numpy as np
-    cmd=['nice','-n','12','ffmpeg','-nostdin','-v','error','-threads','1','-i',str(src),
-         '-vf',f'fps={FPS},crop=iw:iw/2,scale=720:360','-pix_fmt','bgr24','-threads','1','-f','rawvideo','-']
-    path=[]
-    with subprocess.Popen(cmd,stdout=subprocess.PIPE) as p:
-        while True:
-            data=p.stdout.read(720*360*3)
-            if not data:break
-            path.append(locate(np.frombuffer(data,np.uint8).reshape(360,720,3)))
-    if p.returncode:raise ValueError('frames')
-    return path
 
 def segments(path):
     # Anchor to the longest sustained green track. Never reacquire a distant
@@ -72,14 +59,46 @@ def segments(path):
             yield i,x,690+y-9
         end,last=run[-1]
 
-def stamp(i):
-    n=round(i*100/FPS)
+
+def stamp(i, fps):
+    n=round(i*100/fps)
     return f'0:{n//6000:02}:{n//100%60:02}.{n%100:02}'
 
+def scan(src, points=None):
+    """Reject missing, ambiguous or jumping detections, including first and last."""
+    import cv2
+    cap=cv2.VideoCapture(str(src))
+    try:
+        count=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps=cap.get(cv2.CAP_PROP_FPS)
+        if not (10<=fps<=61 and 8<=count<=fps*180):return None
+        if points is not None and count!=len(points):return None
+        path=[]
+        for i in range(count):
+            ok,f=cap.read()
+            if not ok or f.shape[:2]!=(1920,1080):return None
+            if points is None:
+                p=locate(cv2.resize(f[690:1230],(720,360),interpolation=cv2.INTER_AREA))
+                if not p:return None
+                path.append(p)
+            else:
+                x,y=points[i]
+                tag=f[y-30:y,x-76:x+76]
+                if ((tag[:,:,0]>150)&(tag[:,:,2]<90)).sum()<800:return None
+                if (tag[:,30:].min(2)>185).sum()<90:return None
+                if (tag[:,:30].min(2)>185).sum()<15:return None
+        if cap.read()[0]:return None
+        if points is not None:return True
+        coords=[(x,y) for _,x,y in segments(path)]
+        if len(coords)!=count:return None
+        return fps,coords
+    finally:
+        cap.release()
+
 def render(src,dst):
-    path=tracks(src)
-    points=list(segments(path))
-    if len(points)<max(FPS,len(path)*.15):return 0
+    detected=scan(src)
+    if not detected:return 0
+    fps,points=detected
     with tempfile.TemporaryDirectory(dir=dst.parent.resolve()) as tmp:
         folder=Path(tmp)
         ass="""[Script Info]
@@ -93,61 +112,67 @@ Style: Tag,DejaVu Sans,20,&H00FFFFFF,&H00FFFFFF,&H00432129,&H00CB72AD,-1,0,0,0,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-        for i,x,y in points:
-            ass+=f'Dialogue: 0,{stamp(i)},{stamp(i+1)},Tag,,0,0,0,,{{\\pos({x},{y})}}{TAG}\n'
+        pill='m 15 0 l 137 0 b 157 0 157 30 137 30 l 15 30 b -5 30 -5 0 15 0'
+        plane='m 1 7 l 18 0 b 19 0 19 1 19 2 l 16 16 b 16 17 15 17 14 16 l 8 12 b 7 11 8 10 9 9 l 15 4 l 6 10 l 1 9 b 0 9 0 8 1 7'
+        for i,(x,y) in enumerate(points):
+            def line(layer,a,b,style,text):
+                return fr'Dialogue: {layer},{stamp(i,fps)},{stamp(i+1,fps)},Tag,,0,0,0,,{{\pos({a},{b})\bord0\shad0{style}}}{text}'+'\n'
+            ass+=line(0,x-76,y-28,r'\an7\p1\1c&H422609&\1a&H45&',pill)
+            ass+=line(1,x-76,y-30,r'\an7\p1\1c&HD98A06&',pill)
+            ass+=line(2,x-68,y-23,r'\an7\p1\1c&HFFFFFF&',plane)
+            ass+=line(3,x+11,y-15,r'\an5\fs20',TAG)
         (folder/'tag.ass').write_text(ass)
         subprocess.run(['nice','-n','12','ffmpeg','-v','error','-nostdin','-threads','1','-i',str(src.resolve()),
             '-vf','ass=tag.ass','-c:v','libx264','-preset','veryfast','-threads','2','-crf','16',
             '-pix_fmt','yuv420p','-c:a','copy','-movflags','+faststart','tag.mp4'],cwd=tmp,check=True,timeout=420)
-        (folder/'tag.mp4').replace(dst)
-    return len(points)/len(path)
+
+        result=folder/'tag.mp4'
+        if not scan(result,points):return 0
+        result.replace(dst)
+    return 1
 
 def output(src):
     return src.with_suffix('.tag.mp4')
 
+def identity(src):
+    st=src.stat()
+    return f'tg-full-v1:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'.encode()
+
 def final(src):
-    # Private trial only. Never publish old cached derivatives.
+    try:
+        dst=output(src)
+        if os.getxattr(dst,'user.mlbb_full')==identity(src)+identity(dst):
+            return dst
+    except OSError:
+        pass
     return src
 
-def work(db,out,api,owner):
-    db.execute("""CREATE TABLE IF NOT EXISTS ml_green_trial(id INTEGER PRIMARY KEY, coverage REAL, demo TEXT)""")
-    with db:
-        db.execute("CREATE TABLE IF NOT EXISTS ml_tag_examples(id INTEGER PRIMARY KEY,cut REAL)")
-        db.execute("INSERT OR IGNORE INTO ml_tag_examples VALUES(1,?)",(time.time(),))
-    cutoff=db.execute("SELECT cut FROM ml_tag_examples").fetchone()[0]
-    while db.execute("SELECT count(*) FROM ml_green_trial WHERE demo IS NOT NULL").fetchone()[0]<2:
-        try:
-            rows=db.execute("""SELECT v.id,v.approved FROM vk_queue v JOIN reels r ON r.id=v.id
-                LEFT JOIN ml_green_trial t ON t.id=v.id WHERE t.id IS NULL AND r.cleaned=0 AND v.approved<=(SELECT cut FROM ml_tag_examples)
-                AND r.state IN ('queued','vk_only','submitted','published','vk_done')
-                ORDER BY v.approved DESC LIMIT 50""").fetchall()
-            for k,approved in rows:
-                src=out/f'{k}.mp4'
-                if not src.is_file():continue
-                try:coverage=render(src,output(src))
-                except Exception:
-                    logging.exception("tag render")
-                    coverage=-1
-                with db:
-                    db.execute('INSERT OR IGNORE INTO ml_green_trial VALUES(?,?,NULL)',(k,coverage))
-                if approved<=cutoff and coverage>=.1 and owner>0 and db.execute("SELECT count(*) FROM ml_green_trial WHERE demo IS NOT NULL").fetchone()[0]<3:
-                    demo=output(src)
-                    with tempfile.TemporaryDirectory() as tmp:
-                        if demo.stat().st_size>49000000:
-                            dest=Path(tmp)/'demo.mp4'
-                            subprocess.run(['ffmpeg','-v','error','-i',str(demo),'-vf','scale=720:1280','-threads','2','-crf','22','-c:a','copy',str(dest)],check=True,timeout=300)
-                            demo=dest
-                        with demo.open('rb') as f:
-                            with db:db.execute("UPDATE ml_green_trial SET demo='sending' WHERE id=?",(k,))
-                            result=api('sendVideo',files={'video':f},data=dict(chat_id=owner,supports_streaming='true',
-                                caption=f'Проверка зелёной шкалы · {TAG} · тег виден {coverage:.0%} времени'))
-                            with db:db.execute("UPDATE ml_green_trial SET demo='sent' WHERE id=?",(k,))
-                break
-            else:return
-        except Exception as e:
-            logging.warning("MLBB tag %s",type(e).__name__)
-            time.sleep(15)
+def prepare(src):
+    original=identity(src)
+    if final(src)!=src:return True
+    with tempfile.TemporaryDirectory(dir=src.parent) as tmp:
+        dst=Path(tmp)/'verified.mp4'
+        if render(src,dst)!=1 or identity(src)!=original:return False
+        os.setxattr(dst,'user.mlbb_full',original+identity(dst))
+        dst.replace(output(src))
+    return True
 
 def start(database,out,api,owner):
+    attempted={}
     with closing(sqlite3.connect(database,timeout=15)) as db:
-        work(db,out,api,owner)
+        while True:
+            try:
+                rows=db.execute("""SELECT v.id FROM vk_queue v JOIN reels r ON r.id=v.id
+                    WHERE r.cleaned=0 AND (v.state='queued' OR r.state='queued')
+                    ORDER BY v.slot""").fetchall()
+                attempted={k:attempted[k] for k, in rows if k in attempted}
+                for k, in rows:
+                    src=out/f'{k}.mp4'
+                    if not src.is_file() or attempted.get(k)==identity(src):continue
+                    attempted[k]=identity(src)
+                    logging.info('MLBB full Telegram tag %s',prepare(src))
+                    break
+                else:time.sleep(10)
+            except Exception:
+                logging.exception('MLBB tag fallback to original')
+                time.sleep(10)

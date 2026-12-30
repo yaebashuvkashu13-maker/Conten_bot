@@ -19,8 +19,10 @@ class Tag(unittest.TestCase):
         subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=black:s=1080x1920:d=1.5,drawbox=x=450:y=888:w=112:h=8:color=lime:t=fill','-threads','2',str(src)],check=True)
         before=src.read_bytes()
         self.assertEqual(m.final(src),src)
-        self.assertGreater(m.render(src,m.output(src)),.8)
+        self.assertTrue(m.prepare(src))
         self.assertEqual(src.read_bytes(),before)
+        self.assertEqual(m.final(src),m.output(src))
+        src.touch()
         self.assertEqual(m.final(src),src)
         raw=subprocess.check_output(['ffmpeg','-v','error','-ss','0.5','-i',str(m.output(src)),'-vf','crop=130:30:440:850','-frames:v','1','-pix_fmt','gray','-f','rawvideo','-'])
         self.assertGreater(max(raw),150)
@@ -32,3 +34,10 @@ class Tag(unittest.TestCase):
     self.assertEqual(len(points),30)
     self.assertTrue(all(x==540 for i,x,y in points))
     self.assertFalse(list(m.segments([a,b]*25)))
+ def test_one_missing(self):
+    with tempfile.TemporaryDirectory() as td:
+        src=Path(td)/'02.mp4'
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i',"color=black:s=1080x1920:r=30:d=1,drawbox=x=450:y=888:w=112:h=8:color=lime:t=fill:enable='not(eq(n,17))'",'-threads','2',str(src)],check=True)
+        m.output(src).write_bytes(b'old trial')
+        self.assertFalse(m.prepare(src))
+        self.assertEqual(m.final(src),src)
