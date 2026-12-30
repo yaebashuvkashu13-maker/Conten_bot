@@ -44,3 +44,22 @@ class Guides(unittest.TestCase):
             msg={'message':{'chat':{'id':1},'from':{'id':1},'audio':{'mime_type':'audio/mpeg','file_id':'file','file_size':123},'caption':'/guide https://youtu.be/abcdefghijk'}}
             self.assertTrue(g.handle(msg,1,self.api))
             self.assertEqual(db.execute('select fid from supplied').fetchone()[0],'file')
+
+    def test_separate(self):
+        media={'audio':dict(file_id='track',file_size=111)}
+        url={'text':'https://youtu.be/fA0PQqC7CI0?si=abc-1'}
+        with closing(g.connect()) as db:
+            db.execute("insert into clips(id,author,status) values('fA0PQqC7CI0','test','retry')")
+            for seq in [[{'text':'/guide'},media,url],[url,media],[media,url],[dict(url,reply_to_message=dict(media,**{'from':{'id':1}}))]]:
+                for m in seq:
+                    self.assertTrue(g.intake(m,1))
+                self.assertEqual(db.execute('select * from supplied').fetchall(),[('fA0PQqC7CI0','track')])
+                self.assertFalse(db.execute('select * from pending_guide').fetchall())
+                db.execute('delete from supplied')
+            g.intake(media,1)
+            g.intake({'text':'/cancel'},1)
+            g.intake(url,1)
+            db.execute('update pending_guide set expires=0')
+            g.intake(media,1)
+            self.assertFalse(db.execute('select * from supplied').fetchall())
+            self.assertIsNone(g.intake({'text':'/guides'},1))

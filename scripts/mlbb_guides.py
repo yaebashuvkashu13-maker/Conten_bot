@@ -18,6 +18,7 @@ def connect():
     db.executescript("""
     CREATE TABLE IF NOT EXISTS feeds(name TEXT PRIMARY KEY,due REAL,status TEXT);
     CREATE TABLE IF NOT EXISTS clips(id TEXT PRIMARY KEY,author TEXT,title TEXT,priority INTEGER,due REAL,attempts INTEGER DEFAULT 0,status TEXT DEFAULT 'new',draft TEXT,day TEXT,msg INTEGER);
+    CREATE TABLE IF NOT EXISTS pending_guide(owner INTEGER PRIMARY KEY,clip TEXT,fid TEXT,expires REAL);
     CREATE TABLE IF NOT EXISTS supplied(id TEXT PRIMARY KEY,fid TEXT);
     CREATE TABLE IF NOT EXISTS throttle(id INTEGER PRIMARY KEY,due REAL);
     """)
@@ -144,26 +145,83 @@ def tick(api,owner):
         db.execute("UPDATE clips SET msg=?,status='review' WHERE id=?",(result['message_id'],key))
         return True
 
+LINK = re.compile(r'(?:https?://)?(?:(?:www|m)\.)?(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/|live/))([a-zA-Z0-9_-]{11})/?(?:[?&#]\S*)?')
+HELP = 'Пришли ссылку на ролик из /guides и MP3 до 20 МБ отдельными сообщениями в любом порядке. Отмена — /cancel.'
+
+
+def intake(msg,owner):
+    text=(msg.get('text') or msg.get('caption') or '').strip()
+    command=re.fullmatch(r'/guide(?:@\w+)?(?:\s+(.+))?',text,re.S)
+    arg=(command[1] or '').strip() if command else text
+    link=LINK.fullmatch(arg)
+    key=link[1] if link else arg if command and re.fullmatch(r'[\w-]{11}',arg,re.ASCII) else None
+    def attachment(m):
+        return m.get('audio') or m.get('document') or m.get('video') or {}
+    media=attachment(msg)
+    audio_reply=False
+    if not media and key:
+        reply=msg.get('reply_to_message') or {}
+        if reply.get('from',{}).get('id')==owner:
+            if reply.get('audio'):audio_reply=True
+            media=attachment(reply)
+    audio=bool(media and (media.get('mime_type','').startswith('audio/') or media.get('file_name','').lower().endswith('.mp3') or msg.get('audio') or audio_reply))
+    if not (command or key or audio or text=='/cancel'):return
+    with closing(connect()) as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('DELETE FROM pending_guide WHERE expires<=?',(time.time(),))
+        row=db.execute('SELECT clip,fid FROM pending_guide WHERE owner=?',(owner,)).fetchone()
+        old,stored=row or (None,None)
+        def save(clip=None,fid=None):
+            db.execute('INSERT OR REPLACE INTO pending_guide VALUES(?,?,?,?)',(owner,clip,fid,time.time()+1800))
+            db.commit()
+        if text=='/cancel':
+            db.execute('DELETE FROM pending_guide WHERE owner=?',(owner,))
+            db.commit()
+            return 'Подготовка гайда отменена.' if row else None
+        if command and arg and not key:return HELP
+        if not command and not key and text:return
+        if media and not (audio or media.get('mime_type','').startswith('video/')):
+            return 'Нужен MP3 или видео до 20 МБ.'
+        if media and (not media.get('file_id') or not 0<media.get('file_size',0)<=20000000):
+            return 'Не могу принять файл. Проверь размер, максимум 20 МБ.'
+        fid=media.get('file_id') or stored
+        if command and not arg and not media:
+            save()
+            return HELP
+        key=key or old
+        if not key:
+            save(fid=fid)
+            return 'MP3 получен. В течение 30 минут отправь ссылку YouTube из /guides. Отмена — /cancel.'
+        info=db.execute('SELECT title,status FROM clips WHERE id=?',(key,)).fetchone()
+        if not info:
+            if fid:save(fid=fid)
+            return 'Ссылки нет среди кандидатов. Выбери ролик из /guides.'
+        if info[1] not in ('new','retry','skip','no_evidence'):
+            return 'Этот сценарий уже обработан.'
+        if not fid:
+            save(key)
+            return f'Выбран ролик «{info[0] or key}». Пришли MP3 без подписи до 20 МБ в течение 30 минут. Отмена — /cancel.'
+        if db.execute('SELECT 1 FROM supplied WHERE id=? AND fid=?',(key,fid)).fetchone():
+            db.execute('DELETE FROM pending_guide WHERE owner=?',(owner,))
+            db.commit()
+            return 'Этот файл уже принят для данного ролика.'
+        db.execute("UPDATE clips SET priority=5,due=0,attempts=0,status='new' WHERE id=?",(key,))
+        db.execute("INSERT OR REPLACE INTO supplied VALUES(?,?)",(key,fid))
+        db.execute('DELETE FROM pending_guide WHERE owner=?',(owner,))
+        db.commit()
+        return f'✅ Принято · {info[0] or key}. Первые 5 минут разберу в дневное окно.'
+
+
 def handle(update,owner,api):
     q=update.get('callback_query',{})
     msg=q.get('message') or update.get('message',{})
     if owner<=0 or (q or msg).get('from',{}).get('id')!=owner or msg.get('chat',{}).get('id')!=owner:return False
     match=re.fullmatch(r'guide:(yes|no):([\w-]{11})',q.get('data',''))
-    direct=re.fullmatch(r'/guide\s+(?:https?://(?:www\.)?(?:youtu\.be/|youtube\.com/watch\?v=))?([a-zA-Z0-9_-]{11})(?:[?&]\S*)?',msg.get('caption','').strip())
-    if not q and direct:
-        media=msg.get('audio') or msg.get('video') or msg.get('document') or {}
-        with closing(connect()) as db:
-            key=direct[1]
-            text='Пришли MP3 или видео до 20 МБ с подписью /guide и ссылкой из списка.'
-            if media.get('mime_type','').startswith(('audio/','video/')) and media.get('file_size',20000001)<=20000000:
-                db.execute('BEGIN IMMEDIATE')
-                if db.execute("UPDATE clips SET priority=5,due=0,attempts=0,status='new' WHERE id=? AND status IN ('new','retry','skip','no_evidence')",(key,)).rowcount:
-                    db.execute("INSERT OR REPLACE INTO supplied VALUES(?,?)",(key,media['file_id']))
-                    text='Принято. Проверю первые пять минут в дневное окно.'
-                else:text='Ссылка не из списка или сценарий уже обработан.'
-                db.commit()
-        api('sendMessage',json=dict(chat_id=owner,text=text))
-        return True
+    if not q:
+        answer=intake(msg,owner)
+        if answer:
+            api("sendMessage",json=dict(chat_id=owner,text=answer))
+            return True
     if not match and (q or msg.get('text','').strip()!='/guides'):return False
     with closing(connect()) as db:
         if match:
@@ -177,7 +235,7 @@ def handle(update,owner,api):
             body=f"🧠 Гайды · доступны {good}/{len(CHANNELS)} каналов\nНа проверке {counts.get('review',0)} · Одобрено {counts.get('approved',0)}\nБез подтверждения {counts.get('no_evidence',0)} · Ошибки загрузки или анализа {counts.get('retry',0)}\nДневная проверка автоматическая. До 3 сценариев в день."
             links=db.execute("SELECT id,title FROM clips WHERE status IN ('new','retry') ORDER BY priority DESC,attempts DESC,rowid LIMIT 3").fetchall()
             if links:
-                body+='\n\nКандидаты. Если YouTube не отдаёт звук, пришли исходник до 20 МБ с подписью /guide и ссылкой.\n'+'\n'.join(f'{title[:85]}\n/guide https://youtu.be/{key}' for key,title in links)
+                body+='\n\nКандидаты. Отправь ссылку и MP3 до 20 МБ отдельно. Можно ответить ссылкой на своё аудио.\n'+'\n'.join(f'{title[:85]}\n/guide https://youtu.be/{key}' for key,title in links)
             api('sendMessage',json=dict(chat_id=owner,text=body,disable_web_page_preview=True))
             for mid, in db.execute("SELECT msg FROM clips WHERE status IN ('review','approved') ORDER BY day DESC,rowid DESC LIMIT 3"):
                 api('sendMessage',json=dict(chat_id=owner,text='К сценарию ↑',reply_parameters=dict(message_id=mid,allow_sending_without_reply=True)))
