@@ -13,7 +13,7 @@ import mlbb_ready as ready
 
 def period(db, now=None):
     now = now or dt.datetime.now(ready.MSK)
-    if now.hour < 9:
+    if now.hour < 9 or now.hour >= 23:
         return "video"
     reserve = ready.count(db)
     if reserve >= ready.CFG["target"]:
@@ -212,8 +212,17 @@ def run_stage(role, db, bot, normal):
             ready.recut(db,bot,int(os.environ["OWNER_ID"]))
             return 1,"перемонтаж"
         if not editor:
+            if role=="analysis" and dt.datetime.now(ready.MSK).hour==23:
+                ready.cleanup(db)
             return normal(db, bot)
         ready.cleanup(db)
         ready.check_target(db)
-        cycle(db)
+        try:
+            import mlbb_strategies
+            mlbb_strategies.check_one(db)
+        except Exception as exc:
+            import logging
+            logging.warning("Strategy review %s",type(exc).__name__)
+        if not ready.remaining(db) and not db.execute("SELECT 1 FROM reels WHERE state='editing'").fetchone():
+            cycle(db)
         return 45, "дневной редактор"

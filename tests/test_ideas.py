@@ -122,3 +122,30 @@ class PublicationDates(unittest.TestCase):
             call=y.return_value.__enter__.return_value.extract_info.call_args
             self.assertIn('after:2026-12-27',call.args[0])
             self.assertFalse(call.kwargs['download'])
+
+    def test_limit_moscow_and_pause(self):
+        for i in range(22):
+            key=str(i).zfill(11)
+            s.save(self.db,s.candidate(dict(id=key,title=f'MLBB combo {i}',duration=30)),(self.now-i,'exact'))
+        self.assertIsNone(s.reserve(self.db,self.now,True))
+        self.assertEqual(len(set(s.reserve(self.db,self.now,False) for i in range(20))),20)
+        self.assertIsNone(s.reserve(self.db,self.now,False))
+        self.assertIsNotNone(s.reserve(self.db,self.now+86400,False))
+
+    def test_selection(self):
+        for i in range(7):
+            s.save(self.db,s.candidate(self.entry(i)),(self.now-i,'exact'))
+        for i,score in [(0,2),(6,9),(5,7)]:
+            self.db.execute("INSERT INTO checks VALUES(?,?,'speech',?,'example',5)",(str(i)*11,'2027-01-04',score))
+        got=[r[0] for r in s.pick(self.db)]
+        self.assertEqual(got[:2],['6'*11,'5'*11])
+        self.assertNotIn('0'*11,got)
+        self.assertEqual(len(got),5)
+
+    def test_subtitles_skip_download(self):
+        with patch('yt_dlp.YoutubeDL') as y, patch.object(s,'classify',return_value=(7,'example')):
+            yt=y.return_value.__enter__.return_value
+            yt.extract_info.return_value={'id':'A'*11,'duration':61,'subtitles':{'en':[dict(ext='json3',url='test')]}}
+            yt.urlopen.return_value.__enter__.return_value.read.return_value=s.json.dumps({'events':[{'segs':[{'utf8':'example '*40}]}]})
+            self.assertEqual(s.inspect_clip('A'*11),('captions',7,'example'))
+            yt.process_info.assert_not_called()
