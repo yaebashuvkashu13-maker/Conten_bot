@@ -1,0 +1,68 @@
+name: Prepare isolated CPU speech recognition
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/strategy-voice.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 6c8b77a56b208da908d603b10080210804adb7a6
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: a762e31c7d72c8b1216456c915b84b370e93e0fd
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          remote "bash -se" <<'UP'
+          set -eu
+          target=/opt/metro-bot/speech-v1
+          test $(df -Pk /opt | awk 'END{print $4}') -gt 12500000
+          install -d -o metro-bot -m 750 "$target"
+          cd "$target"
+          runuser -u metro-bot -- env HOME=$target OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 HF_HUB_DISABLE_XET=1 nice -n 15 bash -se <<'BUILD'
+          python3 -m venv env
+          env/bin/pip install -q --no-cache-dir 'faster-whisper==1.2.1'
+          env/bin/python - <<'PY'
+          from faster_whisper import WhisperModel
+          import numpy as np,time
+          t=time.monotonic()
+          m=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root='models')
+          t=time.monotonic()
+          list(m.transcribe(np.zeros(16000*10,dtype=np.float32),language='ru',beam_size=1)[0])
+          print('CPU silence test seconds',round(time.monotonic()-t,1))
+          PY
+          BUILD
+          UP
