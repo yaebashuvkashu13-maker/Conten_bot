@@ -1,0 +1,73 @@
+name: Prepare private MLBB guide source
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/guide-cut.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 3b9b7626fc7de11fe05278613529f75ce08de651
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ac4e8ba21fead321fe3adf63f7ae2e501df7e0bd
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          cat > guide.py <<'PY'
+          from yt_dlp import YoutubeDL
+          import json,shutil,contextlib,io
+          from pathlib import Path
+          key='Rj8dUOcrMM0'
+          folder=Path('guide-private')/key
+          folder.mkdir(parents=True,exist_ok=True)
+          class Logger:
+              def debug(self,x):pass
+              def warning(self,x):print('Guide warning',[i for i in ['403','429','format','Sign in','unavailable','private','not available','removed','timed out'] if i in x])
+              error=warning
+          with YoutubeDL(dict(logger=Logger(),quiet=True,ignore_no_formats_error=True,noplaylist=True,format='bv[height<=1080]',outtmpl=str(folder/'source.%(ext)s'),max_filesize=1500000000)) as y:
+              i=y.extract_info('https://www.youtube.com/watch?v='+key,download=False)
+              print('Guide meta',json.dumps([i['title'],i.get('duration'),(i.get('description') or '')[:600],[(c.get('start_time'),c.get('title')) for c in i.get('chapters') or []][:20],len(i.get('formats',[]))],ensure_ascii=False))
+              if i.get('url') and i.get('duration',99999)<3600 and shutil.disk_usage('.').free>8500000000:
+                  y.process_info(i)
+          print('Guide files',[(p.suffix,p.stat().st_size) for p in folder.iterdir()])
+          PY
+          chmod 755 .
+          chmod 644 guide.py
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=12 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/guide.py" </dev/null
+          UP
