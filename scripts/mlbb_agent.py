@@ -217,6 +217,13 @@ def run_stage(role, db, bot, normal):
             return normal(db, bot)
         ready.cleanup(db)
         ready.check_target(db)
+        if role=="analysis":
+            try:
+                import mlbb_guides, os
+                if mlbb_guides.tick(bot.api,int(os.environ["OWNER_ID"])):return 1,"гайды"
+            except Exception as exc:
+                import logging
+                logging.warning("Guides %s",type(exc).__name__)
         try:
             import mlbb_strategies
             mlbb_strategies.check_one(db)

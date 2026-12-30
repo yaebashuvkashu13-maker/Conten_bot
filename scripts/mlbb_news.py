@@ -1131,7 +1131,7 @@ def m8_draft(db,msg,owner,api,channel):
                      VALUES(?,?,?,?,'review',?,?)""",(code,time.time(),f"M8 {a} {b}",body,sent["message_id"],channel))
 
 
-MENU = [('ai','Qwen · заметки редактора'),('review_video','Проверить спорную серию'),('m8','M8 · матчи и сборки MVP'),('analytics','Аналитика видео'),('traffic','Ссылки для соцсетей и вступления'),('more_videos','Ещё видео'),('strategies','🧠 Ещё стратегии'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
+MENU = [('guides','🧠 Гайды'),('ai','Qwen · заметки редактора'),('review_video','Проверить спорную серию'),('m8','M8 · матчи и сборки MVP'),('analytics','Аналитика видео'),('traffic','Ссылки для соцсетей и вступления'),('more_videos','Ещё видео'),('strategies','🧠 Ещё стратегии'),('more_news','Ещё новости из Telegram'),('more_ig','Ещё новости из Instagram'),('tgnews','Источники Telegram'),('report','Отчёт и расписание'),
         ('stats','Статистика видео'),('resume','Возобновить поиск видео'),('vk','Вход в VK')]
 
 
@@ -1158,6 +1158,8 @@ def configure_menu(owner,api):
 
 
 def handle(update, owner, api):
+    import mlbb_guides
+    if mlbb_guides.handle(update,owner,api):return True
     q = update.get("callback_query", {})
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
