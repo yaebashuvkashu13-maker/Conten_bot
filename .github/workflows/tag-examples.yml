@@ -1,4 +1,4 @@
-name: Send continuous private examples
+name: Send Telegram style private examples
 on:
   push:
     branches: [metro-visual]
@@ -59,6 +59,7 @@ jobs:
           rows=db.execute("""SELECT v.id FROM vk_queue v JOIN reels r ON r.id=v.id LEFT JOIN ml_green_trial t ON t.id=v.id WHERE r.cleaned=0 AND r.state IN ('queued','vk_only','submitted','published','vk_done') ORDER BY t.coverage DESC,v.approved DESC""").fetchall()
           choices=[]
           for k, in rows:
+              if not Path(f".green100-{k}").exists():continue
               src=Path('social-review',f'{k}.mp4').resolve()
               if not src.is_file():continue
               path=m.tracks(src)
@@ -77,7 +78,7 @@ jobs:
           sent=0
           for full,n,k,start,src,run in sorted(choices,reverse=True):
               if sent>=3 or n<40:break
-              marker=Path(f'.green100-{k}')
+              marker=Path(f'.telegram-blue-{k}')
               if marker.exists():
                   sent+=1
                   continue
@@ -85,8 +86,15 @@ jobs:
               points=[(round(float(np.interp(i,ts,xs))),round(float(np.interp(i,ts,ys)))) for i in range(start,start+n)]
               with tempfile.TemporaryDirectory() as tmp:
                   ass=inspect.getsource(m.render).split('ass="""')[1].split('"""')[0]
+                  pill='m 15 0 l 137 0 b 157 0 157 30 137 30 l 15 30 b -5 30 -5 0 15 0'
+                  plane='m 1 7 l 18 0 b 19 0 19 1 19 2 l 16 16 b 16 17 15 17 14 16 l 8 12 b 7 11 8 10 9 9 l 15 4 l 6 10 l 1 9 b 0 9 0 8 1 7'
                   for i,(x,y) in enumerate(points):
-                      ass+=f'Dialogue: 0,{m.stamp(i)},{m.stamp(i+1)},Tag,,0,0,0,,{{\\pos({x},{y})}}{m.TAG}\n'
+                      def line(layer,a,b,style,text):
+                          return fr'Dialogue: {layer},{m.stamp(i)},{m.stamp(i+1)},Tag,,0,0,0,,{{\pos({a},{b})\bord0\shad0{style}}}{text}'+'\n'
+                      ass+=line(0,x-76,y-28,r'\an7\p1\1c&H422609&\1a&H45&',pill)
+                      ass+=line(1,x-76,y-30,r'\an7\p1\1c&HD98A06&',pill)
+                      ass+=line(2,x-68,y-23,r'\an7\p1\1c&HFFFFFF&',plane)
+                      ass+=line(3,x+11,y-15,r'\an5\fs20',m.TAG)
                   Path(tmp,'tag.ass').write_text(ass)
                   dst=Path(tmp,'sample.mp4')
                   subprocess.run(['ffmpeg','-nostdin','-v','error','-threads','1','-ss',str(start/15),'-i',str(src),'-t',str(n/15),'-vf','fps=30,ass=tag.ass','-c:v','libx264','-threads','2','-preset','veryfast','-crf','17','-c:a','aac','-movflags','+faststart',str(dst)],cwd=tmp,check=True,timeout=300)
@@ -97,7 +105,7 @@ jobs:
                       if not ok:break
                       x,y=points[min(count//2,n-1)]
                       patch=frame[y-30:y+3,x-70:x+70]
-                      if (patch.min(2)>185).sum()<90 or (patch.max(2)<100).sum()<700:break
+                      if (patch.min(2)>185).sum()<90 or ((patch[:,:,0]>150)&(patch[:,:,2]<90)).sum()<800:break
                       count+=1
                   total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
                   cap.release()
@@ -106,12 +114,12 @@ jobs:
                   label='Ролик' if full else 'Фрагмент'
                   marker.touch(exist_ok=False)
                   with dst.open('rb') as f:
-                      r=bot.api('sendVideo',files={'video':f},data=dict(chat_id=owner,supports_streaming='true',caption=f'{label} · {count/30:.1f} с · @MLKotleta виден 100% времени. Привязка к зелёной шкале.'))
+                      r=bot.api('sendVideo',files={'video':f},data=dict(chat_id=owner,supports_streaming='true',caption=f'{label} · {count/30:.1f} с · @MLKotleta · оформление Telegram'))
                   assert r['chat']['id']==owner and r.get('video')
                   sent+=1
                   print('Demo sent',full,count)
           print('Demo total',sent)
-          assert sent>=2
+          assert sent==3
           PY
           chmod 755 .
           chmod 644 demo.py
