@@ -50,6 +50,7 @@ jobs:
           remote "chmod 755 $d && cat > $d/test.wav && chmod 644 $d/test.wav" < "$RUNNER_TEMP/test.wav"
           remote "cd $d && bash -se" <<'TEST'
           set -eu
+          runuser -u metro-bot -- /opt/metro-bot/speech-v1/env/bin/pip install --no-cache-dir --only-binary=:all: -q "av==16.1.0"
           runuser -u metro-bot -- env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 nice -n 18 /opt/metro-bot/speech-v1/env/bin/python -B - <<'PY'
           from faster_whisper import WhisperModel
           import time,wave
