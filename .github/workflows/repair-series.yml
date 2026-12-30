@@ -1,0 +1,102 @@
+name: Update private series preview
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/repair-series.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 3b9b7626fc7de11fe05278613529f75ce08de651
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ac4e8ba21fead321fe3adf63f7ae2e501df7e0bd
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          cat > fix4.py <<'PY'
+          import pubg_auto as bot,mlbb_ready as ready,sqlite3,os,json,tempfile,subprocess,time
+          from pathlib import Path
+          owner=int(os.environ['OWNER_ID'])
+          assert owner>0
+          db=sqlite3.connect('mlbb-only.sqlite3',timeout=12)
+          sql="""select r.id,r.msg,r.state,s.uid,s.source,s.start,s.end,s.reason,c.features from reels r join ml_selection s on s.clip_id=r.id join clips c on c.id=r.id where r.title='MLBB · Benedetta · Triple Kill' and s.tier=3 and s.score=76 and abs(s.end-s.start-12.5)<0.051 and s.reason like '%серия +27%темп +14%динамика +13%старт +8%исходник +10%OCR +4%' and r.cleaned=0 and r.slot is null and not exists(select 1 from vk_queue v where v.id=r.id)"""
+          rows=db.execute(sql).fetchall()
+          print('Repair matches',len(rows),[r[2] for r in rows])
+          assert len(rows)==1
+          k,mid,state,uid,source,a,b,reason,features=rows[0]
+          assert state in ('new','liked','skip')
+          master=bot.OUT/f'{k}.mp4'
+          stat=master.stat()
+          video=next(v for v in ready.mix.probe(master)['streams'] if v['codec_type']=='video')
+          assert (video['width'],video['height'])==(1080,1920)
+          title='MLBB · Benedetta · Maniac'
+          with tempfile.TemporaryDirectory(dir=bot.OUT) as tmp:
+              dst=Path(tmp)/'fixed.mp4'
+              prev=Path(tmp)/'preview.mp4'
+              vf="drawbox=x=0:y=1390:w=iw:h=220:color=black:t=fill,drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:text='MANIAC  ×4':fontcolor=0x67E8F9:fontsize=68:x=(w-tw)/2:y=1450:enable='gte(t,10.7)'"
+              subprocess.run(['ffmpeg','-v','error','-nostdin','-i',str(master),'-vf',vf,'-threads','2','-preset','veryfast','-crf','16','-c:a','copy','-movflags','+faststart',str(dst)],check=True)
+              ready.mix.make_preview(dst,prev)
+              for f in (dst,prev):
+                  assert abs(float(ready.mix.probe(f)['format']['duration'])-12.5)<.3
+                  for t in (9,11.3):
+                      data=subprocess.check_output(['ffmpeg','-v','error','-ss',str(t),'-i',str(f),'-vf','scale=540:960,crop=540:80:0:700','-frames:v','1','-pix_fmt','gray','-f','rawvideo','-'])
+                      assert data and (max(data)>110)==(t>10)
+              keyboard=[[dict(text=bot.ACTIONS[x],callback_data=f'{x}:{k}') for x in ('yes','no','why')],ready.bots_row(uid),bot.choices(k,'liked' if state=='liked' else 'new'),bot.download_row(k)]
+              caption=f'Превью · файл 1080p ↓\n{title} • {b-a:.1f} с\nРучная проверка · 4 убийства\nhttps://youtu.be/{source}?t={int(a)}'
+              feat=json.loads(features)
+              feat[0]=0
+              with db:
+                  db.execute('BEGIN IMMEDIATE')
+                  assert db.execute(sql).fetchall()==rows and master.stat().st_ino==stat.st_ino
+                  db.execute('INSERT OR REPLACE INTO ml_corrections SELECT uid,source,start,end,tier,4,score,85,reason,? FROM ml_selection WHERE uid=?',(time.time(),uid))
+                  db.execute('UPDATE ml_selection SET tier=4,score=85,reason=? WHERE uid=?',('Ручная проверка · '+reason.replace('серия +27','серия +36'),uid))
+                  db.execute('UPDATE clips SET features=? WHERE id=?',(json.dumps(feat),k))
+                  db.execute("UPDATE reels SET title=?,state=? WHERE id=?",(title,'liked' if state=='liked' else 'new',k))
+                  backup=bot.OUT/f'.before-maniac-{k}.mp4'
+                  if not backup.exists():os.link(master,backup)
+                  with prev.open('rb') as stream:
+                      reply=bot.api('editMessageMedia',data=dict(chat_id=owner,message_id=mid,media=json.dumps(dict(type='video',media='attach://clip',caption=caption,supports_streaming=True)),reply_markup=json.dumps(dict(inline_keyboard=keyboard))),files={'clip':stream})
+                  assert reply['message_id']==mid and reply.get('video')
+                  dst.replace(master)
+              print('Repair complete',db.execute('select tier,score from ml_selection where uid=?',(uid,)).fetchone())
+          PY
+          chmod 755 .
+          chmod 644 fix4.py
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=12 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/fix4.py" </dev/null
+          UP
