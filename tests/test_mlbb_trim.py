@@ -138,6 +138,10 @@ class Trim(unittest.TestCase):
             ],
             check=True,
         )
+        with patch.object(r,"ROOT",self.home), patch.dict(r.CFG,min_free_gb=0):
+            r.save_handle("abc",src,2,6)
+            self.assertIsNotNone(r.local_handle("abc",1,7))
+            self.assertIsNone(r.local_handle("abc",1,10))
         for action, secs, duration in [
             ("late", "1", 5),
             ("early", "1,5", 3.5),
@@ -146,7 +150,7 @@ class Trim(unittest.TestCase):
         ]:
             self.click(action)
             self.reply(secs)
-            with patch.object(r, "recut_source", return_value=src):
+            with patch.object(r,"ROOT",self.home), patch.object(r,"recut_source",side_effect=AssertionError):
                 trim.process(self.db, bot, 123)
             self.assertEqual(bot.api.call_args_list[-2].args[0], "editMessageMedia")
             self.assertAlmostEqual(

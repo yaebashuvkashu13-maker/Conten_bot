@@ -225,11 +225,24 @@ def process(db, bot, owner):
                 raise ValueError("overlap")
             with tempfile.TemporaryDirectory(dir=bot.OUT) as tmp:
                 folder = Path(tmp)
+                rendered=False
                 if a >= old_a and b <= old_b and master.exists():
                     src, start = master, a - old_a
                 else:
-                    src, start = ready.recut_source(db, key, hero, folder), a
-                render(src, start, b - a, staged, preview)
+                    if db.execute("SELECT source FROM rejected_recordings WHERE source=? UNION SELECT source FROM holds WHERE source=?", (key,key)).fetchone():
+                        raise ValueError("blocked")
+                    cached=ready.local_handle(uid,a,b)
+                    if cached:
+                        try:
+                            render(*cached,b-a,staged,preview)
+                        except (ValueError,OSError,subprocess.SubprocessError):
+                            pass
+                        else:
+                            rendered=True
+                    if not rendered:
+                        src, start = ready.recut_source(db, key, hero, folder), a
+                if not rendered:
+                    render(src, start, b - a, staged, preview)
                 with db:
                     db.execute("UPDATE trim_work SET phase='upload' WHERE clip=?", (k,))
             phase = "upload"
@@ -288,7 +301,17 @@ def process(db, bot, owner):
         with db:
             db.execute("UPDATE reels SET state=? WHERE id=?", (previous, k))
             db.execute("DELETE FROM trim_work WHERE clip=?", (k,))
-        note = "Не удалось обновить ролик. Проверь доступность исходной записи и границы. Прежний MP4 сохранён."
+        if type(exc).__name__=="DownloadError":
+            why="Не удалось скачать исходник с YouTube. Попробуй позже."
+        elif str(exc)=="outside recording":
+            why="Запрошенный отрезок выходит за границы записи."
+        elif phase=="upload":
+            why="Telegram не подтвердил замену превью."
+        elif str(exc)=="disk":
+            why="На сервере недостаточно места."
+        else:
+            why="Не удалось подготовить новую версию."
+        note = f"Ролик №{k}. {why} Прежний MP4 сохранён."
     preview.unlink(missing_ok=True)
     bot.api("sendMessage", json=dict(chat_id=owner, text=note, reply_to_message_id=mid))
     return True

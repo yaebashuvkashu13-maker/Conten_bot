@@ -177,6 +177,38 @@ def check_target(db, now=None):
     )
 
 
+def save_handle(uid,path,a,b):
+    """Stream-copy extra footage while the original is still local."""
+    import subprocess
+    try:
+        folder=ROOT/'handles'
+        folder.mkdir(parents=True,exist_ok=True)
+        for old in folder.glob('*.mp4'):
+            if time.time()-old.stat().st_mtime>7*86400:
+                old.unlink(missing_ok=True)
+        if shutil.disk_usage(folder).free < CFG["min_free_gb"]*10**9+300_000_000:return
+        if sum(p.stat().st_size for p in folder.glob('*.mp4'))>5_800_000_000:return
+        offset=max(0,round(a-10,6))
+        with tempfile.TemporaryDirectory(dir=folder) as td:
+            out=Path(td)/'buffer.mp4'
+            subprocess.run(['ffmpeg','-nostdin','-v','error','-ss',str(offset),'-i',str(path),
+                '-t',str(b+10-offset),'-map','0:v:0','-map','0:a:0','-c','copy','-fs','180000000',str(out)],
+                timeout=45,check=True)
+            if float(mix.probe(out)['format']['duration'])>=b-offset-.07:
+                out.replace(folder/f'{uid}_{offset:.6f}.mp4')
+    except Exception as exc:
+        logging.warning('Edit buffer unavailable %s',type(exc).__name__)
+
+def local_handle(uid,a,b):
+    for p in (ROOT/'handles').glob(f'{uid}_*.mp4'):
+        try:
+            offset=float(p.stem.split('_')[-1])
+            if offset<=a and b-offset<=min(float(s['duration']) for s in mix.probe(p)['streams'])+.05:
+                return p,a-offset
+        except Exception:
+            continue
+    return None
+
 def room():
     return shutil.disk_usage(".").free > CFG["min_free_gb"] * 10**9
 
@@ -522,6 +554,7 @@ def prepare(
                     "INSERT INTO ml_evidence VALUES(?,?,?,?)",
                     (key, event, tier, json.dumps(details)),
                 )
+            save_handle(uid,path,a,b)
             measured(db, "монтаж с превью", render_start)
             last = b
             added += state == "ready"
