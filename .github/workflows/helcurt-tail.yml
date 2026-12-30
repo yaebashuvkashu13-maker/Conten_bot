@@ -60,6 +60,20 @@ jobs:
           print('Tail status',state,round(b-a,3),hero=='Helcurt',ready.room(),bot.pipeline.original(key).exists(),db.execute("select exists(select 1 from holds where source=?),exists(select 1 from rejected_recordings where source=?)",(key,key)).fetchone())
           assert hero=='Helcurt' and abs(b-a-24.25)<.01 and ready.room() and t.current(db,k,mid)
           #placeholder
+          import shutil,importlib.util
+          print("Tail runtime",[(x,bool(shutil.which(x))) for x in ('deno','node')],bool(importlib.util.find_spec("yt_dlp_ejs")))
+          class Log:
+              def debug(self,s):pass
+              def warning(self,s):
+                  print('Tail warning',[i for i in ('JS','runtime','token','challenge','format','SABR','unavailable','403','429','client','JavaScript','signature','PO Token','timed out','player','nsig','Premium','DRM','failed','not found') if i.lower() in s.lower()],file=sys.__stdout__)
+              error=warning
+          import sys
+          import yt_dlp
+          base=yt_dlp.YoutubeDL
+          def configured(opts):
+              opts.update(js_runtimes={'node':{},'deno':{}},logger=Log())
+              return base(opts)
+          yt_dlp.YoutubeDL=configured
           from yt_dlp import YoutubeDL
           import yt_dlp.version
           with contextlib.redirect_stderr(io.StringIO()),contextlib.redirect_stdout(io.StringIO()):
@@ -67,6 +81,7 @@ jobs:
                   info=ydl.extract_info('https://www.youtube.com/watch?v='+key,download=False)
           print('Tail formats',yt_dlp.version.__version__,sorted(set((f.get('height') or 0,f.get('acodec')!='none') for f in info['formats'] if f.get('vcodec')!='none')))
           print('Tail length',info['duration']-b,'master fps',ready.mix.probe(bot.OUT/f'{k}.mp4')['streams'][0]['avg_frame_rate'])
+          if not any(f.get("height",0) and f.get("vcodec")!="none" for f in info["formats"]):raise SystemExit(1)
           with tempfile.TemporaryDirectory(dir=bot.OUT) as tmp:
               folder=Path(tmp)
               try:
