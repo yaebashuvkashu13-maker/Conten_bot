@@ -1,0 +1,54 @@
+name: Check cached guide speech
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/guide-minute-check.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Check one local minute
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- env PYTHONPATH=/opt/metro-bot/app/scripts OPENBLAS_NUM_THREADS=1 nice -n 12 /opt/metro-bot/venv/bin/python -Bu -' <<'PY'
+          import mlbb_guides as g,traceback,fcntl,sys
+          db=g.connect()
+          sources=[p for p in g.cache.GUIDES.glob("*.media") if db.execute("select 1 from clips where id=? and status in ('new','retry')",(p.stem,)).fetchone()]
+          print("Probe pending",len(sources),db.execute("select attempts,count(*) from clips group by attempts").fetchall())
+          if not sources:sys.exit()
+          with open(".mlbb-resources.lock","a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX)
+              p=sources[0]
+              try:
+                  print('Probe probe',int(g.cache.probe(p)))
+                  v=g.extract(p.stem,g.Path.cwd(),0)
+                  print('Probe stage',v[0],v[2] is None)
+              except Exception as exc:
+                  print('Probe error',type(exc).__name__,[(x.name,x.lineno) for x in traceback.extract_tb(exc.__traceback__)][-6:])
+                  raise SystemExit(1)
+          PY
