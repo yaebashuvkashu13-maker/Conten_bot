@@ -44,10 +44,12 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- python3 -' <<'PY'
-          import sqlite3,json,pathlib
-          db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
-          for state,v,k,status,d in db.execute("select state,voice,mode,status,draft from voice_edits join clips on mode=id"):
-              print('Probe',state,status,len(json.loads(v)['files']) if v.startswith('{') else 0,(pathlib.Path("mlbb-cache/guides")/(k+".media")).exists(),'Черепаха' in d)
+          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- env PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -' <<'PY'
+          import mlbb_montage as m,sqlite3,json
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          print("Probe jobs",[x[1] for x in db.execute('pragma table_info(jobs)')])
+          for p in list(m.candidate(db))[:20]:
+              name=db.execute("select name from ml_heroes where id=?",(p.stem,)).fetchone()[0]
+              print("Probe fighter",name,int(m.duration(p,'v')))
+          print("Probe count",len(list(m.Path("mlbb-cache").glob("*.media"))))
           PY
-          remote 'journalctl -u metro --since "60 minutes ago" --no-pager | grep -oE "(Voice comparison |Private edit voice )[A-Za-z]+" | tail -4 || true'
