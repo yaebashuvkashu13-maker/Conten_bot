@@ -106,3 +106,20 @@ class Edit(unittest.TestCase):
             )
             with patch.object(m, "duration", return_value=120):
                 self.assertEqual(m.plan(db, "abcdefghijk", None, 18), (src, [(93, 18)]))
+
+class ExpRouting(unittest.TestCase):
+    def test_route(self):
+        self.assertTrue(m.needs_fighter("Первая Черепаха · если играешь на экспе"))
+        self.assertFalse(m.needs_fighter("Ланселот забирает Черепаху в лесу"))
+
+    @patch("mlbb_guides.hud",return_value=(6,5))
+    @patch.object(m,"match_start",return_value=25)
+    @patch.object(m,"duration",return_value=740)
+    @patch.object(m,"candidate",return_value=[Path("fighter.media")])
+    def test_clock(self,*args):
+        from unittest.mock import Mock
+        db=Mock()
+        db.execute.return_value.fetchone.return_value=("Minsitthar",)
+        self.assertEqual(m.fighter_shots(db,24)[1:],([(135,24)],"Minsitthar",True))
+        with patch.object(m,"candidate",return_value=[]):
+            self.assertFalse(m.fighter_shots(db,24)[1])
