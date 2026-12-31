@@ -287,6 +287,27 @@ def assemble(takes, spans, out):
             f.writeframes(z.tobytes())
 
 
+def whole_take(takes, script):
+    """No word-level edits when alignment with the card is unreliable."""
+    target = tokens(script)
+    pool = {i: t for i, t in takes.items()
+            if t["loud"] > 40 and len(t["text"]) >= 6 and len(set(t["text"])) >= 5}
+    if not pool:
+        raise ValueError("insufficient speech")
+    def agreement(i, j):
+        a, b = pool[i]["text"], pool[j]["text"]
+        return max(ratio(a, b), ratio(" ".join(a), " ".join(b)))
+    def score(i):
+        t = pool[i]
+        peers = [agreement(i, j) for j in pool if i != j]
+        close = sum(x >= .66 for x in peers)
+        coverage = len(t["text"]) / max(len(v["text"]) for v in pool.values())
+        clarity = quality(t, 0, None, 0, len(t["samples"]) / RATE)
+        return (int(close > 0), sum(peers) / max(1,len(peers)) +
+                .65 * coverage + .45 * ratio(target,t["text"]) + clarity)
+    return max(pool, key=score)
+
+
 def mix(batch, script, api, fetch, root):
     paths = {}
     for i, (_, fid) in enumerate(batch["files"], 1):
@@ -338,7 +359,13 @@ def mix(batch, script, api, fetch, root):
         i: read_take(paths[i], json.loads(line))
         for i, line in zip(paths, result.splitlines(), strict=True)
     }
-    spans = choose(takes, script)
+    try:
+        spans = choose(takes, script)
+    except ValueError as exc:
+        if str(exc) != "no matching speech":
+            raise
+        best = whole_take(takes, script)
+        return paths[best], f"{best} (целиком). Текст отличается от сценария или речь распознана неточно. Проверь озвучку."
     out = root / "mixed.wav"
     assemble(takes, spans, out)
     return out, " → ".join(str(i) for i, _, _ in spans)

@@ -91,3 +91,15 @@ class Batch(unittest.TestCase):
         self.assertEqual(len(t.choose(takes, " ".join(words))), 1)
         with self.assertRaises(ValueError):
             t.choose(takes, "совсем другой текст")
+
+    def test_user_rewording(self):
+        def sample(text, confidence):
+            words = text.split()
+            return dict(text=words, words=[(w,i*.3,i*.3+.2,confidence) for i,w in enumerate(words)],
+                        samples=[0]*3*t.RATE,rms=[0,800]*150,loud=800)
+        line = "на экспе сначала зачисти пачку потом иди к реке"
+        takes = {1:sample(line,.55),2:sample(line,.94),
+                 3:sample("это тест микрофона один два три четыре пять шесть",.98)}
+        self.assertEqual(t.whole_take(takes,"у черепахи пора помочь леснику"),2)
+        with self.assertRaises(ValueError):
+            t.whole_take({1:sample("шум "*10,.9)},line)

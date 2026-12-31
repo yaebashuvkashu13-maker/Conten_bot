@@ -465,7 +465,7 @@ def process(db, api, owner):
                             json.loads(voice), script, api, fetch, root
                         )
                     except Exception as exc:
-                        logging.warning("Voice comparison %s", type(exc).__name__)
+                        logging.warning("Voice comparison %s line %d", type(exc).__name__, __import__("traceback").extract_tb(exc.__traceback__)[-1].lineno)
                         return ask(
                             "failed",
                             "Не удалось сопоставить дубли с текстом. Ответь на сценарий одной записью или начни сбор заново.",
