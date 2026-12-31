@@ -1,0 +1,97 @@
+name: Deploy private voice edits
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/guide-montage.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 7cfdabe478b1dcadd7dbaca544df319dd6331299
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: d507f45513560fbd8dbeb7b927556b566a3dfdd2
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/mlbb_montage.py scripts/pubg_auto.py scripts/mlbb_agent.py base/scripts/mlbb_agent.py base/scripts/pubg_auto.py tests/test_guides_montage.py scripts/mlbb_guides.py scripts/guide_channels.txt tests/test_guides.py base/scripts/mlbb_guides.py base/scripts/guide_channels.txt | remote "tar xf - -C $d"
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          app=/opt/metro-bot/app/scripts
+          py=/opt/metro-bot/venv/bin/python
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          chmod 755 .
+          chmod 755 base base/scripts
+          chmod -R a+rX scripts tests
+          for f in base/scripts/*; do
+            cmp -s "$app/${f##*/}" "$f" || { echo "::error::Unexpected version ${f##*/}"; exit 1; }
+          done
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p 'test_guides*.py' < /dev/null
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B - "$wd" <<'PY'
+          import sys,sqlite3,time,pubg_auto,mlbb_ready
+          assert pubg_auto.pipeline.MLBB
+          db=sqlite3.connect("file:"+sys.argv[1]+"/mlbb-only.sqlite3?mode=ro",uri=True)
+          busy="""SELECT EXISTS(SELECT 1 FROM translations WHERE state='working' AND stamp>strftime('%s','now')-600) OR EXISTS(SELECT 1 FROM ml_shown WHERE msg IS NULL AND stamp>strftime('%s','now')-90) OR EXISTS(SELECT 1 FROM reels WHERE state IN ('sending','editing'))
+                 OR EXISTS(SELECT 1 FROM ml_selection WHERE state IN ('sending','recut'))
+                 OR EXISTS(SELECT 1 FROM vk_queue WHERE state='sending')
+                 OR EXISTS(SELECT 1 FROM tiktok_queue WHERE state='sending')"""
+          for _ in range(60):
+              if not db.execute(busy).fetchone()[0]:break
+              time.sleep(3)
+          else: raise RuntimeError("Busy, left unchanged")
+          PY
+          mkdir previous
+          cp "$app/mlbb_guides.py" "$app/pubg_auto.py" "$app/mlbb_agent.py" previous/
+          trap 'cp previous/* "$app/";systemctl restart metro' ERR
+          install -m644 scripts/* "$app/"
+          systemctl restart metro
+          sleep 20
+          systemctl is-active --quiet metro
+          for f in scripts/*;do cmp "$f" "$app/${f##*/}";done
+          runuser -u metro-bot -- env PYTHONPATH=$app "$py" -B -c 'import mlbb_news,mlbb_guides,mlbb_montage,mlbb_agent;assert len(mlbb_guides.CHANNELS)==8'
+          trap - ERR
+          runuser -u metro-bot -- env PYTHONPATH=$app "$py" -B -u - "$wd" <<'PY'
+          import sys,os,mlbb_guides as g
+          os.chdir(sys.argv[1])
+          db=g.connect()
+          import mlbb_montage as edit,sqlite3
+          edit.connect().close()
+          jobs=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          print("Probe guide statuses",db.execute("select status,count(*) from clips group by status").fetchall())
+          print("Probe cached videos",len(list(g.cache.GUIDES.glob("*.media"))))
+          print("Probe current minutes",db.execute("select count(*) from guide_minutes").fetchone()[0])
+          print("Probe eligible cache count",len(list(edit.candidate(jobs))))
+          PY
+          UP
