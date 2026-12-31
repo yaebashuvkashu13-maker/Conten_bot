@@ -73,7 +73,7 @@ jobs:
               time.sleep(3)
           else: raise RuntimeError("Busy, left unchanged")
           PY
-          runuser -u metro-bot -- env PYTHONPATH=$PWD/scripts OPENBLAS_NUM_THREADS=1 /opt/metro-bot/speech-v1/env/bin/python -B -c 'import mlbb_takes,sys;sys.argv=["check"];exec(mlbb_takes.ASR);print("Probe model OK")'
+          runuser -u metro-bot -- env PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 /opt/metro-bot/speech-v1/env/bin/python -B -c 'import mlbb_takes,sys;sys.argv=["check"];exec(mlbb_takes.ASR);print("Probe model OK")'
           mkdir previous
           cp "$app/mlbb_guides.py" "$app/mlbb_agent.py" "$app/guide_channels.txt" previous/
           trap 'cp previous/* "$app/";systemctl restart metro' ERR
