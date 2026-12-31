@@ -11,17 +11,42 @@ class Guides(unittest.TestCase):
         self.addCleanup(os.chdir,old)
         os.chdir(folder.name)
         self.api=Mock(return_value={'message_id':22})
-    @patch('requests.post')
-    def test_quote(self,post):
-        obj=dict(problem='Лес?',script='Проверь куст ' *30,quote='check bush',second=14)
+    @patch.object(g,'ask')
+    def test_loops(self,ask):
+        self.assertIsNone(g.compose('abcdefghijk','test',[(60,'बच्चा बने बच्चा '+'प्रटा '*30)]))
+        ask.assert_not_called()
+
+    @patch.object(g,'ask')
+    def test_quote(self,ask):
+        note=dict(index=0,hero='Ling',translation='Используй ультимейт, чтобы избежать контроля',
+            action='Используй ультимейт',situation='Враг начинает атаку',mistake='Не трать ультимейт заранее',
+            result='Избежать контроля')
+        script=('Ling прыгает в драку, и враг начинает атаку. Не трать ультимейт заранее. '
+                'Дождись момента, когда противник применит оглушение, и используй ультимейт, чтобы избежать контроля. '
+                'Именно поэтому важно дождаться начала вражеского оглушения и сохранить способность до этого момента.')
         def run():
-            post.return_value.json.return_value={'response':json.dumps(obj)}
-            return g.compose('abcdefghijk','test',[(14,'check bush')])
+            ask.side_effect=[note,dict(script=script)]
+            return g.compose('abcdefghijk','test',[(14,'Ling should wait for enemy stun before using ultimate to avoid crowd control.')])
         self.assertIn('?t=14',run())
-        obj['second']=20
+        note['index']=20
         self.assertIsNone(run())
-        obj.update(second=14,quote='wrong quote')
+        note.update(index=0,hero='Fanny')
         self.assertIsNone(run())
+        note.update(hero='Ling')
+        script+=' Регулярно проверяй слабые места в своей игре.'
+        self.assertIsNone(run())
+        note.pop('result')
+        self.assertIsNone(run())
+
+    @patch('subprocess.check_output',return_value=b'121')
+    @patch.object(g,'decode')
+    def test_resume(self,decode,probe):
+        with closing(g.connect()):pass
+        decode.side_effect=[('hi',.9,[[0,'प्रटा '*30]]),('en',.9,[[3,'use skill']]),('hi',.1,[[0,'uncertain']])]
+        results=[g.transcribe('audio','abcdefghijk',g.Path.cwd()) for _ in range(4)]
+        self.assertEqual(results,[None,None,[[63,'use skill']],[[63,'use skill']]])
+        self.assertEqual([x.args[1] for x in decode.call_args_list],[0,60,120])
+
     @patch.object(g,'compose',return_value='draft')
     @patch('subprocess.check_output',return_value='["captions",1,[[1,"test"]]]')
     @patch.object(g.cache,"budget",return_value=2000000000)
@@ -80,7 +105,7 @@ class Guides(unittest.TestCase):
             db.execute("insert into clips(id,status) values(?,'approved')",(key,))
             with patch('yt_dlp.YoutubeDL',side_effect=AssertionError),patch.object(g,'transcribe',return_value=[[0,'test']]):
                 self.assertEqual(g.extract(key,Path.cwd(),0)[0],'cached')
-            self.assertGreater(Path('track.wav').stat().st_size,950000)
+            self.assertGreater(c.audio(path,Path('track.wav')).stat().st_size,950000)
             self.assertEqual(c.size(c.CACHE),path.stat().st_size+(c.GUIDES/(key+'.json')).stat().st_size)
             path.unlink()
             saved=c.GUIDES/path.name
