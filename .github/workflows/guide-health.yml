@@ -44,12 +44,43 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- python3 -' <<'PY'
-          import sqlite3,time,re
+          remote "bash -se" <<'UP'
+          set -eu
+          app=/opt/metro-bot/app/scripts
+          py=/opt/metro-bot/venv/bin/python
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          cd "$wd"
+          check(){
+          runuser -u metro-bot -- python3 - <<'PY'
+          import sqlite3,time
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          for role,msg,stamp in db.execute('select * from activity'):
-              print('Probe worker',role,int(time.time()-stamp),msg if re.fullmatch('ошибка [A-Za-z]+|смена задач|ручной гайд|дневная пауза|перевод видео|монтаж гайда|ручной монтаж|запуск',msg) else 'other')
+          rows={r:(m,int(time.time()-t)) for r,m,t in db.execute('select * from activity')}
           g=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
-          print('Probe queue',g.execute('select count(*),sum(n) from guide_now').fetchone(),g.execute('select count(*) from guide_minutes').fetchone())
+          q=g.execute('select count(*),sum(n) from guide_now').fetchone()
+          n=g.execute('select count(*) from guide_minutes').fetchone()[0]
+          d=g.execute("select count(*) from clips where status='review' and instr(draft,'Перевод фрагмента')>0").fetchone()[0]
+          blocked=rows['analysis'][0]=='смена задач'
+          print("Probe",q,n,d,blocked,rows['download'][1],rows['analysis'][1])
           PY
-          remote 'journalctl -u metro --since "15 minutes ago" --no-pager | grep -oE "(Stage analysis failed |Manual guide analysis |Guides )[a-zA-Z]+" | sort | uniq -c | head || true'
+          }
+          check
+          if check | grep -q 'True [0-9]\{3,\} '; then
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OPENBLAS_NUM_THREADS=1 "$py" -B - "$wd" <<'PY'
+          import sys,sqlite3,time,pubg_auto,mlbb_ready
+          assert pubg_auto.pipeline.MLBB
+          db=sqlite3.connect("file:"+sys.argv[1]+"/mlbb-only.sqlite3?mode=ro",uri=True)
+          busy="""SELECT EXISTS(SELECT 1 FROM translations WHERE state='working' AND stamp>strftime('%s','now')-600) OR EXISTS(SELECT 1 FROM ml_shown WHERE msg IS NULL AND stamp>strftime('%s','now')-90) OR EXISTS(SELECT 1 FROM reels WHERE state IN ('sending','editing'))
+                 OR EXISTS(SELECT 1 FROM ml_selection WHERE state IN ('sending','recut'))
+                 OR EXISTS(SELECT 1 FROM vk_queue WHERE state='sending')
+                 OR EXISTS(SELECT 1 FROM tiktok_queue WHERE state='sending')"""
+          edits=sqlite3.connect("file:"+sys.argv[1]+"/guides.sqlite3?mode=ro",uri=True)
+          for _ in range(60):
+              if not db.execute(busy).fetchone()[0] and not edits.execute("SELECT 1 FROM voice_edits WHERE state IN ('working','sending') AND stamp>strftime('%s','now')-1500").fetchone():break
+              time.sleep(3)
+          else: raise RuntimeError("Busy, left unchanged")
+          PY
+          if check | grep -q 'True [0-9]\{3,\} '; then systemctl restart metro; sleep 12; fi
+          fi
+          for i in {1..8}; do check; sleep 12; done
+          systemctl is-active --quiet metro
+          UP
