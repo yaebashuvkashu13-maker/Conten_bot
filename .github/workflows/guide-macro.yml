@@ -15,11 +15,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 84b09755976d37bedd01fb1bde74989e4afe6e3c
+          ref: 61ff9db4d825dceb9bdd558c7094a60f833d925f
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 9e3b0a5bab65fde88b9b5bfd370d2662ddad1f24
+          ref: 84b09755976d37bedd01fb1bde74989e4afe6e3c
           path: base
       - name: Prepare SSH client
         run: |
@@ -99,6 +99,18 @@ jobs:
                   if not state[0][0]:
                       time.sleep(8)
                       print("Probe final",status(),db.execute("SELECT COUNT(*) FROM clips WHERE status='review' AND msg IS NOT NULL AND instr(draft,'Источник темы')>0").fetchone()[0])
+                      import mlbb_montage as m,subprocess,tempfile,re
+                      from pathlib import Path
+                      row=db.execute("select id,draft from clips where status='review' and msg is not null and (instr(draft,'Источник темы') or instr(draft,'Перевод фрагмента')) order by msg desc limit 1").fetchone()
+                      if row:
+                          k,draft=row
+                          src=g.cache.GUIDES/(k+'.media')
+                          t=int(re.search(r'\?t=(\d+)',draft)[1])
+                          with tempfile.TemporaryDirectory() as tmp:
+                              voice=Path(tmp)/'test.wav'
+                              subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','anullsrc=r=48000:cl=mono','-t','4',str(voice)],check=True)
+                              m.render(src,[(max(0,t-2),4)],voice,Path(tmp)/'sample.mp4')
+                              print('Probe render OK',g.hud(src,t),flush=True)
                       break
                   time.sleep(12)
           PY
