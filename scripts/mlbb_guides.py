@@ -17,6 +17,7 @@ AD = re.compile(r'promo.?code|giveaway|sponsor|top.?up|subscribe|подписы�
 def connect():
     db=sqlite3.connect('guides.sqlite3',timeout=5,isolation_level=None)
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS guide_now(k TEXT PRIMARY KEY,n INTEGER);
     CREATE TABLE IF NOT EXISTS guide_minutes(clip TEXT,start INTEGER,lang TEXT,prob REAL,lines TEXT,PRIMARY KEY(clip,start));
     CREATE TABLE IF NOT EXISTS guide_rejections(id TEXT PRIMARY KEY,stamp REAL);
     CREATE TABLE IF NOT EXISTS feeds(name TEXT PRIMARY KEY,due REAL,status TEXT);
@@ -256,16 +257,88 @@ def tick(api,owner):
             if not anchor or not gameplay(src,int(anchor[1])):
                 db.execute("UPDATE clips SET status='no_evidence' WHERE id=?",(key,))
                 return True
-            body+='\n\n🎙 Ответь на это сообщение голосовым или MP3 до 60 с. Для нескольких записей сначала нажми «Несколько дублей».'
+
 
         if not body:
             db.execute("UPDATE clips SET status=? WHERE id=?",('skip' if kind=='ineligible' else 'no_evidence',key))
             return True
-        db.execute("UPDATE clips SET draft=?,day=?,status='sending' WHERE id=?",(body,day,key))
-        keys=[dict(text=t,callback_data='guide:'+a+':'+key) for a,t in [('yes','✅ В работу'),('no','❌ Пропустить')]]
-        multi=dict(text='🎙 Несколько дублей',callback_data='cut:multi:'+key)
-        result=api("sendMessage",json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=[keys,[multi]])))
-        db.execute("UPDATE clips SET msg=?,status='review' WHERE id=?",(result['message_id'],key))
+        return send_draft(db,api,owner,key,body,day)
+
+def send_draft(db,api,owner,key,body,day):
+    body+='\n\n🎙 Ответь на это сообщение голосовым или MP3 до 60 с. Для нескольких записей сначала нажми «Несколько дублей».'
+    db.execute("UPDATE clips SET draft=?,day=?,status='sending' WHERE id=?",(body,day,key))
+    keys=[dict(text=t,callback_data='guide:'+a+':'+key) for a,t in [('yes','✅ В работу'),('no','❌ Пропустить')]]
+    multi=dict(text='🎙 Несколько дублей',callback_data='cut:multi:'+key)
+    result=api("sendMessage",json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=[keys,[multi]])))
+    db.execute("UPDATE clips SET msg=?,status='review' WHERE id=?",(result['message_id'],key))
+    return True
+
+def request_now(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("SELECT 1 FROM guide_now").fetchone():
+            return "Разбор уже идёт. Статус в /guides."
+        day=dt.datetime.now(ideas.MSK).date().isoformat()
+        if db.execute("SELECT count(*) FROM clips WHERE day=?",(day,)).fetchone()[0]>=LIMIT:
+            return "Сегодня уже подготовлено 3 сценария."
+        rows=db.execute("""SELECT id FROM clips WHERE status IN ('new','retry')
+            AND id NOT IN (SELECT id FROM supplied)
+            ORDER BY EXISTS(SELECT 1 FROM guide_minutes WHERE clip=id AND length(lines)>10) DESC,
+            priority DESC,attempts,rowid DESC""")
+        keys=[k for k, in rows if (cache.GUIDES/(k+'.media')).is_file()][:3]
+        if not keys:return "Нет скачанных видео для разбора. Проверь /guides позже."
+        db.executemany("INSERT INTO guide_now VALUES(?,0)",[(k,) for k in keys])
+        db.commit()
+        return f"Запрос принят. Проверю до {len(keys)} видео и пришлю первый подтверждённый сценарий."
+    finally:
+        db.rollback()
+
+def manual_pending():
+    if not Path('guides.sqlite3').exists():return False
+    with closing(sqlite3.connect("file:guides.sqlite3?mode=ro",uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='guide_now'").fetchone():return False
+        return bool(db.execute("SELECT 1 FROM guide_now").fetchone())
+
+def manual_step(api,owner):
+    if owner<=0:return False
+    with closing(connect()) as db:
+        row=db.execute("""SELECT k,n,author,status FROM guide_now LEFT JOIN clips ON k=id
+                          ORDER BY guide_now.rowid LIMIT 1""").fetchone()
+        if not row:return False
+        key,n,author,status=row
+        day=dt.datetime.now(ideas.MSK).date().isoformat()
+        if db.execute("SELECT count(*) FROM clips WHERE day=?",(day,)).fetchone()[0]>=LIMIT:
+            db.execute("DELETE FROM guide_now")
+            api('sendMessage',json=dict(chat_id=owner,text='Достигнут дневной лимит сценариев.'))
+            return True
+        src=cache.GUIDES/(key+'.media')
+        body=None
+        if status in ('new','retry') and src.is_file():
+            try:
+                # Decode in a separate process to free memory before loading Qwen.
+                with tempfile.TemporaryDirectory() as tmp:
+                    kind,_,result=json.loads(subprocess.check_output([sys.executable,str(ROOT),key,str(Path.cwd()),'0'],cwd=tmp,timeout=420))
+                if kind!='cached':raise ValueError('cache')
+                done=result is not None
+                rows=db.execute("SELECT lines FROM guide_minutes WHERE clip=? ORDER BY start DESC LIMIT 3",(key,)).fetchall()
+                lines=[line for data, in reversed(rows) for line in json.loads(data)]
+                if lines and (done or n>=1 or len(rows)>=2):
+                    body=compose(key,author,lines)
+                    anchor=body and re.search(r'\?t=(\d+)',body)
+                    if not anchor or not gameplay(src,int(anchor[1])):body=None
+                if not body and not done and n<2:
+                    db.execute("UPDATE guide_now SET n=n+1 WHERE k=?",(key,))
+                    return True
+            except Exception as exc:
+                logging.warning("Manual guide analysis %s",type(exc).__name__)
+                body=None
+        if body:
+            db.execute("DELETE FROM guide_now")
+            send_draft(db,api,owner,key,body,day)
+        else:
+            db.execute("DELETE FROM guide_now WHERE k=?",(key,))
+            if not db.execute("SELECT 1 FROM guide_now").fetchone():
+                api('sendMessage',json=dict(chat_id=owner,text='Разбор завершён без сценария. Не удалось подтвердить совет и геймплей. Следующий запуск продолжит с сохранённых минут.'))
         return True
 
 LINK = re.compile(r'(?:https?://)?(?:(?:www|m)\.)?(?:youtu\.be/|youtube\.com/(?:watch\?v=|shorts/|live/))([a-zA-Z0-9_-]{11})/?(?:[?&#]\S*)?')
@@ -341,6 +414,12 @@ def handle(update,owner,api):
     msg=q.get('message') or update.get('message',{})
     if owner<=0 or (q or msg).get('from',{}).get('id')!=owner or msg.get('chat',{}).get('id')!=owner:return False
     match=re.fullmatch(r'guide:(yes|no):([\w-]{11})',q.get('data',''))
+    if q.get('data')=='guide:now' or (not q and msg.get('text','').strip()=='/guide_now'):
+        with closing(connect()) as db:
+            answer=request_now(db)
+        if q:api('answerCallbackQuery',json=dict(callback_query_id=q['id']))
+        api('sendMessage',json=dict(chat_id=owner,text=answer))
+        return True
     if not q:
         answer=intake(msg,owner)
         if answer:
@@ -364,9 +443,11 @@ def handle(update,owner,api):
             links=db.execute("SELECT id,title FROM clips WHERE status IN ('new','retry') ORDER BY priority DESC,attempts DESC,rowid LIMIT 3").fetchall()
             if links and not counts.get('review') and not counts.get('approved'):
                 body+='\n\nБот проверяет кандидатов автоматически. Ничего скачивать не нужно.\n'+'\n'.join(f'{title[:85]}\n/guide https://youtu.be/{key}' for key,title in links)
-            buttons=[[dict(text='🐢 EXP и Черепаха',callback_data='cut:exp')],[dict(text='🎙 Озвучка + своё видео',callback_data='cut:montage')]]
+            pending=db.execute('SELECT count(*) FROM guide_now').fetchone()[0]
+            if pending:body+=f'\nРучной разбор · осталось видео: {pending}'
+            buttons=[[dict(text='🚀 Создать гайд сейчас',callback_data='guide:now')],[dict(text='🐢 EXP и Черепаха',callback_data='cut:exp')],[dict(text='🎙 Озвучка + своё видео',callback_data='cut:montage')]]
             api('sendMessage',json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=buttons)))
-            for mid, in db.execute("SELECT msg FROM clips WHERE status IN ('review','approved') ORDER BY day DESC,rowid DESC LIMIT 3"):
+            for mid, in db.execute("SELECT msg FROM clips WHERE status IN ('review','approved') AND instr(draft,'Перевод фрагмента')>0 ORDER BY day DESC,rowid DESC LIMIT 3"):
                 api('sendMessage',json=dict(chat_id=owner,text='К сценарию ↑',reply_parameters=dict(message_id=mid,allow_sending_without_reply=True)))
     return True
 

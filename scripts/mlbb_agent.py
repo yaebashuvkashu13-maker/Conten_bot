@@ -192,7 +192,9 @@ def report(db):
 def run_stage(role, db, bot, normal):
     import fcntl
 
-    editor = period(db) == "editor"
+    import mlbb_guides
+    manual = mlbb_guides.manual_pending()
+    editor = manual or period(db) == "editor"
     if editor and role != "analysis":
         return 30, "дневная пауза"
     with open(".mlbb-resources.lock", "a") as lock:
@@ -209,6 +211,8 @@ def run_stage(role, db, bot, normal):
             if mlbb_montage.process(db,bot.api,int(os.environ["OWNER_ID"])):return 1,"монтаж гайда"
             import mlbb_translate
             if mlbb_translate.process(db,bot,int(os.environ["OWNER_ID"])):return 1,"перевод видео"
+        if manual and mlbb_guides.manual_step(bot.api,int(os.environ["OWNER_ID"])):
+            return 1,"ручной гайд"
         if role=="analysis" and ready.count(db,"recut"):
             import os
             ready.recut(db,bot,int(os.environ["OWNER_ID"]))
