@@ -62,14 +62,14 @@ jobs:
               def speech(src):
                   folder=g.Path("guide-private")/key
                   folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-                  save=folder/(hashlib.sha256(src.read_bytes()).hexdigest()+".json")
+                  save=folder/(hashlib.sha256(src.read_bytes()).hexdigest()+".minute2.json")
                   if save.exists():return json.loads(save.read_text())
                   wav=src.with_suffix('.wav')
-                  subprocess.run(['ffmpeg','-v','error','-i',str(src),'-t','300','-ar','16000','-ac','1',str(wav)],check=True)
+                  subprocess.run(['ffmpeg','-v','error','-ss','60','-i',str(src),'-t','60','-ar','16000','-ac','1',str(wav)],check=True)
                   code="""from faster_whisper import WhisperModel
               import sys,json
-              m=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root='/opt/metro-bot/speech-v1/models',local_files_only=True)
-              print(json.dumps([[int(t.start),t.text] for t in m.transcribe(sys.argv[1],beam_size=1,vad_filter=True,condition_on_previous_text=False)[0]]))"""
+              m=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=1,download_root='/opt/metro-bot/speech-v1/models',local_files_only=True)
+              print(json.dumps([[60+int(t.start),t.text] for t in m.transcribe(sys.argv[1],beam_size=1,vad_filter=False,temperature=0.0,condition_on_previous_text=False)[0]]))"""
                   data=json.loads(subprocess.check_output(['/opt/metro-bot/speech-v1/env/bin/python','-c',code.replace('\n    ','\n'),wav],timeout=800))
                   if data:save.write_text(json.dumps(data))
                   return data
@@ -86,10 +86,14 @@ jobs:
               with open(".mlbb-resources.lock","a") as lock:
                   fcntl.flock(lock,fcntl.LOCK_EX)
                   print("Guide compose")
-                  body=g.compose(key,author,lines)
-                  if not body:
-                      body=g.compose(key,author,[(s,t) for s,t in lines if s>=120])
-              if not body:raise ValueError()
+                  try:body=g.compose(key,author,lines)
+                  except Exception:body=None
+              if not body:
+                  sample='\n'.join(f'{sec//60}:{sec%60:02} {line.strip()}' for sec,line in lines if line.strip())
+                  if len(sample)<60:raise ValueError()
+                  bot.api('sendMessage',json=dict(chat_id=owner,text='Проверка распознавания · 1:00–2:00. Совет не подтверждён, это только расшифровка.\n'+sample[:3200],disable_web_page_preview=True))
+                  print('Guide transcript delivered')
+                  return
               day=g.dt.datetime.now(g.ideas.MSK).date().isoformat()
               if not db.execute("update clips set draft=?,day=?,status='sending' where id=? and status in ('new','retry','no_evidence') and exists(select 1 from supplied where id=? and fid=?) and (select count(*) from clips where day=?)<?",(body,day,key,key,fid,day,g.LIMIT)).rowcount:return
               keys=[dict(text=t,callback_data='guide:'+a+':'+key) for a,t in [('yes','✅ В работу'),('no','❌ Пропустить')]]
@@ -104,5 +108,5 @@ jobs:
           chmod 755 .
           chmod 644 guide.py
           wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
-          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=5 -p RuntimeMaxSec=1500 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/guide.py" </dev/null
+          systemd-run --quiet --wait --pipe --collect -p User=metro-bot -p EnvironmentFile=/etc/metro-bot.env -p WorkingDirectory="$wd" -p Nice=5 -p RuntimeMaxSec=1500 --setenv=HIGHLIGHT_GAME=mlbb --setenv=OMP_NUM_THREADS=1 --setenv=OPENBLAS_NUM_THREADS=1 --setenv=PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -u "$PWD/guide.py" </dev/null
           UP
