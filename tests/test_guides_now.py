@@ -58,3 +58,14 @@ class Manual(unittest.TestCase):
             db.execute("UPDATE guide_minutes SET prob=0.3")
             self.assertIsNone(g.tactical(db,'abcdefghijk','author','video'))
             game.assert_called_once()
+
+    @patch.object(g,'visual_gameplay',side_effect=ValueError)
+    def test_motion(self,visual):
+        with patch.object(g,'hud',return_value=(6,0)):
+            self.assertFalse(g.gameplay('clip',45))
+        with patch.object(g,'hud',return_value=(5,5)):
+            self.assertTrue(g.gameplay('clip',45))
+        visual.assert_not_called()
+        with patch.object(g,'hud',return_value=(0,5)):
+            self.assertFalse(g.gameplay('clip',45))
+        visual.assert_called_once()
