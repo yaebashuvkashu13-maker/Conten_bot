@@ -54,3 +54,15 @@ jobs:
               for t,l,p,x in db.execute('select start,lang,prob,lines from guide_minutes where clip=?',(k,)):
                   print('Probe',t,l if l in ('en','id','hi','ru','tl') else 'other',round(p,2),len(x),tags(x))
           PY
+          remote 'journalctl -u metro --since "20 minutes ago" --no-pager | grep -oE "(Cached guide |Guide adaptation |Stage analysis failed |Manual guide analysis |Guides )[a-zA-Z]+" | sort | uniq -c | head || true'
+          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- env PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -' <<'PY'
+          import mlbb_guides as g
+          db=g.connect()
+          print("Probe status",db.execute("select count(*) from clips where status='review' and msg is not null and instr(draft,'?t=')>0").fetchone(),db.execute("select count(*),sum(n) from guide_now").fetchone())
+          def check(src,sec):
+              print('Probe anchor',sec)
+              return False
+          g.gameplay=check
+          for k, in db.execute("select k from guide_now union select id from clips where status in ('retry','new') and id in (select clip from guide_minutes)"):
+              g.tactical(db,k,'',None)
+          PY
