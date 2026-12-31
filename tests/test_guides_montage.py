@@ -85,3 +85,24 @@ class Edit(unittest.TestCase):
         }
         self.assertTrue(m.handle({"callback_query": q}, 7, self.api))
         self.assertEqual(self.row(), ("video", "audio"))
+
+    def test_direct_voice(self):
+        import mlbb_guides as g
+
+        with closing(g.connect()) as db:
+            db.execute(
+                "INSERT INTO clips(id,msg,status,draft) VALUES('abcdefghijk',42,'review','https://youtu.be/abcdefghijk?t=95')"
+            )
+            msg = dict(voice={"file_id": "voice"}, reply_to_message={"message_id": 42})
+            self.assertTrue(self.send(43, **msg))
+            self.assertIsNone(self.row())
+            g.cache.GUIDES.mkdir(parents=True)
+            src = g.cache.GUIDES / "abcdefghijk.media"
+            src.touch()
+            self.assertTrue(self.send(44, **msg))
+            self.assertEqual(self.row(), ("queued", "voice"))
+            self.assertEqual(
+                db.execute("SELECT status FROM clips").fetchone()[0], "approved"
+            )
+            with patch.object(m, "duration", return_value=120):
+                self.assertEqual(m.plan(db, "abcdefghijk", None, 18), (src, [(93, 18)]))

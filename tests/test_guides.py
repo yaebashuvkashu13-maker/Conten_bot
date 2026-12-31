@@ -47,7 +47,8 @@ class Guides(unittest.TestCase):
         self.assertEqual(results,[None,None,[[63,'use skill']],[[63,'use skill']]])
         self.assertEqual([x.args[1] for x in decode.call_args_list],[0,60,120])
 
-    @patch.object(g,'compose',return_value='draft')
+    @patch.object(g,'gameplay',return_value=True)
+    @patch.object(g,'compose',return_value='draft https://youtu.be/abcdefghijk?t=42')
     @patch('subprocess.check_output',return_value='["captions",1,[[1,"test"]]]')
     @patch.object(g.cache,"budget",return_value=2000000000)
     def test_review(self,*args):
@@ -55,6 +56,8 @@ class Guides(unittest.TestCase):
             self.assertEqual(db.execute('select count(*) from feeds').fetchone()[0],8)
             db.execute("update feeds set due=9999999999")
             db.execute("insert into clips(id,author,due) values('abcdefghijk','test',0)")
+            g.cache.GUIDES.mkdir(parents=True)
+            (g.cache.GUIDES/'abcdefghijk.media').touch()
             self.assertTrue(g.tick(self.api,1))
             self.assertFalse(g.tick(self.api,1))
             q={'callback_query':{'id':1,'data':'guide:yes:abcdefghijk','from':{'id':1},'message':{'chat':{'id':1},'message_id':22}}}

@@ -49,6 +49,50 @@ def handle(u, owner, api):
             api("sendMessage", json=dict(chat_id=owner, text=text))
             return True
 
+        reply = m.get("reply_to_message", {}).get("message_id")
+        if (
+            reply
+            and media
+            and (
+                m.get("audio")
+                or m.get("voice")
+                or media.get("mime_type", "").startswith("audio/")
+            )
+        ):
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='clips'"
+            ).fetchone():
+                return False
+            source = db.execute(
+                "SELECT id,status FROM clips WHERE msg=? AND status in ('review','approved','rendered')",
+                (reply,),
+            ).fetchone()
+            if source:
+                key, status = source
+                if row and row[5] == m["message_id"]:
+                    return True
+                if (
+                    row
+                    and row[3] in ("queued", "working", "sending")
+                    and now - row[4] < 1200
+                ):
+                    return tell("Предыдущий монтаж ещё идёт. Дождись превью.")
+                if media.get("file_size", 0) > 20000000:
+                    return tell("Пришли озвучку до 20 МБ.")
+                if not (Path("mlbb-cache/guides") / (key + ".media")).is_file():
+                    return tell(
+                        "Этот исходник уже недоступен. Выбери свежий сценарий в /guides."
+                    )
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE clips SET status='approved' WHERE id=?", (key,))
+                db.execute(
+                    "INSERT OR REPLACE INTO voice_edits VALUES(?,?,?,NULL,'queued',?,?)",
+                    (owner, key, media["file_id"], now, m["message_id"]),
+                )
+                db.commit()
+                return tell(
+                    "Озвучка привязана к сценарию. Собираю видео из исходного матча."
+                )
         if q:
             api("answerCallbackQuery", json=dict(callback_query_id=q["id"]))
             cmd = "/" + data[4:]
@@ -411,6 +455,11 @@ def process(db, api, owner):
                 stage = "video"
                 movie = fetch(api, video, root / "video") if video else None
                 src, spans = plan(db, mode, movie, n)
+                if not spans and len(mode) == 11 and not video:
+                    return ask(
+                        "voice",
+                        "Не удалось взять фрагмент нужной длины. Попробуй более короткую озвучку.",
+                    )
                 if not spans:
                     return ask(
                         "video",
@@ -433,9 +482,18 @@ def process(db, api, owner):
                         ),
                         files=dict(video=("guide.mp4", f, "video/mp4")),
                     )
-                change("done", msg["message_id"])
+                if change("done", msg["message_id"]) and len(mode) == 11:
+                    jobs.execute(
+                        "UPDATE clips SET status='rendered' WHERE id=? AND status='approved'",
+                        (mode,),
+                    )
         except Exception as exc:
             logging.warning("Private edit %s %s", stage, type(exc).__name__)
+            if stage == "video" and len(mode) == 11 and not video:
+                return ask(
+                    "failed",
+                    "Ошибка монтажа. Для повтора ответь голосом на тот же сценарий.",
+                )
             if stage == "sending":
                 return True
             return ask(
