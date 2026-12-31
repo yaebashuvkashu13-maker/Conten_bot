@@ -44,37 +44,10 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- env PYTHONPATH=/opt/metro-bot/app/scripts /opt/metro-bot/venv/bin/python -B -' <<'PY'
-          import mlbb_guides as g,subprocess
-          def hud(src,sec):
-              import numpy as np
-              raw=subprocess.check_output(['ffmpeg','-nostdin','-v','error','-ss',str(max(0,sec-2)),
-                  '-threads','2','-i',str(src),'-an','-vf','fps=1/2,scale=640:360',
-                  '-frames:v','6','-pix_fmt','rgb24','-f','rawvideo','-'],timeout=35)
-              frames=np.frombuffer(raw,np.uint8).reshape(-1,360,640,3)
-              valid=moving=0
-              prev=None
-              for frame in frames:
-                  r,g,b=frame.astype(np.int16).transpose(2,0,1)
-                  red=(r>135)&(r>g+55)&(r>b+40)
-                  blue=(b>130)&(b>r+55)&(g>75)
-                  green=(g>125)&(g>r+25)&(g>b+35)
-                  bar=green[60:250,140:500].astype(int).cumsum(axis=1)
-                  hero=(bar[:,24:]-bar[:,:-24]).max()>=16
-                  mini=red[:128,:130].sum()>24 and blue[:128,:130].sum()>50
-                  buttons=blue[210:,430:].sum()>110
-                  valid+=int(hero and mini and buttons)
-                  region=g[75:260,140:500]
-                  if prev is not None and (np.abs(prev-region)>22).mean()>.14:moving+=1
-                  prev=region
-              return valid,moving
-          
-          db=g.connect()
-          def test(src,sec):
-              print('Probe hud',sec,hud(src,sec))
-              return False
-          g.gameplay=test
-          for k, in db.execute("select id from clips where id in (select clip from guide_minutes) and id not in (select id from supplied)"):
-              g.tactical(db,k,'',g.cache.GUIDES/(k+'.media'))
-          print("Probe draft",db.execute("select count(*) from clips where status='review' and msg is not null and (instr(draft,'Источник темы') or instr(draft,'Перевод фрагмента'))").fetchone())
+          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- python3 -' <<'PY'
+          import sqlite3,json,pathlib
+          db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
+          for state,v,k,status,d in db.execute("select state,voice,mode,status,draft from voice_edits join clips on mode=id"):
+              print('Probe',state,status,len(json.loads(v)['files']) if v.startswith('{') else 0,(pathlib.Path("mlbb-cache/guides")/(k+".media")).exists(),'Черепаха' in d)
           PY
+          remote 'journalctl -u metro --since "60 minutes ago" --no-pager | grep -oE "(Voice comparison |Private edit voice )[A-Za-z]+" | tail -4 || true'
