@@ -96,10 +96,10 @@ jobs:
                   script=obj.get('script','').strip()
                   problem=obj.get('problem','').strip()
                   print('Guide check',bool(obj),len(script.split()),type(i).__name__)
-                  if not (type(i)==int and 0<=i<len(parts) and 30<=len(script.split())<=100 and len(g.re.findall('[а-яё]',script,g.re.I))>=80 and problem and not g.AD.search(problem+script)):raise ValueError()
+                  if not (type(i)==int and 0<=i<len(parts) and 22<=len(script.split())<=100 and len(g.re.findall('[а-яё]',script,g.re.I))>=80 and problem and not g.AD.search(problem+script)):raise ValueError()
                   sec,quote=parts[i]
                   if len(quote)<8:raise ValueError()
-                  body=f'Черновик для озвучки · проверь совет по источнику\n\n{problem[:170]}\n\n{script[:1600]}\n\n@{author} · {sec//60}:{sec%60:02}\nhttps://youtu.be/{key}?t={sec}\n«{quote[:260]}»'
+                  body=f'Короткий черновик для озвучки · проверь совет по источнику\n\n{problem[:170]}\n\n{script[:1600]}\n\n@{author} · {sec//60}:{sec%60:02}\nhttps://youtu.be/{key}?t={sec}\n«{quote[:260]}»'
               day=g.dt.datetime.now(g.ideas.MSK).date().isoformat()
               if not db.execute("update clips set draft=?,day=?,status='sending' where id=? and status in ('new','retry','no_evidence') and exists(select 1 from supplied where id=? and fid=?) and (select count(*) from clips where day=?)<?",(body,day,key,key,fid,day,g.LIMIT)).rowcount:return
               keys=[dict(text=t,callback_data='guide:'+a+':'+key) for a,t in [('yes','✅ В работу'),('no','❌ Пропустить')]]
