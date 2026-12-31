@@ -34,3 +34,27 @@ class Manual(unittest.TestCase):
             g.manual_step(self.api,1)
         self.assertFalse(g.manual_pending())
         self.assertIn('без сценария',self.api.call_args.kwargs['json']['text'])
+
+    @patch.object(g,'gameplay',return_value=True)
+    @patch.object(g,'ask',return_value={})
+    def test_cached_editorial(self,ask,game):
+        with closing(g.connect()) as db:
+            db.execute("UPDATE guide_minutes SET lines=?",('[ [64,"We invade their blue buff with the team"] ]',))
+            g.request_now(db)
+        with patch.object(g.subprocess,'check_output',side_effect=AssertionError):
+            g.manual_step(self.api,1)
+        card=self.api.call_args.kwargs['json']
+        self.assertIn('Источник темы',card['text'])
+        self.assertIn('?t=64',card['text'])
+        self.assertIn('cut:multi:',str(card['reply_markup']))
+        self.assertFalse(g.manual_pending())
+
+    @patch.object(g,'gameplay',return_value=False)
+    def test_no_game(self,game):
+        with closing(g.connect()) as db:
+            db.execute("UPDATE guide_minutes SET lines=?",('[ [64,"We invade their blue buff with the team"] ]',))
+            self.assertIsNone(g.tactical(db,'abcdefghijk','author','video'))
+            game.assert_called_once()
+            db.execute("UPDATE guide_minutes SET prob=0.3")
+            self.assertIsNone(g.tactical(db,'abcdefghijk','author','video'))
+            game.assert_called_once()

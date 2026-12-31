@@ -459,7 +459,7 @@ def process(db, api, owner):
                     draft = jobs.execute(
                         "SELECT draft FROM clips WHERE id=?", (mode,)
                     ).fetchone()[0]
-                    script = draft.partition("\n\n")[2].partition("\n\nПеревод фрагмента")[0]
+                    script = draft.partition("\n\n")[2].partition("\n\nПеревод фрагмента")[0].partition("\n\nИсточник темы")[0]
                     try:
                         audio, used = mlbb_takes.mix(
                             json.loads(voice), script, api, fetch, root
