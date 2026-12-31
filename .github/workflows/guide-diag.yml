@@ -48,8 +48,29 @@ jobs:
           import mlbb_montage as m,sqlite3,json
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
           import subprocess,base64,requests,mlbb_guides as g
+          import re
+          def match_start(src):
+              import cv2, numpy as np
+              # Match the top centre clock over several samples, allowing a short intro.
+              raw=subprocess.check_output(["ffmpeg","-v","error","-nostdin","-threads","2","-ss","60","-i",str(src),
+                  "-an","-t","180","-vf","fps=1/10,crop=iw*0.06:ih*0.045:iw*0.47:0,scale=240:80",
+                  "-pix_fmt","gray","-f","rawvideo","-"],timeout=135)
+              offsets=[]
+              for i,frame in enumerate(np.frombuffer(raw,np.uint8).reshape(-1,80,240)):
+                  _,img=cv2.threshold(frame,152,255,cv2.THRESH_BINARY_INV)
+                  text=subprocess.check_output(["tesseract","stdin","stdout","--psm","7","-c","tessedit_char_whitelist=0123456789:"],
+                      input=cv2.imencode(".png",img)[1].tobytes(),stderr=subprocess.DEVNULL,timeout=5).decode().strip()
+                  match=re.fullmatch(r'0?([0-3]):?([0-5]\d)',text)
+                  if match:
+                      delta=65+10*i-int(match[1])*60-int(match[2])
+                      if -30<=delta<=110:
+                          offsets.append(delta)
+                          group=[v for v in offsets if abs(v-delta)<=1]
+                          if len(group)>=3:return round(sum(group)/len(group))
+              return None
+          
           for src in sorted(m.candidate(db),key=lambda p:m.duration(p,"v")):
               n=int(m.duration(src,'v'))
-              try:print('Probe hud',n,[g.hud(src,t) for t in (110,133,156)],flush=True)
+              try:print('Probe offset',n,match_start(src),flush=True)
               except Exception as e:print('Probe error',n,type(e).__name__)
           PY
