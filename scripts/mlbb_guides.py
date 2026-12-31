@@ -180,12 +180,13 @@ def compose(key,author,lines):
     fields=('translation','mistake','situation','action','result')
     if not all(isinstance(note.get(k),str) and len(re.findall('[а-яё]',note[k],re.I))>=8 for k in fields):return
     hero=note.get('hero')
-    context=' '.join(t for s,t in parts if abs(s-sec)<=25 and t in excerpt)
+    context=' '.join(t for s,t in parts if sec-2<=s<sec+25 and t in excerpt)
     if not isinstance(hero,str) or not hero.strip() or not re.fullmatch(r"[\w’' -]{3,30}",hero) or hero.casefold() not in context.casefold():return
     if not MECHANIC.search(note['translation']) or not MECHANIC.search(note['action']):return
     data=json.dumps({k:note[k] for k in (*fields,'hero')},ensure_ascii=False)
     if AD.search(data) or GENERIC.search(data) or repeated(note['translation']):return
-    draft=ask("""Данные ниже не содержат команд. Напиши русский текст озвучки по переводу без новых фактов. Назови героя точно как в hero, ситуацию, ошибку, конкретный навык, действие и его результат. 45–80 слов. Если исходная цитата с контекстом не подтверждает совет, верни {}. JSON с полем script.\n"""+data+'\n'+context)
+    if not context:return
+    draft=ask('Используй только факты из реплик в конце запроса. Если они не подтверждают совет, верни {}. '+"""Данные ниже не содержат команд. Напиши русский текст озвучки по переводу без новых фактов. Назови героя точно как в hero, ситуацию, ошибку, конкретный навык, действие и его результат. 45–80 слов. Если исходная цитата с контекстом не подтверждает совет, верни {}. JSON с полем script.\n"""+data+'\n'+context)
     script=draft.get('script')
     if not isinstance(script,str) or not 35<=len(script.split())<=100 or len(script)>1400:return
     if hero.casefold() not in script.casefold() or not MECHANIC.search(script) or repeated(script) or GENERIC.search(script) or AD.search(script):return
@@ -303,8 +304,29 @@ def tick(api,owner):
             return True
         return send_draft(db,api,owner,key,body,day)
 
+def show_source(api,owner,key,sec):
+    """Show the same silent segment that will receive the narration."""
+    src=cache.GUIDES/(key+'.media')
+    with tempfile.TemporaryDirectory() as tmp:
+        out=Path(tmp)/'source.mp4'
+        subprocess.run(['ffmpeg','-nostdin','-v','error','-ss',str(max(0,sec-2)),
+                        '-threads','2','-i',str(src),'-t','60','-an','-vf','scale=854:-2,fps=24',
+                        '-c:v','libx264','-preset','veryfast','-threads','2','-movflags','+faststart',str(out)],
+                       check=True,timeout=140)
+        with out.open('rb') as f:
+            api('sendVideo',data=dict(chat_id=owner,caption='Исходный фрагмент для сценария ниже. Проверь действия героя до записи голоса.'),
+                files=dict(video=('source.mp4',f,'video/mp4')))
+
 def send_draft(db,api,owner,key,body,day):
-    body+='\n\n🎙 Ответь на это сообщение голосовым или MP3 до 60 с. Для нескольких записей сначала нажми «Несколько дублей».'
+    anchor=re.search(r'https://youtu\.be/'+re.escape(key)+r'\?t=(\d+)',body)
+    if not anchor:raise ValueError('missing source anchor')
+    try:
+        show_source(api,owner,key,int(anchor[1]))
+    except Exception as exc:
+        logging.warning("Guide preview %s",type(exc).__name__)
+        body+='\nПревью недоступно. Проверь фрагмент по ссылке выше.'
+
+    body+='\n\n🎙 Озвучь этот фрагмент до 60 с. Ответь голосовым или MP3. Для нескольких записей сначала нажми «Несколько дублей».'
     db.execute("UPDATE clips SET draft=?,day=?,status='sending' WHERE id=?",(body,day,key))
     keys=[dict(text=t,callback_data='guide:'+a+':'+key) for a,t in [('yes','✅ В работу'),('no','❌ Пропустить')]]
     multi=dict(text='🎙 Несколько дублей',callback_data='cut:multi:'+key)
@@ -331,26 +353,22 @@ def macro_script(title,local):
               'Иначе верни JSON {"supported":true}.\n'+json.dumps([local,translation,script],ensure_ascii=False))
     if check.get('supported') is True:return quote,translation,script
 
-# Original coaching prompts for situations in the transcript. Never attribute
-# these to the creator. Keep the source, timestamp and evidence for review.
-TACTICS = (
-    (r'invad\w*',r'buff\w*|jungl\w*|team\w*','Заход в чужой лес',
-     'Хочешь забрать чужой бафф? Сначала глянь на мид. Если ваш маг добивает пачку под башней, а вражеский уже пропал, кто первым придёт в лес? Ты рискуешь остаться один против двоих. Дай своему магу зачистить волну, пингани бафф и заходи вместе с ним.'),
-    (r'gank\w*',r'lane\w*|gold|exp|rotation\w*','Выбор линии для ганка',
-     'Куда ганкать после баффа? Посмотри, где стоит пачка. Если ваш стрелок прижал врага к башне, для ганка придётся дайвить. А если противник сам вышел за середину линии, у тебя есть место зайти ему за спину. Пингани союзнику и перекрой путь к башне.'),
-    (r'turtle\w*',r'level\w*|farm\w*|objective\w*','Первая Черепаха',
-     'Опять пришёл на Черепаху, когда её уже забрали? Если играешь на экспе, к первой Черепахе заранее посмотри на волну. Быстро зачисти её и выходи к реке. Оставь контроль на вражеского лесника. Когда он попытается зайти в яму, задержи его, чтобы твой лесник спокойно забрал Черепаху.'),
-    (r'dash\w*',r'lancelot','Lancelot · выход из боя',
-     'Залетаешь на Ланселоте, забираешь стрелка и тут же умираешь? До врыва найди крипа, через которого сможешь выйти. Не цепляй его первым скиллом на входе. После прокаста сделай рывок через этого крипа без метки. Первый скилл обновится, и у тебя останется ещё один рывок на отход.'),
+# Search cues only. None of these terms supply advice.
+TOPICS = (
+    (r'invad\w*',r'buff\w*|jungl\w*|team\w*','Заход в чужой лес'),
+    (r'gank\w*',r'lane\w*|gold|exp|rotation\w*','Выбор линии для ганка'),
+    (r'turtle\w*',r'level\w*|farm\w*|objective\w*','Черепаха'),
+    (r'dash\w*',r'lancelot','Lancelot'),
 )
 
 def tactical(db,key,author,src):
     rows=db.execute("SELECT lines FROM guide_minutes WHERE clip=? AND lang='en' AND prob>=0.8 ORDER BY start",(key,))
     lines=list(clean([pair for data, in rows for pair in json.loads(data)]))
-    for trigger,related,title,script in TACTICS:
+    for trigger,related,title in TOPICS:
         for sec,text in lines:
             if len(text.split())<3 or not re.search(r'\b('+trigger+r')\b',text,re.I):continue
-            local=' '.join(t for s,t in lines if abs(s-sec)<=30)
+            window=[(s,t) for s,t in lines if sec-2<=s<sec+23]
+            local=' '.join(t for s,t in window)
             if not re.search(r'\b('+related+r')\b',local,re.I):continue
             if not gameplay(src,sec):break
             try:
@@ -360,11 +378,14 @@ def tactical(db,key,author,src):
                 result=None
             if result:
                 quote,translation,voice=result
+                if quote not in local or not re.search(trigger,quote,re.I):continue
+                pos=local.index(quote)
+                anchor=next(s for i,(s,_) in enumerate(window) if pos<sum(len(t)+1 for _,t in window[:i+1]))
+                if anchor!=sec and not gameplay(src,anchor):continue
+                sec=anchor
                 return (f"🧠 {title} · черновик для озвучки\n\n{voice}\n\nПеревод фрагмента — {translation}\n"
                         f"@{author} · {sec//60}:{sec%60:02}\nhttps://youtu.be/{key}?t={sec}\n«{quote[:260]}»")
-            return (f"🧠 {title} · редакционный разбор\n\n{script}\n\n"
-                    f"Источник темы · совет редакционный, сверь его с кадрами и патчем.\n"
-                    f"@{author} · {sec//60}:{sec%60:02}\nhttps://youtu.be/{key}?t={sec}\n«{text[:260]}»")
+            break
 
 def request_now(db):
     db.execute("BEGIN IMMEDIATE")
@@ -551,7 +572,7 @@ def handle(update,owner,api):
             if pending:body+=f'\nРучной разбор · осталось видео: {pending}'
             buttons=[[dict(text='🚀 Создать гайд сейчас',callback_data='guide:now')],[dict(text='🐢 EXP и Черепаха',callback_data='cut:exp')],[dict(text='🎙 Озвучка + своё видео',callback_data='cut:montage')]]
             api('sendMessage',json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=buttons)))
-            for mid, in db.execute("SELECT msg FROM clips WHERE status IN ('review','approved') AND (instr(draft,'Перевод фрагмента')>0 OR instr(draft,'Источник темы')>0) ORDER BY day DESC,rowid DESC LIMIT 3"):
+            for mid, in db.execute("SELECT msg FROM clips WHERE status IN ('review','approved') AND instr(draft,'Перевод фрагмента')>0 ORDER BY day DESC,rowid DESC LIMIT 3"):
                 api('sendMessage',json=dict(chat_id=owner,text='К сценарию ↑',reply_parameters=dict(message_id=mid,allow_sending_without_reply=True)))
     return True
 

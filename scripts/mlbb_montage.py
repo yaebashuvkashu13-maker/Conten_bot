@@ -296,66 +296,6 @@ def locate(src):
         return [95 + 10 * (x - 1) for x in seq]
 
 
-def match_start(src):
-    import cv2, numpy as np
-    offsets=[]
-    for sec in (110,125,140):
-        raw=subprocess.check_output(["ffmpeg","-v","error","-nostdin","-threads","2","-ss",str(sec),"-i",str(src),
-            "-an","-frames:v","1","-vf","crop=iw*0.08:ih*0.06:iw*0.46:0,scale=400:168",
-            "-pix_fmt","gray","-f","rawvideo","-"],timeout=30)
-        frame=np.frombuffer(raw,np.uint8).reshape(168,400)
-        for width,top,bot,threshold in ((95,6,104,155),(115,0,124,170),(85,0,90,120),(102,0,118,120)):
-            _,img=cv2.threshold(frame[top:bot,200-width:200+width],threshold,255,cv2.THRESH_BINARY_INV)
-            text=subprocess.check_output(["tesseract","stdin","stdout","--psm","7","-c","tessedit_char_whitelist=0123456789:"],
-                input=cv2.imencode(".png",img)[1].tobytes(),stderr=subprocess.DEVNULL,timeout=5).decode().strip()
-            match=re.fullmatch(r'0?([0-3]):?([0-5]\d)',text)
-            if match:
-                delta=sec-int(match[1])*60-int(match[2])
-                if -30<=delta<=90:
-                    if any(abs(d-delta)<=1 for d in offsets):return delta
-                    offsets.append(delta)
-                    break
-    return None
-
-def needs_fighter(draft):
-    text = draft.split("https://", 1)[0].casefold()
-    return bool(re.search(r"\b(?:эксп\w*|экс[еп]?е|exp|бойц\w*|лини\w* опыта)\b",text)
-                and "черепах" in text)
-
-
-def fighter_shots(db,length):
-    from mlbb_guides import hud
-    fallback = None
-    def role(src):
-        return db.execute("SELECT name FROM ml_heroes WHERE id=?",(src.stem,)).fetchone()[0]
-    def rank(src):
-        return (role(src) not in {"Minsitthar","Arlott","Terizla","Yu Zhong","X.Borg","Ruby","Dyrroth"},
-                abs(duration(src,"v")-800))
-    for src in sorted(candidate(db),key=rank)[:5]:
-        try:
-            end=duration(src,"v")
-            if not 200 <= end <= 2400:
-                continue
-            try:
-                offset=match_start(src)
-            except (OSError,ValueError,subprocess.SubprocessError):
-                offset=None
-            start=(offset or 0)+110
-            if start+length>end:
-                continue
-            hits,motion=hud(src,start)
-            if hits<5 or motion<3:
-                continue
-            result=(src,[(start,length)],role(src),offset is not None)
-            if offset is not None:
-                return result
-            if not fallback:
-                fallback=result
-        except (OSError,ValueError,subprocess.SubprocessError) as exc:
-            logging.warning("EXP footage %s",type(exc).__name__)
-    return fallback or (None,[],"",False)
-
-
 def plan(db, mode, video, length):
     if video:
         return video, [(0, length)] if duration(video, "v") >= length else []
@@ -390,12 +330,13 @@ def plan(db, mode, video, length):
             row = guides.execute(
                 "SELECT draft FROM clips WHERE id=? AND status='approved'", (mode,)
             ).fetchone()
-        match = row and re.search(r"\?t=(\d+)", row[0] or "")
+        match = row and re.search(r"https://youtu\.be/"+re.escape(mode)+r"\?t=(\d+)", row[0] or "")
         src = Path("mlbb-cache/guides") / (mode + ".media")
         if match and src.exists():
             end = duration(src, "v")
-            if end >= length and int(match[1]) < end:
-                return src, [(max(0, min(end - length, int(match[1]) - 2)), length)]
+            start=max(0,int(match[1])-2)
+            if length<=60 and start+length<=end and int(match[1])<end:
+                return src, [(start,length)]
     return None, []
 
 
@@ -537,17 +478,11 @@ def process(db, api, owner):
                     return ask("voice", "Пришли озвучку от 2 до 60 секунд.")
                 stage = "video"
                 movie = fetch(api, video, root / "video") if video else None
-                info = ""
-                card = jobs.execute("SELECT draft FROM clips WHERE id=?",(mode,)).fetchone() if len(mode)==11 else None
-                if not movie and card and needs_fighter(card[0] or ""):
-                    src, spans, hero, timed = fighter_shots(db,n)
-                    if not spans:
-                        return ask("video", "Нет подходящего фрагмента с бойцом. Озвучка сохранена. Пришли геймплей с EXP.")
-                    info = f"\nБоец по данным источника — {hero}. " + (
-                        "Старт по таймеру матча 1:50." if timed else "Время выхода к Черепахе не подтверждено.")
-                    logging.info("Fighter preview selected, timer=%s",timed)
-                else:
-                    src, spans = plan(db, mode, movie, n)
+                if len(mode)==11 and not movie:
+                    card=jobs.execute("SELECT draft FROM clips WHERE id=?",(mode,)).fetchone()
+                    if card and 'Источник темы' in (card[0] or ''):
+                        return ask("failed","Старый шаблонный сценарий не привязан к сцене. Запроси новый через /guide_now.")
+                src, spans = plan(db, mode, movie, n)
                 if not spans and len(mode) == 11 and not video:
                     return ask(
                         "voice",
@@ -570,7 +505,7 @@ def process(db, api, owner):
                         data=dict(
                             chat_id=owner,
                             supports_streaming="true",
-                            caption="Превью · проверь совпадение речи и кадров. Без публикации." + info
+                            caption="Превью · проверь совпадение речи и кадров. Без публикации."
                             + (
                                 "\nОзвучка из дублей по порядку — " + used
                                 if used

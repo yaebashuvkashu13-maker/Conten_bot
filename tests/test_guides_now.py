@@ -22,7 +22,7 @@ class Manual(unittest.TestCase):
         for _ in range(2):self.assertTrue(g.handle(self.update,1,self.api))
         self.assertTrue(g.manual_pending())
         self.assertIn('уже',self.api.call_args.kwargs['json']['text'])
-        with patch.object(g.subprocess,'check_output',return_value='["cached",0,null]'),patch.object(g,'compose',return_value='url?t=1'),patch.object(g,'gameplay',return_value=True):
+        with patch.object(g.subprocess,'check_output',return_value='["cached",0,null]'),patch.object(g,'compose',return_value='https://youtu.be/abcdefghijk?t=1'),patch.object(g,'gameplay',return_value=True):
             for _ in range(2):self.assertTrue(g.manual_step(self.api,1))
         self.assertFalse(g.manual_pending())
         with closing(g.connect()) as db:
@@ -37,17 +37,14 @@ class Manual(unittest.TestCase):
 
     @patch.object(g,'gameplay',return_value=True)
     @patch.object(g,'ask',return_value={})
-    def test_cached_editorial(self,ask,game):
+    def test_no_editorial_fallback(self,ask,game):
         with closing(g.connect()) as db:
             db.execute("UPDATE guide_minutes SET lines=?",('[ [64,"We invade their blue buff with the team"] ]',))
-            g.request_now(db)
-        with patch.object(g.subprocess,'check_output',side_effect=AssertionError):
-            g.manual_step(self.api,1)
-        card=self.api.call_args.kwargs['json']
-        self.assertIn('Источник темы',card['text'])
-        self.assertIn('?t=64',card['text'])
-        self.assertIn('cut:multi:',str(card['reply_markup']))
-        self.assertFalse(g.manual_pending())
+            self.assertIsNone(g.tactical(db,'abcdefghijk','author','video'))
+            with patch.object(g,'macro_script',return_value=('We invade their blue buff with the team','перевод','озвучка')):
+                body=g.tactical(db,'abcdefghijk','author','video')
+                self.assertIn('?t=64',body)
+                self.assertNotIn('Источник темы',body)
 
     @patch.object(g,'gameplay',return_value=False)
     def test_no_game(self,game):
@@ -69,3 +66,12 @@ class Manual(unittest.TestCase):
         with patch.object(g,'hud',return_value=(0,5)):
             self.assertFalse(g.gameplay('clip',45))
         visual.assert_called_once()
+
+    def test_preview_before_card(self):
+        def encode(cmd, **kwargs):
+            self.assertEqual(cmd[cmd.index('-ss')+1],'62')
+            self.assertTrue(str(cmd[cmd.index('-i')+1]).endswith('abcdefghijk.media'))
+            g.Path(cmd[-1]).write_bytes(b'preview')
+        with closing(g.connect()) as db, patch.object(g.subprocess,'run',side_effect=encode):
+            g.send_draft(db,self.api,1,'abcdefghijk','https://youtu.be/abcdefghijk?t=64','today')
+        self.assertEqual([x.args[0] for x in self.api.call_args_list],['sendVideo','sendMessage'])
