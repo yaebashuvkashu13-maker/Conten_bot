@@ -70,7 +70,7 @@ jobs:
               import sys,json
               m=WhisperModel('small',device='cpu',compute_type='int8',cpu_threads=2,download_root='/opt/metro-bot/speech-v1/models',local_files_only=True)
               print(json.dumps([[int(t.start),t.text] for t in m.transcribe(sys.argv[1],beam_size=1,vad_filter=True,condition_on_previous_text=False)[0]]))"""
-                  data=json.loads(subprocess.check_output(['/opt/metro-bot/speech-v1/env/bin/python','-c',code,wav],timeout=800))
+                  data=json.loads(subprocess.check_output(['/opt/metro-bot/speech-v1/env/bin/python','-c',code.replace('\n    ','\n'),wav],timeout=800))
                   if data:save.write_text(json.dumps(data))
                   return data
               g.transcribe=speech
