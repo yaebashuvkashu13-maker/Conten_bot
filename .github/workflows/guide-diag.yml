@@ -1,0 +1,56 @@
+name: Check guide worker
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/guide-diag.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 9e3b0a5bab65fde88b9b5bfd370d2662ddad1f24
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: fe2c677e08b97d0b3c06923f51c4b0be29e69ba8
+          path: base
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote 'cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)" && runuser -u metro-bot -- python3 -' <<'PY'
+          import sqlite3,json,re
+          db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
+          for idx,(title,status,k) in enumerate(db.execute("select title,status,id from clips where id in (select clip from guide_minutes) and id not in (select id from supplied)")):
+              def tags(t):
+                  return [w for w in "lancelot hirara ling rotation lane bush minion farm push clear tower turtle team buff jungle gank exp level gold invade objective enemy map skill dash ult damage retri build combo emblem wall mana energy cooldown fight shield".split() if w in t.lower()]
+              print('Probe source',idx,status,tags(title))
+              for t,l,p,x in db.execute('select start,lang,prob,lines from guide_minutes where clip=?',(k,)):
+                  print('Probe',t,l if l in ('en','id','hi','ru','tl') else 'other',round(p,2),len(x),tags(x))
+          PY
