@@ -205,6 +205,8 @@ def run_stage(role, db, bot, normal):
         if role=="analysis":
             import mlbb_trim, os
             if mlbb_trim.process(db,bot,int(os.environ["OWNER_ID"])):return 1,"ручной монтаж"
+            import mlbb_montage
+            if mlbb_montage.process(db,bot.api,int(os.environ["OWNER_ID"])):return 1,"монтаж гайда"
             import mlbb_translate
             if mlbb_translate.process(db,bot,int(os.environ["OWNER_ID"])):return 1,"перевод видео"
         if role=="analysis" and ready.count(db,"recut"):

@@ -322,7 +322,7 @@ def handle(update,owner,api):
             changed=db.execute("UPDATE clips SET status=? WHERE id=? AND msg=? AND status='review'",('approved' if ok else 'rejected',match[2],msg['message_id'])).rowcount
             if changed and not ok:db.execute('INSERT OR REPLACE INTO guide_rejections VALUES(?,?)',(match[2],time.time()))
             api('answerCallbackQuery',json=dict(callback_query_id=q['id'],text=('Сохранено для озвучки' if ok else 'Пропущено') if changed else 'Уже обработано'))
-            if changed:api('editMessageReplyMarkup',json=dict(chat_id=owner,message_id=msg['message_id'],reply_markup=dict(inline_keyboard=[])))
+            if changed:api('editMessageReplyMarkup',json=dict(chat_id=owner,message_id=msg['message_id'],reply_markup=dict(inline_keyboard=[[dict(text='🎙 Записать озвучку',callback_data='cut:'+match[2])]] if ok else [])))
         else:
             counts=dict(db.execute("SELECT status,count(*) FROM clips GROUP BY status"))
             good=db.execute("SELECT count(*) FROM feeds WHERE status='ok'").fetchone()[0]
@@ -332,7 +332,8 @@ def handle(update,owner,api):
             links=db.execute("SELECT id,title FROM clips WHERE status IN ('new','retry') ORDER BY priority DESC,attempts DESC,rowid LIMIT 3").fetchall()
             if links:
                 body+='\n\nКандидаты. Отправь ссылку и MP3 до 20 МБ отдельно. Можно ответить ссылкой на своё аудио.\n'+'\n'.join(f'{title[:85]}\n/guide https://youtu.be/{key}' for key,title in links)
-            api('sendMessage',json=dict(chat_id=owner,text=body,disable_web_page_preview=True))
+            buttons=[[dict(text='🐢 EXP и Черепаха',callback_data='cut:exp')],[dict(text='🎙 Озвучка + своё видео',callback_data='cut:montage')]]
+            api('sendMessage',json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=buttons)))
             for mid, in db.execute("SELECT msg FROM clips WHERE status IN ('review','approved') ORDER BY day DESC,rowid DESC LIMIT 3"):
                 api('sendMessage',json=dict(chat_id=owner,text='К сценарию ↑',reply_parameters=dict(message_id=mid,allow_sending_without_reply=True)))
     return True

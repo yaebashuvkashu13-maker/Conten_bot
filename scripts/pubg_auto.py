@@ -191,6 +191,12 @@ def poll(owner):
                 guard.pulse()
                 msg=update.get("message",{})
                 if pipeline.MLBB and mlbb_traffic.handle(db,api,update,owner,mlbb_news.CONFIG):continue
+                if pipeline.MLBB:
+                    import mlbb_montage
+                    if mlbb_montage.handle(update,owner,api):
+                        with db:
+                            db.execute("UPDATE cursor_state SET offset=?", (update["update_id"]+1,))
+                        continue
                 if pipeline.MLBB and mlbb_translate.handle(db,api,update,owner):continue
                 if (pipeline.MLBB and owner>0 and msg.get("text")=="/vk" and
                         msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id")):
