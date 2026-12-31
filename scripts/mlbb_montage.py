@@ -49,6 +49,10 @@ def handle(u, owner, api):
             api("sendMessage", json=dict(chat_id=owner, text=text))
             return True
 
+        import mlbb_takes
+
+        if mlbb_takes.handle(db, row, q, m, owner, api, now, media):
+            return True
         reply = m.get("reply_to_message", {}).get("message_id")
         if (
             reply
@@ -448,7 +452,26 @@ def process(db, api, owner):
                 return ask("failed", "Недостаточно места для монтажа.")
             with tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
-                audio = fetch(api, voice, root / "voice")
+                used = ""
+                if voice.startswith("{"):
+                    import mlbb_takes
+
+                    draft = jobs.execute(
+                        "SELECT draft FROM clips WHERE id=?", (mode,)
+                    ).fetchone()[0]
+                    script = draft.partition("\n\n")[2].partition("\n\nПеревод фрагмента")[0]
+                    try:
+                        audio, used = mlbb_takes.mix(
+                            json.loads(voice), script, api, fetch, root
+                        )
+                    except Exception as exc:
+                        logging.warning("Voice comparison %s", type(exc).__name__)
+                        return ask(
+                            "failed",
+                            "Не удалось сопоставить дубли с текстом. Ответь на сценарий одной записью или начни сбор заново.",
+                        )
+                else:
+                    audio = fetch(api, voice, root / "voice")
                 n = duration(audio, "a")
                 if not 2 <= n <= 60:
                     return ask("voice", "Пришли озвучку от 2 до 60 секунд.")
@@ -477,7 +500,12 @@ def process(db, api, owner):
                         data=dict(
                             chat_id=owner,
                             supports_streaming="true",
-                            caption="Превью · проверь совпадение речи и кадров. Без публикации.",
+                            caption="Превью · проверь совпадение речи и кадров. Без публикации."
+                            + (
+                                "\nОзвучка из дублей по порядку — " + used
+                                if used
+                                else ""
+                            ),
                             reply_markup=json.dumps(dict(inline_keyboard=keys)),
                         ),
                         files=dict(video=("guide.mp4", f, "video/mp4")),

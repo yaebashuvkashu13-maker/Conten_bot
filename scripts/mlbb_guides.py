@@ -256,14 +256,15 @@ def tick(api,owner):
             if not anchor or not gameplay(src,int(anchor[1])):
                 db.execute("UPDATE clips SET status='no_evidence' WHERE id=?",(key,))
                 return True
-            body+='\n\n🎙 Ответь на это сообщение голосовым или MP3 до 60 с. Бот вернёт видео в этот чат.'
+            body+='\n\n🎙 Ответь на это сообщение голосовым или MP3 до 60 с. Для нескольких записей сначала нажми «Несколько дублей».'
 
         if not body:
             db.execute("UPDATE clips SET status=? WHERE id=?",('skip' if kind=='ineligible' else 'no_evidence',key))
             return True
         db.execute("UPDATE clips SET draft=?,day=?,status='sending' WHERE id=?",(body,day,key))
         keys=[dict(text=t,callback_data='guide:'+a+':'+key) for a,t in [('yes','✅ В работу'),('no','❌ Пропустить')]]
-        result=api("sendMessage",json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=[keys])))
+        multi=dict(text='🎙 Несколько дублей',callback_data='cut:multi:'+key)
+        result=api("sendMessage",json=dict(chat_id=owner,text=body,disable_web_page_preview=True,reply_markup=dict(inline_keyboard=[keys,[multi]])))
         db.execute("UPDATE clips SET msg=?,status='review' WHERE id=?",(result['message_id'],key))
         return True
 
@@ -352,7 +353,7 @@ def handle(update,owner,api):
             changed=db.execute("UPDATE clips SET status=? WHERE id=? AND msg=? AND status='review'",('approved' if ok else 'rejected',match[2],msg['message_id'])).rowcount
             if changed and not ok:db.execute('INSERT OR REPLACE INTO guide_rejections VALUES(?,?)',(match[2],time.time()))
             api('answerCallbackQuery',json=dict(callback_query_id=q['id'],text=('Сохранено для озвучки' if ok else 'Пропущено') if changed else 'Уже обработано'))
-            if changed:api('editMessageReplyMarkup',json=dict(chat_id=owner,message_id=msg['message_id'],reply_markup=dict(inline_keyboard=[[dict(text='🎙 Записать озвучку',callback_data='cut:'+match[2])]] if ok else [])))
+            if changed:api('editMessageReplyMarkup',json=dict(chat_id=owner,message_id=msg['message_id'],reply_markup=dict(inline_keyboard=[[dict(text='🎙 Записать озвучку',callback_data='cut:'+match[2])],[dict(text='🎙 Несколько дублей',callback_data='cut:multi:'+match[2])]] if ok else [])))
         else:
             counts=dict(db.execute("SELECT status,count(*) FROM clips GROUP BY status"))
             good=db.execute("SELECT count(*) FROM feeds WHERE status='ok'").fetchone()[0]
