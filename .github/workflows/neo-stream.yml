@@ -1,0 +1,96 @@
+name: Validate public Neo market data
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/neo-stream.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and check paper service
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ && "$LOGIN" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && -n "$SSHPASS" ]]
+          # Reuse the existing verified pin without republishing connection details.
+          policy=.github/workflows/expectancy.yml
+          echo "839fd9c238b07d3f63bb9602ee73007c2243aca2cf76586ccf7b22aa8512f255  $policy" | sha256sum -c -
+          PIN=$(awk '$1=="PIN:" {print $2; exit}' "$policy")
+          [[ "$PIN" == SHA256:* ]]
+          echo "::add-mask::$PIN"
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Host key mismatch"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/tape.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/tape\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper neo_tape.py neo_market.py arvi-tape.service stats_bot.py test_tape.py test_neo.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          unit=/etc/systemd/system/arvi-tape.service
+          chmod 755 .
+          chmod 644 *.py
+          cmp -s "$app/stats_bot.py" stats_bot.py || echo "55bb1dbcd4f7a6736dd43e9b2cfcfbff82757cdcceb00d40adb8540bf456d207  $app/stats_bot.py"|sha256sum -c -
+          cmp -s "$app/neo_market.py" neo_market.py || echo "a6d6a534713bdfeda934fe77c4f713de8b708f3c2c264547af16885ff14af7d0  $app/neo_market.py"|sha256sum -c -
+          test ! -f "$app/neo_tape.py" || cmp neo_tape.py "$app/neo_tape.py"
+          test ! -f "$unit" || cmp arvi-tape.service "$unit"
+          systemd-analyze verify "$PWD/arvi-tape.service"
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_tape test_neo
+          cp "$app/stats_bot.py" oldstats
+          cp "$app/neo_market.py" oldmarket
+          was=$(systemctl is-active arvi-tape || true)
+          rollback(){
+            trap - ERR
+            if [[ $was != active ]]; then systemctl disable --now arvi-tape || true; fi
+            install -m644 oldmarket "$app/neo_market.py"
+            install -m644 oldstats "$app/stats_bot.py"
+            systemctl restart arvi-stats
+          }
+          trap rollback ERR
+          install -m644 neo_tape.py neo_market.py "$app/"
+          install -m644 arvi-tape.service "$unit"
+          systemctl daemon-reload
+          systemctl enable --now arvi-tape
+          sleep 9
+          systemctl is-active --quiet arvi-tape
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B - <<'PY'
+          import time,stats_bot,neo_tape,json
+          for _ in range(12):
+              if neo_tape.REPORT.exists():
+                  s=json.loads(neo_tape.REPORT.read_text())
+                  if s['connected'] and time.time()-s['updated']<10:
+                      break
+              time.sleep(3)
+          else:
+              raise RuntimeError("waiting for public feed")
+          assert 'обе подписки активны' in stats_bot.render('/tape')
+          assert 'Шаг цены' in stats_bot.render('/limits')
+          print("Probe both public subscriptions verified")
+          PY
+          install -m644 stats_bot.py "$app/stats_bot.py"
+          systemctl restart arvi-stats
+          sleep 8
+          for u in arvi-paper arvi-flow arvi-tape arvi-stats arvi-experiments; do systemctl is-active --quiet "$u"; done
+          echo 'Probe services healthy'
+          UP

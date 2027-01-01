@@ -50,7 +50,7 @@ async def connect_feed(api, token, uid, consume):
         active=set()
         since=time.monotonic()
         while True:
-            msg=json.loads(await asyncio.wait_for(ws.recv(),40))
+            msg=json.loads(await asyncio.wait_for(ws.recv(),150))
             if "error" in msg:
                 raise ValueError("stream error")
             for key,field in (("OrderBook","orderBookSubscriptions"),("Trades","tradeSubscriptions")):

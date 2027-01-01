@@ -1,0 +1,29 @@
+[Unit]
+Description=Neo public trade tape and passive spread study
+After=network-online.target arvi-flow.service
+
+[Service]
+User=arvi-paper
+SupplementaryGroups=arvi-report
+StateDirectory=arvi-tape
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/arvi-tape
+LoadCredential=token:/etc/arvi-paper/token
+ExecStart=/usr/bin/python3 -B -u /opt/arvi-paper/neo_tape.py
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+InaccessiblePaths=-/var/lib/arvi-report -/var/lib/arvi-paper -/var/lib/arvi-level2
+ReadOnlyPaths=/var/lib/arvi-flow
+CapabilityBoundingSet=
+UMask=0027
+MemoryMax=96M
+CPUQuota=10%
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

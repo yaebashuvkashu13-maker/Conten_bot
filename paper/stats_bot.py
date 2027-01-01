@@ -1,6 +1,8 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
 import flow_report
 import experiment_report
+import neo_tape
+TAPE = "📗 Лента сделок"
 import afterexit
 import fills
 import expectancy
@@ -35,7 +37,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (*experiment_report.COMMANDS, *flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (TAPE, "/tape", *experiment_report.COMMANDS, *flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -104,6 +106,8 @@ def snapshot():
 
 def detail_for(text):
     text = text.strip()
+    if text in (TAPE,"/tape"):
+        return "/tape"
     if text in experiment_report.COMMANDS:
         return experiment_report.COMMANDS[text]
     if text in flow_report.COMMANDS:
@@ -122,6 +126,8 @@ def detail_for(text):
 
 
 def render(detail):
+    if detail == "/tape":
+        return neo_tape.report()
     if detail in experiment_report.COMMANDS:
         return experiment_report.read(detail)
     if detail in flow_report.COMMANDS:
@@ -169,7 +175,7 @@ def main():
                         (flow_report.BUTTON, flow_report.LIMIT),
                         (experiment_report.BUTTON, experiment_report.ARCHIVE),
                     )
-                ], resize_keyboard=True, is_persistent=True
+                ] + [[dict(text=TAPE)]], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:
