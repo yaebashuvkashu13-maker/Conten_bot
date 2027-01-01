@@ -33,7 +33,7 @@ class Manual(unittest.TestCase):
         with patch.object(g.subprocess,'check_output',return_value='["cached",0,[]]'),patch.object(g,'compose',return_value=None):
             g.manual_step(self.api,1)
         self.assertFalse(g.manual_pending())
-        self.assertIn('без сценария',self.api.call_args.kwargs['json']['text'])
+        self.assertIn('нет подтверждённого сценария',self.api.call_args.kwargs['json']['text'])
 
     @patch.object(g,'gameplay',return_value=True)
     @patch.object(g,'ask',return_value={})
@@ -110,3 +110,14 @@ class Manual(unittest.TestCase):
             g.manual_step(self.api,1)
         self.assertIn('otherabcdef?t=125',self.api.call_args.kwargs['json']['text'])
         self.assertFalse(g.manual_pending())
+
+    @patch.object(g.requests,'post')
+    def test_require_exact_evidence(self,post):
+        local="You can invade their blue buff with your team once the enemy jungler has gone to the other lane."
+        voice="Пока вражеский лесник на другой линии, можно вместе с командой забрать его синий бафф."
+        def result(evidence, useful):
+            post.return_value.json.return_value={'response':json.dumps(dict(evidence=evidence,useful=useful,voice=voice))}
+            return g.translate_play(local)
+        self.assertIsNone(result("Always go to the turtle first before he arrives",True))
+        self.assertIsNone(result(local,False))
+        self.assertEqual(result(local,True),voice)
