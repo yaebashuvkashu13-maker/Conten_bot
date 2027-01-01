@@ -48,10 +48,11 @@ jobs:
           import mlbb_montage as m,sqlite3,json
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
           import subprocess,base64,requests,mlbb_guides as g
-          db=g.connect()
-          print("Probe candidates",[(len(list(g.windows(db,k))),[s for s,_ in g.windows(db,k)][:5]) for k,a,p in g.cached_candidates(db)])
-          print("Probe counts",db.execute("select reason,count(*) from guide_checks group by reason").fetchall())
-          if not db.execute("select 1 from clips where status='review' and instr(draft,'Перевод фрагмента')>0").fetchone():
-              g.request_now(db)
-          print("Probe pending",db.execute("select count(*),sum(n) from guide_now").fetchone())
+          import time
+          with g.closing(g.connect()) as jobs:
+              print("Probe checks",jobs.execute("select reason,count(*) from guide_checks group by reason").fetchall())
+              print("Probe pending",jobs.execute("select count(*),sum(n) from guide_now").fetchone())
+              print("Probe drafts",jobs.execute("select count(*) from clips where status='review' and instr(draft,'Перевод фрагмента')>0 and msg is not null").fetchone())
+              for role,msg,t in db.execute('select * from activity'):
+                  print('Probe worker',role,int(time.time()-t),msg if msg in ('гайды','смена задач','ручной гайд','дневная пауза') else 'other')
           PY
