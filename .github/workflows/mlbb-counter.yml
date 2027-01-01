@@ -1,0 +1,59 @@
+name: Check MLBB personal streak coverage
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/mlbb-counter.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Measure verification coverage (read only)
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "bash -se" <<'UP'
+          set -eu
+          cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)"
+          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -B - <<'PY'
+
+          import json,sqlite3,collections
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          print("Probe pending", db.execute("SELECT state,count(*) FROM ml_selection WHERE state IN ('review','ready') and uid not in (select uid from ml_shown) group by state").fetchall())
+          c=collections.Counter()
+          for (raw,) in db.execute('select details from ml_evidence order by rowid desc limit 300'):
+              e=json.loads(raw)
+              c['samples']+=1
+              if e.get('state')=='ready': c['passed']+=1
+              for key in ('live','replay'):
+                  a=[v[key] for v in e.get('kda',[]) if v.get(key)]
+                  if a:c[key]+=1
+                  if len(a)>10:c[key+'10']+=1
+                  if len(a)>0.75*len(e.get('kda',[])):c[key+'75pct']+=1
+                  if a and a[-1][0]-a[0][0]>=3:c[key+'gained3']+=1
+          print("Probe samples",dict(c))
+          PY
+          UP
