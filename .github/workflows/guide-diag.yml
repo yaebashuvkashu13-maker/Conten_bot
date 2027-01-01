@@ -56,3 +56,4 @@ jobs:
               for role,msg,t in db.execute('select * from activity'):
                   print('Probe worker',role,int(time.time()-t),msg if msg in ('гайды','смена задач','ручной гайд','дневная пауза') else 'other')
           PY
+          remote 'journalctl -u metro --since "12 minutes ago" --no-pager | grep -oE "(Guide window |Guide preview |Stage analysis failed |Manual guide analysis )[a-zA-Z]+" | tail -6 || true'
