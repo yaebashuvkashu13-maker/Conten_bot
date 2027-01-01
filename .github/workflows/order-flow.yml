@@ -44,23 +44,30 @@ jobs:
           (cd paper && python3 -B -m unittest)
           dir=$(remote 'mktemp -d /opt/arvi-paper/flow.XXXXXXXX')
           [[ "$dir" =~ ^/opt/arvi-paper/flow\.[A-Za-z0-9]+$ ]]
-          tar -cf - -C paper pressure.py flow_eval.py flow_worker.py flow_report.py stats_bot.py arvi-flow.service test_pressure.py | remote "tar xf - -C $dir"
+          tar -cf - -C paper pressure.py flow_eval.py flow_worker.py flow_report.py stats_bot.py arvi-flow.service test_pressure.py venue_status.py arvi-availability.service arvi-availability.timer | remote "tar xf - -C $dir"
           remote "cd $dir && bash -se" <<'UP'
           set -eu
           app=/opt/arvi-paper
           unit=/etc/systemd/system/arvi-flow.service
-          files="pressure.py flow_eval.py flow_worker.py flow_report.py"
+          files="pressure.py flow_eval.py flow_worker.py venue_status.py"
           chmod 755 .
           chmod 644 *.py
           echo "175eb3558502b43f6de9e5eb5fbb9126731a78203f902672e4e00661e4ec8b5e  $app/fills.py" |sha256sum -c -
           echo "5e68c2f0f6fda5ab892e300c7d380e211d0f50f58fd5f7294018595013f302e2  $app/learner.py" |sha256sum -c -
           cmp -s stats_bot.py "$app/stats_bot.py" || echo "04f9a0e81008cdd0994a31229f074bdb786e2e43c7c651b659019020649fe91d  $app/stats_bot.py" |sha256sum -c -
+          if test -f "$app/flow_report.py" && ! cmp -s flow_report.py "$app/flow_report.py"; then
+            echo "710506031fea7faeef0157e859f7f027d5d417864668a931446d748a39ec04fc  $app/flow_report.py" |sha256sum -c -
+            cp "$app/flow_report.py" oldreport
+          fi
+          for f in arvi-availability.service arvi-availability.timer; do
+            test ! -f "/etc/systemd/system/$f" || cmp "$f" "/etc/systemd/system/$f"
+          done
           for f in $files; do test ! -f "$app/$f" || cmp "$f" "$app/$f"; done
           test ! -f "$unit" || cmp arvi-flow.service "$unit"
           test "$(df -B1 --output=avail /var/lib | tail -1)" -gt 4400000000
           systemctl is-active --quiet arvi-paper
           systemctl is-active --quiet arvi-stats
-          systemd-analyze verify "$PWD/arvi-flow.service"
+          systemd-analyze verify "$PWD/arvi-flow.service" "$PWD/arvi-availability.timer" "$PWD/arvi-availability.service"
           runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_pressure
           if ! id arvi-flow >/dev/null 2>&1; then
             useradd --system --no-create-home --gid arvi-report --shell /usr/sbin/nologin arvi-flow
@@ -68,10 +75,13 @@ jobs:
           test "$(id -gn arvi-flow)" = arvi-report
           test "$(id -u arvi-flow)" -ne 0
           cp "$app/stats_bot.py" oldstats
+          was_timer=$(systemctl is-active arvi-availability.timer || true)
           was_active=$(systemctl is-active arvi-flow || true)
           changed=0
           rollback() {
             trap - ERR
+            if [[ $was_timer != active ]]; then systemctl disable --now arvi-availability.timer || true; fi
+            if test -f oldreport; then install -m644 oldreport "$app/flow_report.py"; fi
             if [[ $changed == 1 ]]; then
               install -m644 oldstats "$app/stats_bot.py"
               systemctl restart arvi-stats
@@ -80,10 +90,12 @@ jobs:
             echo 'Probe rollback'
           }
           trap rollback ERR
-          install -m644 $files "$app/"
+          install -m644 $files flow_report.py "$app/"
+          install -m644 arvi-availability.service arvi-availability.timer /etc/systemd/system/
           install -m644 arvi-flow.service "$unit"
           systemctl daemon-reload
-          systemctl enable --now arvi-flow
+          systemctl enable --now arvi-flow arvi-availability.timer
+          systemctl start arvi-availability.service
           for i in {1..30}; do
             sleep 3
             if runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
@@ -97,25 +109,24 @@ jobs:
             then break; fi
           done
           runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B - <<'PY'
-          import sqlite3,time,flow_report,stats_bot,flow_eval
+          import sqlite3,time,flow_report,stats_bot,venue_status
           db=sqlite3.connect(flow_report.URI,uri=True)
-          local=sqlite3.connect(flow_eval.PAPER,uri=True)
           n,last=db.execute("select count(*),max(t) from samples").fetchone()
-          print("Probe synchronized samples",n,"local book fresh",time.time()-local.execute("select max(t) from quotes").fetchone()[0]<20)
           assert n>=8 and time.time()-last<5
           assert db.execute("select 1 from pairs where through is not null and mirror is not null limit 1").fetchone()
           for cmd in ('/flow','/limits','/flowday','/limitsday'):
               s=stats_bot.render(stats_bot.detail_for(cmd))
               assert "Следование за биржами" in s and len(s)<4000
-          print("Probe paired market, mirror and limit results verified; on-demand reports ok")
+              assert "Т-Банк · котировка" in s and "Лимитные заявки" in s
+          print("Probe local rendering verified")
           PY
-          if ! cmp -s stats_bot.py "$app/stats_bot.py"; then
+          if [[ -f oldreport ]] || ! cmp -s stats_bot.py "$app/stats_bot.py"; then
             changed=1
             install -m644 stats_bot.py "$app/stats_bot.py"
             systemctl restart arvi-stats
           fi
           sleep 9
-          for u in arvi-paper arvi-level2 arvi-flow arvi-stats; do systemctl is-active --quiet "$u"; done
+          for u in arvi-paper arvi-level2 arvi-flow arvi-stats arvi-availability.timer; do systemctl is-active --quiet "$u"; done
           test "$(systemctl is-active arvi-report.timer || true)" = inactive
           echo 'Probe services healthy, timer inactive'
           UP

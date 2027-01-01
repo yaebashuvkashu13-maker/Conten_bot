@@ -1,6 +1,9 @@
 """Owner-requested reports. The collector does not send notifications."""
 import datetime as dt
+import json
 import sqlite3
+import venue_status
+from flow_eval import PAPER
 import time
 from contextlib import closing
 
@@ -89,6 +92,36 @@ def limits(db, start, cut):
     return "\n".join(lines)
 
 
+def venue(now, source=PAPER, file=venue_status.FILE):
+    lines = []
+    try:
+        with closing(sqlite3.connect(source, uri=True, timeout=.5)) as local:
+            last = local.execute("SELECT max(t) FROM quotes").fetchone()[0]
+        if last:
+            when = dt.datetime.fromtimestamp(last, MSK)
+            lines.append(f"Т-Банк · котировка {when:%d.%m %H:%M:%S} МСК")
+            if now-last > 20:
+                lines.append("Нет свежей цены. Новые входы ждут обновления стакана.")
+    except sqlite3.Error:
+        lines.append("Котировки Т-Банка недоступны.")
+    try:
+        v = json.loads(file.read_text())
+        if not 0 <= now-v["t"] <= 240:
+            raise ValueError("expired")
+        states = {"NORMAL_TRADING": "обычные торги", "NOT_AVAILABLE_FOR_TRADING": "торги недоступны",
+                  "SESSION_CLOSE": "сессия закрыта", "SESSION_OPEN": "открытие сессии",
+                  "BREAK_IN_TRADING": "перерыв", "TRADING_SUSPENDED": "торги приостановлены",
+                  "CLOSING_PERIOD": "период закрытия", "OPENING_PERIOD": "период открытия"}
+        flag = {True: "да", False: "нет", None: "нет данных"}
+        status = states.get(v["state"], v["state"])
+        ts = dt.datetime.fromtimestamp(v["t"], MSK)
+        lines.append(f"Статус на {ts:%H:%M} МСК · {status}\n"
+                     f"Лимитные заявки · {flag[v['limit']]} · торговля через API · {flag[v['api']]}")
+    except (OSError, KeyError, TypeError, ValueError):
+        lines.append("Нет свежего статуса торгов.")
+    return "\n".join(lines)
+
+
 def read(cmd, uri=URI, now=None):
     now = time.time() if now is None else now
     start = dt.datetime.fromtimestamp(now, MSK).replace(
@@ -100,8 +133,10 @@ def read(cmd, uri=URI, now=None):
             row = db.execute("SELECT cut FROM meta").fetchone()
             if row:
                 if cmd.startswith("/limits"):
-                    return limits(db, start, row[0])
-                return pressure(db, start, now, row[0])
+                    text = limits(db, start, row[0])
+                else:
+                    text = pressure(db, start, now, row[0])
+                return text + "\n\n" + venue(now)
     except sqlite3.Error:
         pass
     return "Расчёт стаканов временно недоступен. Повтори запрос позже."

@@ -192,3 +192,35 @@ class Paired(unittest.TestCase):
             self.assertLess(len(value),4000)
             with patch.object(report,"read",return_value=value):
                 self.assertEqual(stats_bot.render(cmd),value)
+
+
+class VenueStatus(unittest.TestCase):
+    def test_scoped_status_and_closed_session(self):
+        import venue_status
+        from unittest.mock import Mock
+        api = Mock(HOST="test")
+        api.market.return_value = {"instruments":[{"uid":"x","ticker":"BTCUSDperpA"}]}
+        api.request.return_value = {"tradingStatus":"SECURITY_TRADING_STATUS_SESSION_CLOSE",
+                                    "limitOrderAvailableFlag":False, "apiTradeAvailableFlag":True,
+                                    "extra":"discard"}
+        value=venue_status.collect(api, "dummy")
+        api.request.assert_called_once_with("test", venue_status.METHOD, {"instrumentId":"x"}, "dummy")
+        self.assertEqual(set(value), {"t","api","limit","state"})
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"s.json"
+            venue_status.write(value, file)
+            s = report.venue(value["t"]+1, ":memory:", file)
+            self.assertIn("сессия закрыта", s)
+            self.assertIn("заявки · нет", s)
+            self.assertIn("API · да", s)
+            self.assertIn("Нет свежего статуса", report.venue(value["t"]+260, ":memory:",file))
+
+    def test_stale_local_quotes_and_missing_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"price.db"
+            db = sqlite3.connect(file)
+            db.executescript("create table quotes(t);insert into quotes values(500)")
+            db.close()
+            s=report.venue(521,file.as_uri()+"?mode=ro",file.with_suffix(".json"))
+            self.assertIn("Нет свежей цены", s)
+            self.assertIn("Нет свежего статуса", s)

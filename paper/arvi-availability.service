@@ -1,0 +1,24 @@
+[Unit]
+Description=Read Neo Bitcoin session flags for local reports
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=arvi-paper
+RuntimeDirectory=arvi-availability
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+WorkingDirectory=/run/arvi-availability
+LoadCredential=token:/etc/arvi-paper/token
+ExecStart=/usr/bin/python3 -B /opt/arvi-paper/venue_status.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+PrivateDevices=true
+InaccessiblePaths=-/var/lib/arvi-paper -/var/lib/arvi-report
+CapabilityBoundingSet=
+UMask=0027
+Nice=15
+TimeoutStartSec=25
+MemoryMax=64M
