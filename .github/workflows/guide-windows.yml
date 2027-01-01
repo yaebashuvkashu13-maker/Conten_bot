@@ -15,11 +15,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 90cbb6dd41f20659ac6b863e05538793ec6bbbf1
+          ref: 2aeaba50ff3d1fd6f5e523eb2979fdfc6341c328
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 157d1a056e2aa0258551d0417b1c60147681c657
+          ref: 90cbb6dd41f20659ac6b863e05538793ec6bbbf1
           path: base
       - name: Prepare SSH client
         run: |
@@ -95,7 +95,7 @@ jobs:
           runuser -u metro-bot -- python3 - <<'PY'
           import sqlite3,time
           db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
-          for i in range(50):
+          for i in range(32):
               count=db.execute("select count(*) from clips where status='review' and instr(draft,'Перевод фрагмента')>0 and msg is not null").fetchone()[0]
               q=db.execute("select count(*),sum(n) from guide_now").fetchone()
               print('Probe results',count,q,db.execute("select reason,count(*) from guide_checks group by reason").fetchall(),flush=True)
