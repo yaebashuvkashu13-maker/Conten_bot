@@ -12,6 +12,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 025aebc6f5faf361aa4712bb91557bb0f9c066b5
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -35,25 +39,64 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote "bash -se" <<'UP'
+          d=$(remote 'mktemp -d /opt/metro-bot/kda.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/kda\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/mlbb_counter.py | remote "tar xf - -C $d"
+          remote "cd $d && bash -se" <<'UP'
           set -eu
+          chmod 755 . scripts
+          chmod 644 scripts/mlbb_counter.py
+          code=$PWD/scripts
           cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)"
-          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -B - <<'PY'
-
-          import json,sqlite3,collections
+          runuser -u metro-bot -- env PYTHONPATH=$code OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 nice -n 15 /opt/metro-bot/venv/bin/python -B - <<'PY'
+          import cv2,sqlite3,subprocess,collections,hashlib,time,numpy as np, pathlib, json
+          import mlbb_counter as c
+          cv2.setNumThreads(1)
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          print("Probe pending", db.execute("SELECT state,count(*) FROM ml_selection WHERE state IN ('review','ready') and uid not in (select uid from ml_shown) group by state").fetchall())
-          c=collections.Counter()
-          for (raw,) in db.execute('select details from ml_evidence order by rowid desc limit 300'):
-              e=json.loads(raw)
-              c['samples']+=1
-              if e.get('state')=='ready': c['passed']+=1
-              for key in ('live','replay'):
-                  a=[v[key] for v in e.get('kda',[]) if v.get(key)]
-                  if a:c[key]+=1
-                  if len(a)>10:c[key+'10']+=1
-                  if len(a)>0.75*len(e.get('kda',[])):c[key+'75pct']+=1
-                  if a and a[-1][0]-a[0][0]>=3:c[key+'gained3']+=1
-          print("Probe samples",dict(c))
+          counts=collections.Counter()
+          def check(uid,key,a,b,tier):
+              row=next(((event,details) for event,details in db.execute('select event,details from ml_evidence where source=? and tier=? and event between ? and ?',(key,tier,a,b)) if hashlib.sha256(f"{key}:{event}".encode()).hexdigest()[:24]==uid),None)
+              if not row:return 'no-match'
+              event=row[0]-a
+              path=pathlib.Path("mlbb-ready-v2")/(uid+".mp4")
+              if not path.is_file():return 'missing'
+              frame=np.frombuffer(subprocess.check_output(['ffmpeg','-nostdin','-v','error','-threads','2','-ss','1','-i',str(path),'-frames:v','1','-pix_fmt','gray','-f','rawvideo','-'],timeout=20),np.uint8).reshape(1920,1080)
+              active=np.flatnonzero(frame.mean(axis=1)>18)
+              active=active[(active>540)&(active<1380)]
+              if not len(active):return 'empty'
+              hh=int(active[-1]-active[0]+1)
+              if not 380<=hh<=820:return 'aspect'
+              crops={name:[] for name in c.REGIONS}
+              thumbs=[]
+              with subprocess.Popen(['ffmpeg','-v','error','-nostdin','-threads','2','-filter_threads','1','-i',str(path),'-t',str(event+3),'-vf',f'fps=2,crop=1080:{hh},scale=1280:720','-pix_fmt','bgr24','-an','-f','rawvideo','-'],stdout=subprocess.PIPE) as proc:
+                  while True:
+                      data=proc.stdout.read(1280*720*3)
+                      if not data:break
+                      fr=np.frombuffer(data,np.uint8).reshape(720,1280,3)
+                      for name,(x,y,r,d) in c.REGIONS.items():
+                          crops[name].append(fr[int(y*720):int(d*720),int(x*1280):int(r*1280)].copy())
+                      thumbs.append(cv2.resize(cv2.cvtColor(fr[100:620,180:1100],cv2.COLOR_BGR2GRAY),(48,27),interpolation=cv2.INTER_AREA))
+                  if proc.wait():return 'decode'
+              reads=[{} for _ in thumbs]
+              for name,images in crops.items():
+                  anchors=sum(c.icon_fields(cv2.cvtColor(im,cv2.COLOR_BGR2GRAY)) is not None for im in images)
+                  if anchors<2:continue
+                  for i in range(0,len(images),10):
+                      for j,value in enumerate(c.read_sheet(images[i:i+10])):
+                          reads[i+j][name]=value
+                  seen=[d.get(name) for d in reads if d.get(name)]
+                  counts[name]+=1
+                  if len(seen)>=.75*len(reads):counts['coverage75']+=1
+                  if seen and seen[-1][0]-seen[0][0]>=tier:counts['growth']+=1
+              samples=[(i/2+.25,d,i>0 and cv2.absdiff(thumbs[i],thumbs[i-1]).mean()>50) for i,d in enumerate(reads)]
+              e=c.confirm(samples,event,tier)
+              return 'passed' if e.state=='ready' else e.reason
+          for uid,key,a,b,tier in db.execute("SELECT uid,source,start,end,tier FROM ml_selection WHERE state IN ('review','ready') and uid not in (select uid from ml_shown) order by created desc limit 28").fetchall():
+              try:out=check(uid,key,a,b,tier)
+              except Exception as exc:out=type(exc).__name__
+              counts[out]+=1
+              counts['total']+=1
+              if counts['total']%5==0:print("Probe progress",dict(counts),flush=True)
+          print("Probe summary",dict(counts))
           PY
           UP
