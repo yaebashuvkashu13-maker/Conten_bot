@@ -54,9 +54,12 @@ jobs:
               if not (g.cache.GUIDES/(k+'.media')).exists():continue
               print("Probe stats",state,db.execute('select count(*) from guide_minutes where clip=?',(k,)).fetchone())
               parts=[pair for raw, in db.execute("select lines from guide_minutes where clip=? and lang='en' and prob>=0.8 order by start",(k,)) for pair in json.loads(raw)]
-              for sec,t in parts:
-                  if re.search(r'you should|you can|always|never|make sure|avoid|instead|try to|because|if you|when you|need to|have to',t,re.I):
-                      win=' '.join(s for a,s in parts if sec<=a<sec+23).lower()
-                      print('Probe scene',sec,len(win.split()),[x for x in 'gank rotation lane turtle buff jungl skill fight damage team hero farm ult tower attack enemy gold minion push invad lord'.split() if x in win])
+              if parts:
+                  for sec in (31,60,78,93,125,190,360,904):
+                      if sec>parts[-1][0]:continue
+                      win=' '.join(s for a,s in parts if sec<=a<sec+24).lower()
+                      if len(win.split())<10:continue
+                      try:print('Probe hud',state,sec,len(win.split()),g.hud(g.cache.GUIDES/(k+'.media'),sec),flush=True)
+                      except Exception as exc:print('Probe error',type(exc).__name__)
           print('Probe queue',db.execute("select count(*),sum(n) from guide_now").fetchone())
           PY
