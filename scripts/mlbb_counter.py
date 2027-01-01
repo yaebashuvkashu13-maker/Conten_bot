@@ -4,6 +4,8 @@ import re
 import subprocess
 from dataclasses import dataclass
 from itertools import groupby
+from functools import lru_cache
+import math
 
 import cv2
 import numpy as np
@@ -46,59 +48,144 @@ ANCHORS = [
 ]
 
 
-def icon_line(gray):
+def _glyph(img):
+    """Digit shape, independent of aspect ratio and stroke width."""
+    x, y, w, h = cv2.boundingRect((img > 100).astype(np.uint8))
+    small = cv2.resize(img[y : y + h, x : x + w], (14, 22)).astype(np.float32)
+    small -= small.mean()
+    return small.flatten() / (np.linalg.norm(small) + 1e-6)
+
+
+@lru_cache(maxsize=1)
+def _templates():
+    from PIL import Image, ImageDraw, ImageFont
+
+    shapes = []
+    for name in ("DejaVuSans", "DejaVuSans-Bold"):
+        try:
+            font = ImageFont.truetype(
+                "/usr/share/fonts/truetype/dejavu/" + name + ".ttf", 24
+            )
+        except OSError:
+            continue
+        for n in range(10):
+            im = Image.new("L", (26, 40))
+            ImageDraw.Draw(im).text((2, 0), str(n), 255, font)
+            shapes.append(_glyph(np.asarray(im)))
+    for face in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
+        for thickness in (1, 2):
+            for n in range(10):
+                im = np.zeros((32, 28), np.uint8)
+                cv2.putText(im, str(n), (2, 25), face, 1, 255, thickness, cv2.LINE_AA)
+                shapes.append(_glyph(im))
+    return np.array(shapes).reshape(-1, 10, 14 * 22)
+
+
+def _number(patch):
+    """Read only a complete one- or two-digit field between two HUD icons."""
+    ink = 255 - patch
+    stats = cv2.connectedComponentsWithStats(ink)[2][1:]
+    digits = []
+    for x, y, w, h, _ in sorted(stats, key=lambda s: s[0]):
+        if h < 14:
+            continue
+        if not (22 <= h <= 44 and 6 <= w <= 43 and 15 <= y + h / 2 <= 31):
+            return None
+        scores = (_templates() @ _glyph(ink[y : y + h, x : x + w])).max(axis=0)
+        first, second = np.argsort(-scores)[:2]
+        if (
+            scores[first] < (0.62 if first == 1 else 0.69)
+            or scores[first] - scores[second] < 0.075
+        ):
+            return None
+        digits.append(int(first))
+    if len(digits) == 1:
+        return digits[0]
+    if len(digits) == 2 and digits[0]:
+        return digits[0] * 10 + digits[1]
+
+
+def icon_fields(gray):
     """Locate sword/skull/assist anchors before reading numbers in the gaps."""
     best = None
     for anchors in ANCHORS:
-        found = []
-        for anchor in anchors:
-            corr = cv2.matchTemplate(gray, anchor, cv2.TM_CCOEFF_NORMED)
-            _, peak, _, (x, y) = cv2.minMaxLoc(corr)
-            if peak < 0.57:
+        # The global peak for a skull may be the assist icon or a skill button.
+        # Search relative to a sword; require all three icons on that line.
+        scores = [
+            cv2.matchTemplate(gray, anchor, cv2.TM_CCOEFF_NORMED) for anchor in anchors
+        ]
+        sword = scores[0]
+        for _ in range(3):
+            _, peak, _, (x0, y0) = cv2.minMaxLoc(sword)
+            if peak < 0.60:
                 break
-            found.append((x + anchor.shape[1] // 2, y + anchor.shape[0] // 2, peak))
-        if len(found) != 3:
-            continue
-        (a, y, _), (b, z, _), (c, w, _) = found
-        if (
-            max(y, z, w) - min(y, z, w) > 3
-            or not 38 <= b - a <= 64
-            or not 38 <= c - b <= 64
-        ):
-            continue
-        strength = sum(r[-1] for r in found)
-        if best and best[0] >= strength:
-            continue
-        top = int(np.median([y, z, w])) - 12
-        if top < 0 or top + 23 > gray.shape[0] or c + 36 > gray.shape[1]:
-            continue
-        digits = []
-        for left, right in ((a, b), (b, c), (c, c + 46)):
-            patch = gray[top : top + 23, left + 10 : right - 10]
-            patch = cv2.resize(patch, None, fx=3, fy=2, interpolation=cv2.INTER_CUBIC)
-            digits.append(
-                cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
-            )
-        sep = np.full((46, 24), 255, np.uint8)
-        cv2.line(sep, (5, 39), (19, 5), 0, 3)
-        best = strength, np.hstack([digits[0], sep, digits[1], sep, digits[2]])
+            sword[max(0, y0 - 6) : y0 + 7, max(0, x0 - 7) : x0 + 8] = 0
+            found = [(x0 + 8, y0 + 9, peak)]
+            for score in scores[1:]:
+                left = found[-1][0] - 8 + 36
+                top = max(0, y0 - 3)
+                strip = score[top : y0 + 4, left : left + 30]
+                if not strip.size:
+                    break
+                _, value, _, (dx, dy) = cv2.minMaxLoc(strip)
+                if value < 0.57:
+                    break
+                found.append((left + dx + 8, top + dy + 9, value))
+            if len(found) != 3:
+                continue
+            (a, y, _), (b, z, _), (c, w, _) = found
+            if max(y, z, w) - min(y, z, w) > 3:
+                continue
+            strength = sum(v for _, _, v in found)
+            if strength < 1.99:
+                continue
+            if best and best[0] >= strength:
+                continue
+            top = int(np.median([y, z, w])) - 12
+            if top < 0 or top + 23 > gray.shape[0] or c + 36 > gray.shape[1]:
+                continue
+            digits = []
+            for left, right in ((a, b), (b, c), (c, c + 46)):
+                patch = gray[top : top + 23, left + 10 : right - 10]
+                patch = cv2.resize(
+                    patch, None, fx=3, fy=2, interpolation=cv2.INTER_CUBIC
+                )
+                digits.append(
+                    cv2.threshold(
+                        patch, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU
+                    )[1]
+                )
+            best = strength, digits
     return best[1] if best else None
 
 
 def read_sheet(crops):
     """One bounded OCR process per sheet. Require a complete, aligned triple."""
+    answers = [None] * len(crops)
     lines = []
-    for crop in crops:
+    indices = []
+    for index, crop in enumerate(crops):
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
         mask = cv2.threshold(gray, 162, 255, cv2.THRESH_BINARY_INV)[1]
         big = cv2.resize(mask, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-        line = icon_line(gray)
-        if line is not None:
+        fields = icon_fields(gray)
+        if fields is not None:
+            values = tuple(map(_number, fields))
+            if None not in values:
+                answers[index] = values
+                continue
+            sep = np.full((46, 24), 255, np.uint8)
+            cv2.line(sep, (5, 39), (19, 5), 0, 3)
+            line = np.hstack([fields[0], sep, fields[1], sep, fields[2]])
             big.fill(255)
             big[10 : 10 + line.shape[0], : line.shape[1]] = line
+        indices.append(index)
         lines.append(
             cv2.copyMakeBorder(big, 16, 16, 10, 10, cv2.BORDER_CONSTANT, value=255)
         )
+    if not lines:
+        yield from answers
+        return
     height = len(lines[0])
     out = subprocess.check_output(
         ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
@@ -106,36 +193,34 @@ def read_sheet(crops):
         stderr=subprocess.DEVNULL,
         timeout=18,
     )
-    boxes = [[] for _ in crops]
+    boxes = [[] for _ in lines]
     for line in out.decode(errors="replace").splitlines()[1:]:
         c = line.split("\t", 11)
         if len(c) != 12 or c[0] != "5":
             continue
         x, y, w, h = map(int, c[6:10])
         i = (y + h // 2) // height
-        if i >= len(crops) or not re.search(r"\d", c[11]):
+        if i >= len(lines) or not re.search(r"\d", c[11]):
             continue
         boxes[i].append((x, y, h, float(c[10]), c[11]))
-    for row in boxes:
+    for index, row in zip(indices, boxes):
         row.sort()
         if (
             not row
             or min(r[3] for r in row) < 60
             or np.ptp([r[1] + r[2] / 2 for r in row]) > 12
         ):
-            yield None
             continue
         text = " ".join(r[4] for r in row)
         match = re.fullmatch(
             r"(\d{1,2})(?:\s*/\s*| +)(\d{1,2})(?:\s*/\s*| +)(\d{1,2})", text
         )
         if match and text.count("/") == 2:
-            yield tuple(map(int, match.groups()))
-        else:
-            yield None
+            answers[index] = tuple(map(int, match.groups()))
+    yield from answers
 
 
-def verify(samples, event, tier):
+def verify(samples, event, tier, banners=()):
     """Samples: (timestamp, {layout: triple or None}, discontinuity)."""
 
     def review(reason):
@@ -143,11 +228,22 @@ def verify(samples, event, tier):
 
     if not samples or any(s[2] for s in samples):
         return review("монтаж или разрыв")
+    if tier not in (3, 4, 5) or not math.isfinite(event):
+        return review("неверная серия")
+    if any(not math.isfinite(s[0]) for s in samples) or any(
+        b[0] <= a[0] for a, b in zip(samples, samples[1:])
+    ):
+        return review("ошибка таймкодов")
     layouts = {k for _, reads, _ in samples for k, v in reads.items() if v is not None}
-    if len(layouts) != 1:
+    if len(layouts) != 1 or not layouts.issubset(REGIONS):
         return review("неоднозначный интерфейс")
     mode = layouts.pop()
     seen = [(t, d[mode]) for t, d, _ in samples if d.get(mode) is not None]
+    if any(
+        len(v) != 3 or any(type(n) is not int or not 0 <= n <= 99 for n in v)
+        for _, v in seen
+    ):
+        return review("ошибка KDA")
     coverage = len(seen) / len(samples)
     if coverage < 0.75 or any(b[0] - a[0] > 1.05 for a, b in zip(seen, seen[1:])):
         return review("пропуски OCR")
@@ -166,12 +262,45 @@ def verify(samples, event, tier):
             return review("скачок KDA или смена игрока")
         if n > k:
             changes.append(b[0][0])
-    if not changes or changes[-1] < event - 2 or changes[-1] > event + 1:
+    if not changes or changes[-1] < event - 1.5 or changes[-1] > event + 0.75:
         return Evidence("reject", "нет прироста убийств у баннера", mode)
-    times = changes[-tier:]
-    if len(times) < tier or any(b - a > 9 for a, b in zip(times, times[1:])):
+    if len(changes) != tier or any(b - a > 9 for a, b in zip(changes, changes[1:])):
         return review("не подтверждена полная серия")
-    return Evidence("ready", "рост личного KDA", mode, tuple(times), coverage)
+    # Extra evidence may veto a match, never substitute for a missing personal kill.
+    # An assist concurrent with the final banner could be the teammate's kill.
+    if any(
+        b[0][1][2] != a[-1][1][2] and event - 1.5 <= b[0][0] <= event + 0.75
+        for a, b in zip(runs, runs[1:])
+    ):
+        return review("ассист у баннера")
+    for level in range(2, tier):
+        hits = [t for t, n in banners if n == level and changes[0] - 0.5 <= t <= event]
+        if hits and not any(-1.5 <= changes[level - 1] - t <= 0.75 for t in hits):
+            return review("баннеры не совпадают с личной серией")
+    start, end = seen[0][1][0], seen[-1][1][0]
+    return Evidence(
+        "ready", f"личные убийства {start} → {end}", mode, tuple(changes), coverage
+    )
+
+
+def confirm(samples, event, tier, banners=()):
+    """Ignore unrelated action before the fight. Never splice across a missing kill."""
+    for name in REGIONS:
+        later = None
+        changes = []
+        for t, row, cut in reversed(samples):
+            value = row.get(name)
+            if value is None:
+                continue
+            if later and later[1] == value[0] + 1:
+                changes.append(later[0])
+                if len(changes) == tier:
+                    window = [s for s in samples if s[0] >= changes[-1] - 4.5]
+                    if window and window[0][0] <= changes[-1] - 4:
+                        return verify(window, event, tier, banners)
+                    break
+            later = t, value[0]
+    return verify(samples, event, tier, banners)
 
 
 def inspect(path, event, tier, pulse):
@@ -233,21 +362,4 @@ def inspect(path, event, tier, pulse):
                 reads[i + j][name] = value
     times = [start + 0.25 + i / 2 for i in range(len(reads))]
     samples = [(t, r, m > 50) for t, r, m in zip(times, reads, motion)]
-    # Walk back from the banner. Ignore unrelated fights before the lead-in.
-    result = verify(samples, event, tier)
-    for name in REGIONS:
-        later = None
-        changes = []
-        for t, row, cut in reversed(samples):
-            value = row.get(name)
-            if value is None:
-                continue
-            if later and later[1] == value[0] + 1:
-                changes.append(later[0])
-                if len(changes) == tier:
-                    window = [s for s in samples if s[0] >= changes[-1] - 4.5]
-                    if window and window[0][0] <= changes[-1] - 4:
-                        result = verify(window, event, tier)
-                    break
-            later = t, value[0]
-    return result, times, motion, tiny, reads
+    return confirm(samples, event, tier), times, motion, tiny, reads
