@@ -1,4 +1,4 @@
-name: Check MLBB personal streak coverage
+name: Enforce personal KDA before delivery
 on:
   push:
     branches: [metro-visual]
@@ -15,12 +15,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 025aebc6f5faf361aa4712bb91557bb0f9c066b5
+          ref: db6e112b37292ed1f460ce6534215c14e46a6d1b
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: b58e291351c7e7ae2203556baf28f3e4eeec3ea9
+          path: base
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y sshpass
-      - name: Measure verification coverage (read only)
+      - name: Verify server and install
         shell: bash
         env:
           HOST: ${{ secrets.SERVER_HOST }}
@@ -39,16 +44,55 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          d=$(remote 'mktemp -d /opt/metro-bot/kda.XXXXXXXX')
-          [[ "$d" =~ ^/opt/metro-bot/kda\.[A-Za-z0-9]+$ ]]
-          tar -cf - scripts/mlbb_counter.py | remote "tar xf - -C $d"
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/mlbb_ready.py base/scripts/mlbb_ready.py scripts/mlbb_counter.py base/scripts/mlbb_counter.py scripts/pubg_auto.py base/scripts/pubg_auto.py tests/test_mlbb_ready.py | remote "tar xf - -C $d"
           remote "cd $d && bash -se" <<'UP'
           set -eu
-          chmod 755 . scripts
-          chmod 644 scripts/mlbb_counter.py
-          code=$PWD/scripts
-          cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)"
-          runuser -u metro-bot -- env PYTHONPATH=$code OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 nice -n 15 /opt/metro-bot/venv/bin/python -B - <<'PY'
+          app=/opt/metro-bot/app/scripts
+          py=/opt/metro-bot/venv/bin/python
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          chmod 755 .
+          chmod 755 base base/scripts
+          chmod -R a+rX scripts tests
+          for f in base/scripts/*; do
+            cmp -s "$app/${f##*/}" "$f" || { echo "::error::Unexpected version ${f##*/}"; exit 1; }
+          done
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p 'test_mlbb_ready.py' < /dev/null
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B - "$wd" <<'PY'
+          import sys,sqlite3,time,pubg_auto,mlbb_ready
+          assert pubg_auto.pipeline.MLBB
+          db=sqlite3.connect("file:"+sys.argv[1]+"/mlbb-only.sqlite3?mode=ro",uri=True)
+          busy="""SELECT EXISTS(SELECT 1 FROM translations WHERE state='working' AND stamp>strftime('%s','now')-600) OR EXISTS(SELECT 1 FROM ml_shown WHERE msg IS NULL AND stamp>strftime('%s','now')-90) OR EXISTS(SELECT 1 FROM reels WHERE state IN ('sending','editing'))
+                 OR EXISTS(SELECT 1 FROM ml_selection WHERE state IN ('sending','recut'))
+                 OR EXISTS(SELECT 1 FROM vk_queue WHERE state='sending')
+                 OR EXISTS(SELECT 1 FROM tiktok_queue WHERE state='sending')"""
+          edits=sqlite3.connect("file:"+sys.argv[1]+"/guides.sqlite3?mode=ro",uri=True)
+          for _ in range(60):
+              if not db.execute(busy).fetchone()[0] and not edits.execute("SELECT 1 FROM voice_edits WHERE state IN ('working','sending') AND stamp>strftime('%s','now')-1500").fetchone():break
+              time.sleep(3)
+          else: raise RuntimeError("Busy, left unchanged")
+          PY
+          mkdir previous
+          for f in scripts/*; do cp "$app/${f##*/}" previous/; done
+          trap 'cp previous/* "$app/";systemctl restart metro' ERR
+          install -m644 scripts/* "$app/"
+          systemctl restart metro
+          sleep 20
+          systemctl is-active --quiet metro
+          for f in scripts/*;do cmp "$f" "$app/${f##*/}";done
+          (cd "$wd" && runuser -u metro-bot -- env PYTHONPATH=$app HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json "$py" -B - <<'PY'
+          import sqlite3,mlbb_ready as r, pubg_auto
+          assert pubg_auto.pipeline.MLBB and r.ACTIVE and r.KDA_VERSION=='kda-v3'
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          rows=db.execute("select uid,source,start,end,tier,version from ml_selection where state='ready' and uid not in (select uid from ml_shown)").fetchall()
+          assert all(v==r.KDA_VERSION and r.personal_series(db,*args) for *args,v in rows)
+          print("Probe verified",len(rows),"unverified automatic 0","manual only",r.unseen(db))
+          PY
+          )
+          trap - ERR
+          systemctl is-active --quiet metro
+          (cd "$wd" && runuser -u metro-bot -- env PYTHONPATH=$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 nice -n 10 "$py" -B - <<'PY'
           import cv2,sqlite3,subprocess,collections,hashlib,time,numpy as np, pathlib, json
           import mlbb_counter as c
           cv2.setNumThreads(1)
@@ -86,6 +130,10 @@ jobs:
                           reads[i+j][name]=value
                   seen=[d.get(name) for d in reads if d.get(name)]
                   counts[name]+=1
+                  if seen and len(seen)>=4:
+                      if max(v[0] for v in seen)==min(v[0] for v in seen):counts['flat']+=1
+                      if len(seen)>=.50*len(reads):counts['coverage50']+=1
+                      if any(y[0]-x[0]==1 for x,y in zip(seen,seen[1:])):counts['increments']+=1
                   if len(seen)>=.75*len(reads):counts['coverage75']+=1
                   if seen and seen[-1][0]-seen[0][0]>=tier:counts['growth']+=1
               samples=[(i/2+.25,d,i>0 and cv2.absdiff(thumbs[i],thumbs[i-1]).mean()>50) for i,d in enumerate(reads)]
@@ -93,10 +141,13 @@ jobs:
               return 'passed' if e.state=='ready' else e.reason
           for uid,key,a,b,tier in db.execute("SELECT uid,source,start,end,tier FROM ml_selection WHERE state IN ('review','ready') and uid not in (select uid from ml_shown) order by created desc limit 28").fetchall():
               try:out=check(uid,key,a,b,tier)
-              except Exception as exc:out=type(exc).__name__
+              except Exception as exc:out=type(exc).__name__;counts["exceptions"]+=1
               counts[out]+=1
               counts['total']+=1
               if counts['total']%5==0:print("Probe progress",dict(counts),flush=True)
           print("Probe summary",dict(counts))
+          assert counts['exceptions']==0
           PY
+          )
+          systemctl is-active --quiet metro
           UP
