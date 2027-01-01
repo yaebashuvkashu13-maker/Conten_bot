@@ -86,6 +86,11 @@ def sweep(db,now):
         meta=p.with_suffix('.json')
         try:
             saved=json.loads(meta.read_text())['saved']
+            # A script can arrive days after the download. Keep its actual
+            # gameplay for a week from the review date so voice replies work.
+            if row[0]=='review':
+                decision=db.execute("SELECT strftime('%s',day,'+1 day') FROM clips WHERE id=?",(p.stem,)).fetchone()
+                if decision and decision[0]:saved=max(saved,float(decision[0]))
             if row[0]=='rejected':
                 decision=db.execute('SELECT stamp FROM guide_rejections WHERE id=?',(p.stem,)).fetchone()
                 if not decision or now-decision[0]<DAY:continue

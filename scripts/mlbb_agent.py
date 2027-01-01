@@ -18,10 +18,11 @@ def period(db, now=None):
     reserve = ready.count(db)
     if reserve >= ready.CFG["target"]:
         return "editor"
+    # A request can remain open for hours while the strict KDA gate waits.
+    # Split the budget so a single long download cannot consume every turn.
     if ready.remaining(db):
-        return "video"
-    # Small guaranteed daytime slots for manual checks even with few OCR successes.
-    return "editor" if now.minute < (10 if reserve < 10 else 40) else "video"
+        return "editor" if 30 <= now.minute < 38 else "video"
+    return "editor" if now.minute % 30 < (10 if reserve < 10 else 20) else "video"
 
 
 def ask(prompt, images=None):
