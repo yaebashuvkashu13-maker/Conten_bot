@@ -58,20 +58,7 @@ def _glyph(img):
 
 @lru_cache(maxsize=1)
 def _templates():
-    from PIL import Image, ImageDraw, ImageFont
-
     shapes = []
-    for name in ("DejaVuSans", "DejaVuSans-Bold"):
-        try:
-            font = ImageFont.truetype(
-                "/usr/share/fonts/truetype/dejavu/" + name + ".ttf", 24
-            )
-        except OSError:
-            continue
-        for n in range(10):
-            im = Image.new("L", (26, 40))
-            ImageDraw.Draw(im).text((2, 0), str(n), 255, font)
-            shapes.append(_glyph(np.asarray(im)))
     for face in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
         for thickness in (1, 2):
             for n in range(10):
