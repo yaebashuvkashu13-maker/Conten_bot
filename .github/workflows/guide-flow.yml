@@ -1,4 +1,4 @@
-name: Guide worker diagnostics
+name: Verify and install guide selection
 on:
   push:
     branches: [metro-visual]
@@ -12,6 +12,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 3b7c586d3dea268246e080c4120a2fb188b5cfb9
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: 96100c1584b2839867e1c04340158fd7c8edb780
+          path: base
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -35,37 +44,79 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'UP'
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -cf - scripts/mlbb_guides.py scripts/mlbb_agent.py scripts/mlbb_guide_cache.py base/scripts/mlbb_guides.py base/scripts/mlbb_agent.py base/scripts/mlbb_guide_cache.py tests/test_guides*.py scripts/guide_channels.txt base/scripts/guide_channels.txt | remote "tar xf - -C $d"
+          remote "cd $d && bash -se" <<'UP'
           set -eu
           app=/opt/metro-bot/app/scripts
           py=/opt/metro-bot/venv/bin/python
           wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
-          cd "$wd"
-          runuser -u metro-bot -- nice -n 10 env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$app OPENBLAS_NUM_THREADS=1 "$py" -B - <<'PY'
-          import sqlite3,subprocess,re,json,os,tempfile,time,fcntl
-          import mlbb_guides as g
-          db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
-          key='Q-gq9Frb3JI'
-          p=g.cache.GUIDES/(key+'.media')
-          assert db.execute("select 1 from clips where id=? and author='zex_ml' and id not in (select id from supplied)",(key,)).fetchone()
-          v=json.loads(p.with_suffix('.json').read_text())
-          print('Probe age',g.ideas.publication(v),int(time.time()),v.get('duration'),flush=True)
-          with open('.mlbb-resources.lock','rb') as lock:
-              fcntl.flock(lock,fcntl.LOCK_SH)
-              data=sqlite3.connect(':memory:')
-              data.executescript('CREATE TABLE guide_minutes(clip,start,lang,prob,lines);CREATE TABLE guide_checks(clip,sec,retry,reason);')
-              with tempfile.TemporaryDirectory() as d:
-                  t=time.time()
-                  lang,prob,lines=g.decode(p,60,d)
-                  lines=[(60+s,l) for s,l in g.clean(lines)]
-                  print('Probe audio',lang,round(prob,2),len(lines),sum(len(l.split()) for s,l in lines),int(time.time()-t),flush=True)
-                  data.execute('INSERT INTO guide_minutes values(?,?,?,?,?)',(key,60,lang,prob,json.dumps(lines)))
-                  opts=list(g.windows(data,key))
-                  print('Probe options',[(s,len(l.split()),bool(g.ADVICE.search(l))) for s,l in opts],flush=True)
-                  if opts:
-                      sec,text=opts[0]
-                      print('Probe frames',g.hud(p,sec),flush=True)
-                      resp=g.translate_play(text)
-                      print('Probe voice',len(resp or ''),flush=True)
+          chmod 755 .
+          chmod 755 base base/scripts
+          chmod -R a+rX scripts tests
+          for f in base/scripts/*; do
+            cmp -s "$app/${f##*/}" "$f" || { echo "::error::Unexpected version ${f##*/}"; exit 1; }
+          done
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p 'test_guides*.py' < /dev/null
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B - "$wd" <<'PY'
+          import sys,sqlite3,time,pubg_auto,mlbb_ready
+          assert pubg_auto.pipeline.MLBB
+          db=sqlite3.connect("file:"+sys.argv[1]+"/mlbb-only.sqlite3?mode=ro",uri=True)
+          busy="""SELECT EXISTS(SELECT 1 FROM translations WHERE state='working' AND stamp>strftime('%s','now')-600) OR EXISTS(SELECT 1 FROM ml_shown WHERE msg IS NULL AND stamp>strftime('%s','now')-90) OR EXISTS(SELECT 1 FROM reels WHERE state IN ('sending','editing'))
+                 OR EXISTS(SELECT 1 FROM ml_selection WHERE state IN ('sending','recut'))
+                 OR EXISTS(SELECT 1 FROM vk_queue WHERE state='sending')
+                 OR EXISTS(SELECT 1 FROM tiktok_queue WHERE state='sending')"""
+          edits=sqlite3.connect("file:"+sys.argv[1]+"/guides.sqlite3?mode=ro",uri=True)
+          for _ in range(60):
+              if not db.execute(busy).fetchone()[0] and not edits.execute("SELECT 1 FROM voice_edits WHERE state IN ('working','sending') AND stamp>strftime('%s','now')-1500").fetchone():break
+              time.sleep(3)
+          else: raise RuntimeError("Busy, left unchanged")
           PY
+          mkdir previous
+          for f in scripts/*; do cp "$app/${f##*/}" previous/; done
+          trap 'cp previous/* "$app/";systemctl restart metro' ERR
+          install -m644 scripts/* "$app/"
+          systemctl restart metro
+          sleep 20
+          systemctl is-active --quiet metro
+          for f in scripts/*;do cmp "$f" "$app/${f##*/}";done
+          cd "$wd"
+          runuser -u metro-bot -- env PYTHONPATH=$app HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json OPENBLAS_NUM_THREADS=1 "$py" -B - <<'PY'
+          import mlbb_guides as g, mlbb_agent as a, mlbb_montage
+          with g.closing(g.connect()) as db:
+              assert 'zedelmlbb2284' not in g.CHANNELS and len(g.CHANNELS)==7
+              assert not db.execute("SELECT 1 FROM guide_now JOIN clips ON k=id WHERE status='excluded'").fetchone()
+              print("Probe eligible",len(list(g.candidates(db,g.time.time(),True))),"windows",len(list(g.cached_candidates(db))))
+          PY
+          systemctl is-active --quiet metro
+          trap - ERR
+          runuser -u metro-bot -- env PYTHONPATH=$app OPENBLAS_NUM_THREADS=1 "$py" -B -u - <<'PY'
+          import mlbb_guides as g, time
+          with g.closing(g.connect()) as db:
+              def reviews():
+                  return {k for k, in db.execute("SELECT id FROM clips WHERE msg IS NOT NULL AND status IN ('review','approved','rendered') AND instr(draft,'Перевод фрагмента')>0")}
+              old=reviews()
+              # Run just the normal owner-request flow on first installation.
+              # No direct Telegram call, media selection, or auto-approval.
+              if not db.execute("SELECT 1 FROM throttle WHERE id=803").fetchone():
+                  reply=g.request_now(db)
+                  db.execute("INSERT OR IGNORE INTO throttle VALUES(803,?)",(time.time(),))
+              print("Probe queued",db.execute('SELECT count(*) FROM guide_now').fetchone()[0])
+              for step in range(60):
+                  found=reviews()-old
+                  if found:
+                      for key in found:
+                          draft,author=db.execute('SELECT draft,author FROM clips WHERE id=?',(key,)).fetchone()
+                          ok='https://youtu.be/'+key+'?t=' in draft
+                          print('Probe delivered',ok,'preview','Превью недоступно' not in draft,'script words',len(draft.split('\n\n')[1].split()),'source file',(g.cache.GUIDES/(key+'.media')).is_file(),'approved channel',author in g.CHANNELS)
+                      break
+                  count=db.execute("select count(*) from guide_now").fetchone()[0]
+                  if step%5==0 or not count:
+                      print('Probe progress',step,count,db.execute('select count(*) from guide_minutes').fetchone()[0],db.execute('select reason,count(*) from guide_checks group by reason').fetchall(),db.execute('select reason,count(*) from guide_issues group by reason').fetchall())
+                  if not count:break
+                  time.sleep(12)
+              else:print("Probe worker still analysing")
+          PY
+          systemctl is-active --quiet metro
           UP
