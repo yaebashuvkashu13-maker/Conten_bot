@@ -46,7 +46,7 @@ jobs:
           }
           d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
           [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
-          tar -cf - scripts/mlbb_ready.py base/scripts/mlbb_ready.py scripts/mlbb_counter.py base/scripts/mlbb_counter.py scripts/pubg_auto.py base/scripts/pubg_auto.py tests/test_mlbb_ready.py | remote "tar xf - -C $d"
+          tar -cf - scripts/mlbb_ready.py base/scripts/mlbb_ready.py scripts/mlbb_counter.py base/scripts/mlbb_counter.py scripts/pubg_auto.py base/scripts/pubg_auto.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "tar xf - -C $d"
           remote "cd $d && bash -se" <<'UP'
           set -eu
           app=/opt/metro-bot/app/scripts
@@ -54,6 +54,7 @@ jobs:
           wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
           chmod 755 .
           chmod 755 base base/scripts
+          mv scripts/mlbb_shadow.py tests/
           chmod -R a+rX scripts tests
           for f in base/scripts/*; do
             cmp -s "$app/${f##*/}" "$f" || { echo "::error::Unexpected version ${f##*/}"; exit 1; }
