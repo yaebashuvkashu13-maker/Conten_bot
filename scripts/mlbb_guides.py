@@ -472,10 +472,14 @@ def cached_candidates(db):
     rows=db.execute("""SELECT id,author,status FROM clips WHERE status IN ('new','retry','no_evidence')
         AND id NOT IN (SELECT id FROM supplied) AND id NOT IN (SELECT id FROM guide_rejections)
         ORDER BY priority DESC,rowid DESC""")
+    found=[]
     for k,author,status in rows:
         src=cache.GUIDES/(k+'.media')
-        if src.is_file() and next(windows(db,k),None):
-            yield k,author,src
+        if src.is_file():
+            options=list(windows(db,k))
+            if options:found.append((len(options),k,author,src))
+    for _,k,author,src in sorted(found,key=lambda item:item[0],reverse=True):
+        yield k,author,src
 
 def request_now(db):
     db.execute("BEGIN IMMEDIATE")
@@ -519,13 +523,18 @@ def manual_step(api,owner):
             return True
         src=cache.GUIDES/(key+'.media')
         body=None
+        # Exhaust already transcribed clips across the batch before decoding more.
+        pending={k for k, in db.execute("SELECT k FROM guide_now")}
+        preferred=next((x for x in cached_candidates(db) if x[0] in pending),None)
+        if preferred:
+            key,author,src=preferred
+            status,n=db.execute("SELECT status,n FROM clips JOIN guide_now ON k=id WHERE id=?",(key,)).fetchone()
         if status in ('new','retry','no_evidence') and src.is_file():
             candidate=from_cache(db,key,author,src)
             if candidate:
                 db.execute("DELETE FROM guide_now")
                 return send_draft(db,api,owner,key,candidate,day)
-            if next(windows(db,key),None) and n<2:
-                db.execute("UPDATE guide_now SET n=n+1 WHERE k=?",(key,))
+            if preferred:
                 return True
         if status in ('new','retry') and src.is_file():
             if n==0:
@@ -669,6 +678,8 @@ def handle(update,owner,api):
             links=db.execute("SELECT id,title FROM clips WHERE status IN ('new','retry') ORDER BY priority DESC,attempts DESC,rowid LIMIT 3").fetchall()
             if links and not counts.get('review') and not counts.get('approved'):
                 body+='\n\nБот проверяет кандидатов автоматически. Ничего скачивать не нужно.\n'+'\n'.join(f'{title[:85]}\n/guide https://youtu.be/{key}' for key,title in links)
+            checked=db.execute("SELECT count(*) FROM guide_checks").fetchone()[0]
+            if checked:body+=f'\nПроверено фрагментов без результата: {checked}'
             pending=db.execute('SELECT count(*) FROM guide_now').fetchone()[0]
             if pending:body+=f'\nРучной разбор · осталось видео: {pending}'
             buttons=[[dict(text='🚀 Создать гайд сейчас',callback_data='guide:now')],[dict(text='🐢 EXP и Черепаха',callback_data='cut:exp')],[dict(text='🎙 Озвучка + своё видео',callback_data='cut:montage')]]

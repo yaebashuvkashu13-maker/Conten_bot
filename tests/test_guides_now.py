@@ -93,3 +93,20 @@ class Manual(unittest.TestCase):
         with closing(g.connect()) as db:
             self.assertEqual(db.execute('SELECT reason FROM guide_checks').fetchone()[0],'frames')
             self.assertIsNone(next(g.cached_candidates(db),None))
+
+    @patch.object(g,'show_source')
+    @patch.object(g,'translate_play',return_value='Перед атакой дождись союзников и выходи в лес вместе с ними.')
+    @patch.object(g,'hud',return_value=(5,4))
+    def test_prioritize_cached_over_empty(self,hud,translate,preview):
+        with closing(g.connect()) as db:
+            db.execute("INSERT INTO guide_now VALUES('abcdefghijk',2)")
+            key='otherabcdef'
+            (g.cache.GUIDES/(key+'.media')).touch()
+            db.execute("INSERT INTO clips(id,status,author) VALUES(?,'no_evidence','author')",(key,))
+            db.execute("INSERT INTO guide_now VALUES(?,0)",(key,))
+            line='When you see the enemy you should check the map and go into the jungle with your team.'
+            db.execute("INSERT INTO guide_minutes VALUES(?,120,'en',.95,?)",(key,json.dumps([[125,line]])))
+        with patch.object(g.subprocess,'check_output',side_effect=AssertionError):
+            g.manual_step(self.api,1)
+        self.assertIn('otherabcdef?t=125',self.api.call_args.kwargs['json']['text'])
+        self.assertFalse(g.manual_pending())
