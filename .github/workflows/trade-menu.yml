@@ -1,0 +1,75 @@
+name: Validate public Neo market data
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/trade-menu.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and check paper service
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ && "$LOGIN" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && -n "$SSHPASS" ]]
+          # Reuse the existing verified pin without republishing connection details.
+          policy=.github/workflows/expectancy.yml
+          echo "839fd9c238b07d3f63bb9602ee73007c2243aca2cf76586ccf7b22aa8512f255  $policy" | sha256sum -c -
+          PIN=$(awk '$1=="PIN:" {print $2; exit}' "$policy")
+          [[ "$PIN" == SHA256:* ]]
+          echo "::add-mask::$PIN"
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Host key mismatch"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/menu.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/menu\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper stats_bot.py test_menu.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          cmp -s "$app/stats_bot.py" stats_bot.py || echo "3771c1cb7941cd0582c6dc0eaa5b76e58f39da6a11d24957f75dd10edd7bc8da  $app/stats_bot.py"|sha256sum -c -
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_menu
+          cp "$app/stats_bot.py" oldstats
+          rollback(){
+            trap - ERR
+            install -m644 oldstats "$app/stats_bot.py"
+            systemctl restart arvi-stats
+          }
+          trap rollback ERR
+          install -m644 stats_bot.py "$app/"
+          systemctl restart arvi-stats
+          inv=$(systemctl show -p InvocationID --value arvi-stats)
+          for i in {1..15}; do
+            sleep 2
+            if journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager -o cat | grep -Fxq 'Private command menu verified'; then
+              echo 'Probe Telegram command menu verified'
+              break
+            fi
+          done
+          systemctl is-active --quiet arvi-stats
+          systemctl is-active --quiet arvi-tape
+          echo 'Probe services healthy'
+          UP

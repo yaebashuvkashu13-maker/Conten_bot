@@ -30,6 +30,29 @@ from report import MODELS, MSK, report, summary, health
 BUTTON = "📊 Статистика"
 
 
+MENU = (
+    ("stats", BUTTON), ("tape", TAPE), ("flow", flow_report.BUTTON),
+    ("limits", flow_report.LIMIT), ("tests", experiment_report.BUTTON),
+    ("testpast", experiment_report.ARCHIVE), ("frames", FRAMES),
+    ("protect", PROTECT), ("regimes", REGIMES), ("after", AFTER),
+    ("fills", EXEC), ("ev", EV), ("news", NEWS),
+)
+
+
+def configure_menu(api, owner):
+    scope = dict(type="chat", chat_id=owner)
+    commands = [dict(command=k, description=v) for k,v in MENU]
+    api("setMyCommands", scope=scope, commands=commands)
+    api("setChatMenuButton", chat_id=owner, menu_button={"type":"commands"})
+    if api("getMyCommands", scope=scope) != commands:
+        raise RuntimeError("menu verification")
+    print("Private command menu verified",flush=True)
+
+
+def response(detail):
+    return dict(text=render(detail)[:4000], reply_markup={"remove_keyboard":True})
+
+
 def requested(update, owner):
     msg = update.get("message", {})
     chat = msg.get("chat", {})
@@ -37,7 +60,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (TAPE, "/tape", *experiment_report.COMMANDS, *flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in ("/menu", TAPE, "/tape", *experiment_report.COMMANDS, *flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -106,6 +129,8 @@ def snapshot():
 
 def detail_for(text):
     text = text.strip()
+    if text == "/menu":
+        return text
     if text in (TAPE,"/tape"):
         return "/tape"
     if text in experiment_report.COMMANDS:
@@ -126,6 +151,8 @@ def detail_for(text):
 
 
 def render(detail):
+    if detail == "/menu":
+        return "\n".join(f"/{k} · {v}" for k,v in MENU)
     if detail == "/tape":
         return neo_tape.report()
     if detail in experiment_report.COMMANDS:
@@ -166,24 +193,22 @@ def main():
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=render(detail),
-            reply_markup=dict(
-                keyboard=[
-                    [dict(text=left), dict(text=right)]
-                    for left, right in (
-                        (BUTTON, FRAMES), (PROTECT, REGIMES), (AFTER, EXEC), (EV, NEWS),
-                        (flow_report.BUTTON, flow_report.LIMIT),
-                        (experiment_report.BUTTON, experiment_report.ARCHIVE),
-                    )
-                ] + [[dict(text=TAPE)]], resize_keyboard=True, is_persistent=True
-            ),
+            **response(detail),
         )
         if result["chat"]["id"] != owner:
             raise ValueError()
-        print("Statistics keyboard delivered", flush=True)
+        print("Requested report delivered", flush=True)
 
     offset = int(marker.read_text()) if marker.exists() else 0
+    menu_retry = 0
     while True:
+        if time.monotonic() >= menu_retry:
+            try:
+                configure_menu(api,owner)
+                menu_retry = float("inf")
+            except Exception:
+                menu_retry = time.monotonic()+300
+                print("Menu registration pending",flush=True)
         try:
             updates = api(
                 "getUpdates",
