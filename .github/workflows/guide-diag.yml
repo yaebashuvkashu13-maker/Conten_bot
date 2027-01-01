@@ -48,30 +48,15 @@ jobs:
           import mlbb_montage as m,sqlite3,json
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
           import subprocess,base64,requests,mlbb_guides as g
-          import re
-          def match_start(src):
-              import cv2, numpy as np
-              offsets=[]
-              for sec in (110,125,140):
-                  raw=subprocess.check_output(["ffmpeg","-v","error","-nostdin","-threads","2","-ss",str(sec),"-i",str(src),
-                      "-an","-frames:v","1","-vf","crop=iw*0.08:ih*0.06:iw*0.46:0,scale=400:168",
-                      "-pix_fmt","gray","-f","rawvideo","-"],timeout=30)
-                  frame=np.frombuffer(raw,np.uint8).reshape(168,400)
-                  for width,top,bot,threshold in ((95,6,104,155),(115,0,124,170),(85,0,90,120),(102,0,118,120)):
-                      _,img=cv2.threshold(frame[top:bot,200-width:200+width],threshold,255,cv2.THRESH_BINARY_INV)
-                      text=subprocess.check_output(["tesseract","stdin","stdout","--psm","7","-c","tessedit_char_whitelist=0123456789:"],
-                          input=cv2.imencode(".png",img)[1].tobytes(),stderr=subprocess.DEVNULL,timeout=5).decode().strip()
-                      match=re.fullmatch(r'0?([0-3]):?([0-5]\d)',text)
-                      if match:
-                          delta=sec-int(match[1])*60-int(match[2])
-                          if -30<=delta<=90:
-                              if any(abs(d-delta)<=1 for d in offsets):return delta
-                              offsets.append(delta)
-                              break
-              return None
-          
-          for src in sorted(m.candidate(db),key=lambda p:m.duration(p,"v")):
-              n=int(m.duration(src,'v'))
-              try:print('Probe offset',n,match_start(src),flush=True)
-              except Exception as e:print('Probe error',n,type(e).__name__)
+          import time,re
+          for role,msg,t in db.execute('select * from activity'):
+              print('Probe worker',role,int(time.time()-t),msg if msg in ('гайды','смена задач','ручной гайд','дневная пауза') else 'other')
+          db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
+          print('Probe queue',db.execute('select count(*) from guide_now').fetchone(),db.execute('select status,count(*) from clips group by status').fetchall())
+          for k,status,n in db.execute("select id,status,attempts from clips where id not in (select id from supplied)"):
+              if not (g.cache.GUIDES/(k+'.media')).exists():continue
+              rows=db.execute("select lines from guide_minutes where clip=? and lang='en' and prob>=0.8",(k,)).fetchall()
+              lines=[t for raw, in rows for s,t in json.loads(raw)]
+              print('Probe cached',status,n,len(rows),len(lines),sum(bool(re.search(r'you should|you can|always|never|make sure|avoid|instead|try to|because|if you|when you|need to|have to',t,re.I)) for t in lines))
           PY
+          remote 'journalctl -u metro --since "10 hours ago" --no-pager | grep -oE "(Cached guide |Guide adaptation |Stage analysis failed |Manual guide analysis |Guides |Guide visual check )[a-zA-Z]+" | sort | uniq -c | head || true'
