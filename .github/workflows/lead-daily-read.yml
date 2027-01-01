@@ -1,0 +1,133 @@
+name: Read daily paired lead results at midpoint
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/lead-daily-read.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Read aggregate simulation statistics
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote "cd /opt/arvi-paper && runuser -u arvi-report -- nice -n 10 python3 -B -" > "$RUNNER_TEMP/verify.log" <<'PY'
+          import base64, datetime as dt, json, math, sqlite3, zlib
+          import learner, level2
+
+          msk = dt.timezone(dt.timedelta(hours=3))
+          def local(t):
+              return dt.datetime.fromtimestamp(t, msk).isoformat(timespec='seconds')
+
+          def mid(bid, ask):
+              if bid is not None and ask is not None and 0 < bid <= ask:
+                  # Keep identical prices identical even for half-tick midpoints.
+                  return round((bid + ask) / 2, 8)
+
+          def summary(rows):
+              a = [r[0] for r in rows]
+              b = [r[1] for r in rows]
+              return [len(a), sum(v > 0 for v in a), sum(v > 0 for v in b),
+                      sum(v == 0 for v in a), math.fsum(a), math.fsum(b)]
+
+          def add(data, end, side, first, last):
+              delta = (last-first)/first
+              v = (10000*side*delta, 10000*(-side)*delta)
+              data.setdefault(local(end)[:10], []).append(v)
+
+          def replay(db, start, entry):
+              # Re-evaluate the symmetric 0.1% triggers at the midpoint. Execute on
+              # the next observation, as in paper.py. Entry signals remain fixed.
+              prev = start
+              pending = False
+              for t,bid,ask in db.execute('select t,bid,ask from quotes where t>? and t<=? order by t',(start,start+60)):
+                  price = mid(bid, ask)
+                  if price is None or t-prev>12:
+                      return
+                  if pending:
+                      return t,price
+                  pending = abs(price/entry-1) >= .001 or t-start>=30
+                  prev = t
+
+          def audit(db):
+              db.execute('PRAGMA query_only=ON')
+              db.execute('BEGIN')
+              rows = db.execute("""SELECT a.start,a.end,a.side,a.reason,e.bid,e.ask,x.bid,x.ask
+                  FROM trades a LEFT JOIN quotes e ON e.t=a.start LEFT JOIN quotes x ON x.t=a.end
+                  WHERE a.name=? ORDER BY a.end""",(learner.LEAD,)).fetchall()
+              fixed, rerun, skipped = {}, {}, {}
+              out = dict(snapshot=local(db.execute("SELECT MAX(t) FROM quotes").fetchone()[0]),
+                         count=len(rows), gap=0, missing=0, delayed=0, changed=0)
+              for start,end,side,reason,bid,ask,xb,xa in rows:
+                  first,last = mid(bid,ask),mid(xb,xa)
+                  if reason=='gap' or side not in (-1,1) or first is None or last is None or end<=start:
+                      out['gap' if reason=='gap' else 'missing'] += 1
+                      date = local(end)[:10]
+                      skipped[date] = skipped.get(date,0)+1
+                      continue
+                  if not fixed:
+                      out['first']=local(end)
+                  out['last']=local(end)
+                  add(fixed,end,side,first,last)
+                  result=replay(db,start,first)
+                  if result is None:
+                      out['delayed']+=1
+                  else:
+                      t,price=result
+                      out['changed']+=int(t!=end)
+                      add(rerun,t,side,first,price)
+              for label, series in [('fixed',fixed),('rerun',rerun)]:
+                  out[label]={d:summary(v) for d,v in series.items()}
+                  out[label]['total']=summary([v for vs in series.values() for v in vs])
+              out['skipped']=skipped
+              check=db.execute("""SELECT count(*),sum(10000*a.side*((x.bid+x.ask)/(e.bid+e.ask)-1))
+                  FROM trades a JOIN quotes e ON e.t=a.start JOIN quotes x ON x.t=a.end
+                  WHERE a.name=? AND a.reason!='gap'""",(learner.LEAD,)).fetchone()
+              assert check[0]==out['fixed']['total'][0] and abs((check[1] or 0)-out['fixed']['total'][4])<.00001
+              return out
+
+          if __name__=='__main__':
+              db=sqlite3.connect(level2.SOURCE,uri=True,timeout=5)
+              data=zlib.compress(json.dumps(audit(db)).encode())
+              db.close()
+              for i in range(0,len(data),160):
+                  print('part='+base64.b64encode(data[i:i+160]).decode())
+          PY
+          cat > "$RUNNER_TEMP/public.pem" <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAtAQApwlSQJKV5z4csr0v
+          eJCbG4gk+cuolJZr1veuVnTPecz0wqp0Rpy0JxZsUTqqbQzgu4cbUe8lV2dFX9Qr
+          gSreUFHC/7/HVd9PwVxWc6igbzPyBfVOI3ZeCica08J3YX6wT2LQvlR5NcdnNFEY
+          Ra0x/M0QqqS5BlvmHpgv5f8CYV98AfB+lXIsNVrhBUJ5I527OXGpOD/F2qKCry2j
+          NdWH51WTF7VmguiGcK1cvtCvCtS9+lFZsIfHR2KFHY4SQtd5oIv8V8N37cJxKMum
+          cu0X7cjB/e1tbwdsfq/EFhdCmxqcVmOeotou5NAgUYp5ZIXBv2egbi3/xkLGDbMj
+          06lZE2cAdBRCL6V2ipwY/9mZExHGRnV0Qh6X1MrjD+UFxQrlLgA35s8iS3jwxEL4
+          85GXLqJiiDn545L1SwtTc/2VRS/oFtDE3gIINE8o8sgNqblFagpF3vjTM+HDS12I
+          X8hAVAryE4hr93QHtr81jvmfJtPINwHgIFbd9WU1fHZ3AgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+          while read -r line; do
+            echo "sealed=$(printf %s "$line" | openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/public.pem" -pkeyopt rsa_padding_mode:oaep | base64 -w0)"
+          done < <(sed -n 's/^part=//p' "$RUNNER_TEMP/verify.log")
