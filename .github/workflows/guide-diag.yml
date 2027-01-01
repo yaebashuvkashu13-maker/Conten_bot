@@ -48,15 +48,15 @@ jobs:
           import mlbb_montage as m,sqlite3,json
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
           import subprocess,base64,requests,mlbb_guides as g
-          import time,re
-          for role,msg,t in db.execute('select * from activity'):
-              print('Probe worker',role,int(time.time()-t),msg if msg in ('гайды','смена задач','ручной гайд','дневная пауза') else 'other')
           db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
-          print('Probe queue',db.execute('select count(*) from guide_now').fetchone(),db.execute('select status,count(*) from clips group by status').fetchall())
-          for k,status,n in db.execute("select id,status,attempts from clips where id not in (select id from supplied)"):
+          import re
+          for k,state in db.execute("select id,status from clips where status in ('new','retry','no_evidence') and id not in (select id from supplied)"):
               if not (g.cache.GUIDES/(k+'.media')).exists():continue
-              rows=db.execute("select lines from guide_minutes where clip=? and lang='en' and prob>=0.8",(k,)).fetchall()
-              lines=[t for raw, in rows for s,t in json.loads(raw)]
-              print('Probe cached',status,n,len(rows),len(lines),sum(bool(re.search(r'you should|you can|always|never|make sure|avoid|instead|try to|because|if you|when you|need to|have to',t,re.I)) for t in lines))
+              print("Probe stats",state,db.execute('select count(*) from guide_minutes where clip=?',(k,)).fetchone())
+              parts=[pair for raw, in db.execute("select lines from guide_minutes where clip=? and lang='en' and prob>=0.8 order by start",(k,)) for pair in json.loads(raw)]
+              for sec,t in parts:
+                  if re.search(r'you should|you can|always|never|make sure|avoid|instead|try to|because|if you|when you|need to|have to',t,re.I):
+                      win=' '.join(s for a,s in parts if sec<=a<sec+23).lower()
+                      print('Probe scene',sec,len(win.split()),[x for x in 'gank rotation lane turtle buff jungl skill fight damage team hero farm ult tower attack enemy gold minion push invad lord'.split() if x in win])
+          print('Probe queue',db.execute("select count(*),sum(n) from guide_now").fetchone())
           PY
-          remote 'journalctl -u metro --since "10 hours ago" --no-pager | grep -oE "(Cached guide |Guide adaptation |Stage analysis failed |Manual guide analysis |Guides |Guide visual check )[a-zA-Z]+" | sort | uniq -c | head || true'
