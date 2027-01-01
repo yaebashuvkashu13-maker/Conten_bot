@@ -48,12 +48,19 @@ jobs:
           import mlbb_montage as m,sqlite3,json
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
           import subprocess,base64,requests,mlbb_guides as g
-          import time
-          with g.closing(g.connect()) as jobs:
-              print("Probe checks",jobs.execute("select reason,count(*) from guide_checks group by reason").fetchall())
-              print("Probe pending",jobs.execute("select count(*),sum(n) from guide_now").fetchone())
-              print("Probe drafts",jobs.execute("select count(*) from clips where status='review' and instr(draft,'Перевод фрагмента')>0 and msg is not null").fetchone())
-              for role,msg,t in db.execute('select * from activity'):
-                  print('Probe worker',role,int(time.time()-t),msg if msg in ('гайды','смена задач','ручной гайд','дневная пауза') else 'other')
+          import inspect
+          db=g.connect()
+          db.execute("create temp table guide_checks(clip,sec,reason,retry)")
+          real=g.requests.post
+          def measure(*args,**kw):
+              r=real(*args,**kw)
+              obj=json.loads(r.json()['response'])
+              v=obj.get('voice','')
+              print('Probe output',obj.get('useful') is True,len(v.split()),len(v),bool(g.GENERIC.search(v)),bool(g.AD.search(v)),g.repeated(v),flush=True)
+              return r
+          g.requests.post=measure
+          for k,a,src in g.cached_candidates(db):
+              for sec,local in g.windows(db,k):
+                  if sec==125:
+                      print('Probe input',len(local.split()),bool(g.ADVICE.search(local)),bool(g.translate_play(local)),flush=True)
           PY
-          remote 'journalctl -u metro --since "12 minutes ago" --no-pager | grep -oE "(Guide window |Guide preview |Stage analysis failed |Manual guide analysis )[a-zA-Z]+" | tail -6 || true'
