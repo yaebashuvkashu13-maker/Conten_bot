@@ -41,30 +41,29 @@ jobs:
           py=/opt/metro-bot/venv/bin/python
           wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
           cd "$wd"
-          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$app OPENBLAS_NUM_THREADS=1 "$py" -B - <<'PY'
-          import sqlite3,time,json,collections
-          import mlbb_guides as g,mlbb_agent as a
+          runuser -u metro-bot -- nice -n 10 env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$app OPENBLAS_NUM_THREADS=1 "$py" -B - <<'PY'
+          import sqlite3,subprocess,re,cv2,json,numpy as np,os
+          import mlbb_guides as g
           db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
-          v=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          print('Probe clip stats',db.execute('select status,count(*) from clips group by status').fetchall())
-          print('Probe checks',db.execute('select reason,count(*) from guide_checks group by reason').fetchall())
-          print('Probe due',db.execute('select count(*) from feeds where due<unixepoch()').fetchone(),db.execute('select count(*) from guide_now').fetchone(),db.execute('select due-unixepoch() from throttle').fetchone())
-          print('Probe tasks',a.period(v),a.ready.remaining(v),db.execute("select count(*) from clips where status='review' and instr(draft,'Перевод фрагмента')>0").fetchone()[0],g.cache.budget())
+          os.environ['OMP_THREAD_LIMIT']='1'
+          cv2.setNumThreads(1)
+          for author in g.CHANNELS:
+              rows=db.execute("select title from clips where status in ('new','retry') and author=? order by priority desc,attempts limit 3",(author,)).fetchall()
+              print('Probe titles',author,[re.sub('[^0-9A-Za-z ]','',x[0])[:65] for x in rows])
           for p in g.cache.GUIDES.glob("*.media"):
               key=p.stem
-              row=db.execute("select status,attempts,author,exists(select 1 from supplied where id=?) from clips where id=?",(key,key)).fetchone()
-              if not row or row[3] or row[2] not in g.CHANNELS:continue
-              opt=list(g.windows(db,key))
-              lang=collections.Counter()
-              terms=collections.Counter()
-              for l,prob,lines in db.execute('select lang,prob,lines from guide_minutes where clip=?',(key,)):
-                  lang[l]+=1
-                  for sec,s in json.loads(lines):
-                      terms['words']+=len(s.split())
-                      terms['game']+=bool(g.GAME.search(s))
-                      terms['advice']+=bool(g.ADVICE.search(s))
-              print("Probe source",key,row[:3],int(json.loads(p.with_suffix(".json").read_text())['duration']),len(opt),dict(lang),dict(terms))
-          print('Probe pending', [(k,len(list(g.windows(db,k)))) for k,_,_ in g.cached_candidates(db)])
-          print('Probe new',db.execute("select author,count(*) from clips where status in ('new','retry') and attempts<3 group by author").fetchall())
+              row=db.execute("select author,title from clips where id=? and id not in (select id from supplied)",(key,)).fetchone()
+              if not row or row[0] not in g.CHANNELS:continue
+              print('Probe cache',key,re.sub('[^0-9A-Za-z ]','',row[1])[:76])
+              for start in [65,210]:
+                  raw=subprocess.check_output(['ffmpeg','-nostdin','-v','error','-ss',str(start),'-threads','2','-i',str(p),'-an','-vf','fps=1/3,scale=1280:720','-frames:v','4','-pix_fmt','gray','-f','rawvideo','-'],timeout=50)
+                  frames=np.frombuffer(raw,np.uint8).reshape(-1,720,1280)
+                  if not len(frames):continue
+                  regions=[f[480:,90:-90] for f in frames]
+                  im=cv2.threshold(np.vstack(regions),185,255,cv2.THRESH_BINARY_INV)[1]
+                  text=subprocess.check_output(['tesseract','stdin','stdout','-l','eng','--psm','11'],input=cv2.imencode('.png',im)[1].tobytes(),stderr=subprocess.DEVNULL,timeout=35).decode()
+                  words=re.findall('[A-Za-z]{3,}',text.lower())
+                  lines=[l for l in text.splitlines() if len(re.findall('[A-Za-z]{2,}',l))>=4]
+                  print('Probe ocr',key,start,g.hud(p,start),len(words),len(lines),[w for w in set(words) if re.fullmatch('you|when|your|always|never|before|should|first|enemy|turtle|skill|blue|red|will|buff|use|after|farm|lane|damage|can|rotation|level|map|gank|fight|check|jungler|team|flicker|ultimate|combo|control|because|avoid|wave',w)])
           PY
           UP
