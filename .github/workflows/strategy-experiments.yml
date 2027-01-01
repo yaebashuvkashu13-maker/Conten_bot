@@ -1,0 +1,131 @@
+name: Verify matched strategy experiments
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/strategy-experiments.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and check paper service
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ && "$LOGIN" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && -n "$SSHPASS" ]]
+          # Reuse the existing verified pin without republishing connection details.
+          policy=.github/workflows/expectancy.yml
+          echo "839fd9c238b07d3f63bb9602ee73007c2243aca2cf76586ccf7b22aa8512f255  $policy" | sha256sum -c -
+          PIN=$(awk '$1=="PIN:" {print $2; exit}' "$policy")
+          [[ "$PIN" == SHA256:* ]]
+          echo "::add-mask::$PIN"
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Host key mismatch"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/experiments.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/experiments\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper experiments.py experiment_worker.py experiment_report.py pressure.py stats_bot.py arvi-experiments.service test_experiments.py test_pressure.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          unit=/etc/systemd/system/arvi-experiments.service
+          chmod 755 .
+          chmod 644 *.py
+          echo "2ab0d322f736e1b6f382a73ae952b192da47262a3b2794cc06a3fe1948f6a6b7  $app/paper.py" |sha256sum -c -
+          echo "f06b7b13340a452d4dcee30448bc16f621c82f7ceaf6e90c40b8014facfcfa65  $app/flow_eval.py" |sha256sum -c -
+          cmp -s stats_bot.py "$app/stats_bot.py" || echo "3626a2aa8d6f10358cae076fe430a2d6d9cddaab5f4f2eae37e3366a5c005b10  $app/stats_bot.py" |sha256sum -c -
+          cmp -s pressure.py "$app/pressure.py" || echo "4cd4cc17937989ef0c06fb9d6154679a535333125739cdeb77587b1d5ae40684  $app/pressure.py" |sha256sum -c -
+          files="experiments.py experiment_worker.py experiment_report.py"
+          for f in $files; do test ! -f "$app/$f" || cmp "$f" "$app/$f"; done
+          test ! -f "$unit" || cmp arvi-experiments.service "$unit"
+          test "$(df -B1 --output=avail /var/lib | tail -1)" -gt 4400000000
+          for u in arvi-paper arvi-flow arvi-stats; do systemctl is-active --quiet "$u"; done
+          systemd-analyze verify "$PWD/arvi-experiments.service"
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_pressure test_experiments
+          cp "$app/stats_bot.py" oldstats
+          cp "$app/pressure.py" oldpressure
+          was_active=$(systemctl is-active arvi-experiments || true)
+          stats=0
+          feed=0
+          rollback() {
+            trap - ERR
+            if [[ $was_active != active ]]; then systemctl disable --now arvi-experiments || true; fi
+            if [[ $stats == 1 ]]; then
+              install -m644 oldstats "$app/stats_bot.py"
+              systemctl restart arvi-stats
+            fi
+            if [[ $feed == 1 ]]; then
+              install -m644 oldpressure "$app/pressure.py"
+              systemctl restart arvi-flow
+            fi
+            echo 'Probe rollback'
+          }
+          trap rollback ERR
+          install -m644 $files "$app/"
+          install -m644 arvi-experiments.service "$unit"
+          systemctl daemon-reload
+          if ! cmp -s pressure.py "$app/pressure.py"; then
+            feed=1
+            install -m644 pressure.py "$app/pressure.py"
+            systemctl restart arvi-flow
+          fi
+          systemctl enable --now arvi-experiments
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B - <<'PY'
+          import sqlite3,time,flow_report,experiment_report,stats_bot,json
+          from contextlib import closing
+          for i in range(90):
+              time.sleep(3)
+              try:
+                  with closing(sqlite3.connect(flow_report.URI,uri=True)) as flow:
+                      t,raw=flow.execute("select t,data from samples order by t desc limit 1").fetchone()
+                      fresh=time.time()-t<5 and all(len(v.get("fast",[]))==3 for v in json.loads(raw))
+                  with closing(sqlite3.connect(experiment_report.URI,uri=True)) as db:
+                      hb,pending=db.execute("select heartbeat,pending from progress").fetchone()
+                      ready=not pending and time.time()-hb<40
+                  if ready and fresh:
+                      break
+              except (sqlite3.OperationalError,TypeError):
+                  continue
+          else:
+              raise RuntimeError("local checks pending")
+          print("Probe collector and offline worker ready")
+          with closing(sqlite3.connect(experiment_report.URI,uri=True)) as db:
+              assert db.execute("pragma quick_check").fetchone()==("ok",)
+              assert db.execute("select 1 from comparisons limit 1").fetchone()
+          for cmd in experiment_report.COMMANDS.values():
+              text=stats_bot.render(stats_bot.detail_for(cmd))
+              assert "Гипотезы" in text and "₽" in text and len(text)<4000
+          for cmd in ("/limits","/flow"):
+              assert "Следование за биржами" in stats_bot.render(cmd)
+          print("Probe private report validation passed")
+          PY
+          if ! cmp -s stats_bot.py "$app/stats_bot.py"; then
+            stats=1
+            install -m644 stats_bot.py "$app/stats_bot.py"
+            systemctl restart arvi-stats
+          fi
+          sleep 9
+          for u in arvi-paper arvi-flow arvi-experiments arvi-level2 arvi-stats; do systemctl is-active --quiet "$u"; done
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          echo 'Probe services healthy, notifications unchanged'
+          UP

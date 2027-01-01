@@ -1,0 +1,29 @@
+[Unit]
+Description=Offline matched strategy experiments
+After=arvi-paper.service arvi-flow.service
+
+[Service]
+User=arvi-report
+SupplementaryGroups=arvi-paper
+StateDirectory=arvi-experiments
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/arvi-experiments
+ExecStart=/usr/bin/python3 -B -u /opt/arvi-paper/experiment_worker.py
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateNetwork=true
+PrivateTmp=true
+PrivateDevices=true
+InaccessiblePaths=-/etc/arvi-paper -/var/lib/arvi-report
+ReadOnlyPaths=/var/lib/arvi-paper /var/lib/arvi-flow
+CapabilityBoundingSet=
+MemoryMax=72M
+CPUQuota=7%
+Nice=15
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

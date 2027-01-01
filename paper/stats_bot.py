@@ -1,5 +1,6 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
 import flow_report
+import experiment_report
 import afterexit
 import fills
 import expectancy
@@ -34,7 +35,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (*flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (*experiment_report.COMMANDS, *flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -103,6 +104,8 @@ def snapshot():
 
 def detail_for(text):
     text = text.strip()
+    if text in experiment_report.COMMANDS:
+        return experiment_report.COMMANDS[text]
     if text in flow_report.COMMANDS:
         return flow_report.COMMANDS[text]
     if text in EV_COMMANDS:
@@ -119,6 +122,8 @@ def detail_for(text):
 
 
 def render(detail):
+    if detail in experiment_report.COMMANDS:
+        return experiment_report.read(detail)
     if detail in flow_report.COMMANDS:
         return flow_report.read(detail)
     if isinstance(detail, str):
@@ -157,7 +162,14 @@ def main():
             chat_id=owner,
             text=render(detail),
             reply_markup=dict(
-                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)],[dict(text=AFTER),dict(text=EXEC)],[dict(text=EV),dict(text=NEWS)],[dict(text=flow_report.BUTTON),dict(text=flow_report.LIMIT)]], resize_keyboard=True, is_persistent=True
+                keyboard=[
+                    [dict(text=left), dict(text=right)]
+                    for left, right in (
+                        (BUTTON, FRAMES), (PROTECT, REGIMES), (AFTER, EXEC), (EV, NEWS),
+                        (flow_report.BUTTON, flow_report.LIMIT),
+                        (experiment_report.BUTTON, experiment_report.ARCHIVE),
+                    )
+                ], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:

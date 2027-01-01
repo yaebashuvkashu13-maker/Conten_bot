@@ -131,10 +131,17 @@ class Market:
         bids, asks = self.levels
         buy = sum(q for _, b, q in self.tape if b)
         sell = sum(q for _, b, q in self.tape if not b)
+        # Nested window over the same receipt-time tape, not a difference of rolling sums.
+        fast = [0., 0., 0]
+        for stamp, is_buy, size in reversed(self.tape):
+            if stamp <= now - 5:
+                break
+            fast[0 if is_buy else 1] += size
+            fast[2] += 1
         sizes = [sum(float(q) for _, q in side) for side in self.levels]
         walls = [list(map(float, max(side, key=lambda x: x[1]))) for side in self.levels]
         return dict(book_t=self.book_time, mid=float(bids[0][0]+asks[0][0])/2,
-                    depth=sizes, walls=walls, buy=buy, sell=sell, count=len(self.tape))
+                    depth=sizes, walls=walls, buy=buy, sell=sell, count=len(self.tape), fast=fast)
 
 
 async def stream(venue, market):
