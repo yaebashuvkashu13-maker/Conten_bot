@@ -1,0 +1,70 @@
+name: Guide worker diagnostics
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/guide-flow.yml]
+permissions:
+  contents: read
+concurrency: metro-vps
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/metro-visual' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and install
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+          PIN: SHA256:QxgD1waPnvdChO4fV72a7A6yAofOjvbtA6NVe21bVVY
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" == 31.58.60.94 && "$LOGIN" == root && -n "$SSHPASS" ]] || { echo "Check SERVER_HOST, SERVER_USER and SERVER_PASSWORD"; exit 1; }
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Unexpected public host fingerprint: $actual"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote 'bash -se' <<'UP'
+          set -eu
+          app=/opt/metro-bot/app/scripts
+          py=/opt/metro-bot/venv/bin/python
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          cd "$wd"
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$app OPENBLAS_NUM_THREADS=1 "$py" -B - <<'PY'
+          import sqlite3,time,json,collections
+          import mlbb_guides as g,mlbb_agent as a
+          db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
+          v=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          print('Probe clip stats',db.execute('select status,count(*) from clips group by status').fetchall())
+          print('Probe checks',db.execute('select reason,count(*) from guide_checks group by reason').fetchall())
+          print('Probe due',db.execute('select count(*) from feeds where due<unixepoch()').fetchone(),db.execute('select count(*) from guide_now').fetchone(),db.execute('select due-unixepoch() from throttle').fetchone())
+          print('Probe tasks',a.period(v),a.ready.remaining(v),db.execute("select count(*) from clips where status='review' and instr(draft,'Перевод фрагмента')>0").fetchone()[0],g.cache.budget())
+          for p in g.cache.GUIDES.glob("*.media"):
+              key=p.stem
+              row=db.execute("select status,attempts,author,exists(select 1 from supplied where id=?) from clips where id=?",(key,key)).fetchone()
+              if not row or row[3] or row[2] not in g.CHANNELS:continue
+              opt=list(g.windows(db,key))
+              lang=collections.Counter()
+              terms=collections.Counter()
+              for l,prob,lines in db.execute('select lang,prob,lines from guide_minutes where clip=?',(key,)):
+                  lang[l]+=1
+                  for sec,s in json.loads(lines):
+                      terms['words']+=len(s.split())
+                      terms['game']+=bool(g.GAME.search(s))
+                      terms['advice']+=bool(g.ADVICE.search(s))
+              print("Probe source",key,row[:3],int(json.loads(p.with_suffix(".json").read_text())['duration']),len(opt),dict(lang),dict(terms))
+          print('Probe pending', [(k,len(list(g.windows(db,k)))) for k,_,_ in g.cached_candidates(db)])
+          print('Probe new',db.execute("select author,count(*) from clips where status in ('new','retry') and attempts<3 group by author").fetchall())
+          PY
+          UP
