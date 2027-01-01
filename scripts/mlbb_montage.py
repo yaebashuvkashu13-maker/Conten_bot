@@ -4,6 +4,7 @@ import base64, json, os, re, shutil, sqlite3, subprocess, tempfile, time, loggin
 from pathlib import Path
 from contextlib import closing
 import requests
+import mlbb_subtitles as subs
 
 
 def connect():
@@ -32,6 +33,9 @@ def handle(u, owner, api):
     data = q.get("data", "")
     if q and not data.startswith("cut:"):
         return False
+    if data=="cut:subs" or (cmd and not q):
+        with closing(connect()) as captions:
+            if subs.handle(captions,owner,m,q,api):return True
     media = m.get("audio") or m.get("voice") or m.get("video") or m.get("document")
     if not q and not media and cmd not in ("/exp", "/montage", "/cancel"):
         return False
@@ -417,6 +421,7 @@ def process(db, api, owner):
     if owner <= 0:
         return False
     with closing(connect()) as jobs:
+        if subs.process(jobs,owner,api):return True
         now = time.time()
         jobs.execute(
             "UPDATE voice_edits SET state='queued' WHERE state='working' AND stamp<?",
@@ -497,10 +502,16 @@ def process(db, api, owner):
                     )
                 result = root / "preview.mp4"
                 render(src, spans, audio, result)
+                track=None
+                try:
+                    result,track=subs.prepare(result)
+                except Exception as exc:
+                    logging.warning("Caption generation %s",type(exc).__name__)
                 if not change("sending"):
                     return True
                 stage = "sending"
                 keys = [[button("Заменить геймплей", "replace")]]
+                if track:keys.append(subs.button())
                 with result.open("rb") as f:
                     msg = api(
                         "sendVideo",
@@ -508,6 +519,7 @@ def process(db, api, owner):
                             chat_id=owner,
                             supports_streaming="true",
                             caption="Превью · проверь совпадение речи и кадров. Без публикации."
+                            + ("\nПравка субтитров доступна 24 часа." if track else "\nСубтитры недоступны. Превью без текста.")
                             + (
                                 "\nОзвучка из дублей по порядку — " + used
                                 if used
@@ -517,6 +529,7 @@ def process(db, api, owner):
                         ),
                         files=dict(video=("guide.mp4", f, "video/mp4")),
                     )
+                if track:subs.save(jobs,owner,msg["message_id"],*track)
                 if change("done", msg["message_id"]) and len(mode) == 11:
                     jobs.execute(
                         "UPDATE clips SET status='rendered' WHERE id=? AND status='approved'",
