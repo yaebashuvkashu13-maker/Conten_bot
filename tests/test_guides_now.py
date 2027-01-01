@@ -1,4 +1,4 @@
-import os,tempfile,unittest
+import os,tempfile,unittest,json
 from contextlib import closing
 from unittest.mock import Mock,patch
 import mlbb_guides as g
@@ -75,3 +75,21 @@ class Manual(unittest.TestCase):
         with closing(g.connect()) as db, patch.object(g.subprocess,'run',side_effect=encode):
             g.send_draft(db,self.api,1,'abcdefghijk','https://youtu.be/abcdefghijk?t=64','today')
         self.assertEqual([x.args[0] for x in self.api.call_args_list],['sendVideo','sendMessage'])
+
+    @patch.object(g,'show_source')
+    @patch.object(g,'translate_play',return_value='Сначала посмотри на карту и только потом заходи в лес вместе с командой.')
+    @patch.object(g,'hud',side_effect=[(0,5),(6,5)])
+    def test_move_past_rejected_window(self,hud,translate,preview):
+        line="You should check the map and go into the jungle with your team before you fight the enemy."
+        with closing(g.connect()) as db:
+            db.execute("UPDATE clips SET status='no_evidence'")
+            db.execute("UPDATE guide_minutes SET lines=?",(json.dumps([[2,line],[95,line+' Take the buff.']]),))
+            g.request_now(db)
+        self.assertTrue(g.manual_step(self.api,1))
+        self.assertEqual(hud.call_count,2)
+        self.assertEqual(translate.call_count,1)
+        self.assertIn('?t=2',self.api.call_args.kwargs['json']['text'])
+        self.assertEqual(preview.call_args.args[-1],2)
+        with closing(g.connect()) as db:
+            self.assertEqual(db.execute('SELECT reason FROM guide_checks').fetchone()[0],'frames')
+            self.assertIsNone(next(g.cached_candidates(db),None))
