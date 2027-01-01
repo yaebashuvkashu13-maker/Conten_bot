@@ -1,0 +1,77 @@
+name: Validate public Neo market data
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/neo-step.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and check paper service
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ && "$LOGIN" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && -n "$SSHPASS" ]]
+          # Reuse the existing verified pin without republishing connection details.
+          policy=.github/workflows/expectancy.yml
+          echo "839fd9c238b07d3f63bb9602ee73007c2243aca2cf76586ccf7b22aa8512f255  $policy" | sha256sum -c -
+          PIN=$(awk '$1=="PIN:" {print $2; exit}' "$policy")
+          [[ "$PIN" == SHA256:* ]]
+          echo "::add-mask::$PIN"
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Host key mismatch"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/neo.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/neo\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper neo_market.py venue_status.py flow_report.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          cmp -s "$app/venue_status.py" venue_status.py || echo "68f1fc3be8dcd3c793d68ae7c2a0313fa71a3f2bffdf928915b1a26fe3c5a906  $app/venue_status.py"|sha256sum -c -
+          cmp -s "$app/flow_report.py" flow_report.py || echo "6f7b1608155cac1f978fafec0fe24dd4923b5f23f8b5628f61ebb1a528179ddf  $app/flow_report.py"|sha256sum -c -
+          test ! -f "$app/neo_market.py" || cmp neo_market.py "$app/neo_market.py"
+          cp "$app/venue_status.py" oldv
+          cp "$app/flow_report.py" oldf
+          rollback(){
+            trap - ERR
+            install -m644 oldv "$app/venue_status.py"
+            install -m644 oldf "$app/flow_report.py"
+            systemctl restart arvi-stats
+          }
+          trap rollback ERR
+          install -m644 neo_market.py venue_status.py flow_report.py "$app/"
+          systemctl start arvi-availability.service
+          runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import json,time,venue_status,flow_report
+          s=json.loads(venue_status.FILE.read_text())
+          assert time.time()-s['t']<60 and 'Шаг цены' in flow_report.read('/flow')
+          assert type(s.get('tick')) is int and s['tick']>0
+          print("Probe BTCUSDPERPA public tick matches 0.1 USD",s['tick']==100000000)
+          PY
+          systemctl restart arvi-stats
+          sleep 5
+          systemctl is-active --quiet arvi-stats
+          UP

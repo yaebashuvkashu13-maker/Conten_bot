@@ -1,4 +1,5 @@
 """Write a local snapshot of the exchange status, without account information."""
+import neo_market
 import json
 import os
 import time
@@ -9,9 +10,11 @@ FILE = Path("/run/arvi-availability/status.json")
 METHOD = "/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetTradingStatus"
 
 
-def collect(api, token):
+def collect(api, token, metadata=None):
     matches = api.market(token, "FindInstrument", query="BTCUSDperpA")["instruments"]
     uid, = [i["uid"] for i in matches if i["ticker"].upper() == TICKER]
+    if metadata is not None:
+        metadata["uid"] = uid
     status = api.request(api.HOST, METHOD, {"instrumentId": uid}, token)
     if status.get("instrumentUid", uid) != uid:
         raise ValueError("unexpected instrument")
@@ -35,7 +38,14 @@ if __name__ == "__main__":
     import paper
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
     try:
-        write(collect(paper, (credentials/"token").read_text().strip()))
+        token=(credentials/"token").read_text().strip()
+        meta={}
+        status=collect(paper,token,meta)
+        try:
+            status["tick"]=neo_market.increment(paper,token,meta["uid"])
+        except Exception:
+            pass
+        write(status)
     except Exception as exc:
         # Keep the last snapshot. The reporting process checks its age.
         print("Availability refresh skipped", type(exc).__name__)

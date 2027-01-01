@@ -3,6 +3,7 @@ import datetime as dt
 import json
 import sqlite3
 import venue_status
+import neo_market
 from flow_eval import PAPER
 import time
 from contextlib import closing
@@ -108,6 +109,8 @@ def venue(now, source=PAPER, file=venue_status.FILE):
         v = json.loads(file.read_text())
         if not 0 <= now-v["t"] <= 240:
             raise ValueError("expired")
+        tick = v.get("tick")
+        lines.append("Шаг цены Neo Bitcoin · "+(neo_market.display(tick)+" $" if tick else "нет данных"))
         states = {"NORMAL_TRADING": "обычные торги", "NOT_AVAILABLE_FOR_TRADING": "торги недоступны",
                   "SESSION_CLOSE": "сессия закрыта", "SESSION_OPEN": "открытие сессии",
                   "BREAK_IN_TRADING": "перерыв", "TRADING_SUSPENDED": "торги приостановлены",
