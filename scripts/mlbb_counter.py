@@ -58,7 +58,29 @@ def _glyph(img):
 
 @lru_cache(maxsize=1)
 def _templates():
-    shapes = []
+    # Normalized 14x22 masks for small HUD digits 0..9 (Liberation Sans,
+    # 20 px, soft edges). Keep inference independent of OS fonts and Pillow.
+    masks = (
+        "0fc07f83ff1ffeffffffff87fe1ff87fe1ff87fe1ff87fe1ff87fe1ffffdfff7ff8ffc1fe03f00",
+        "03003e01fc0ff87fe0ff83fe03f807e01f807e01f807e01f807e01f80ff07fe3fffffffffdffe0",
+        "0fc07f83ff1ffe7ffdfff78fc03f00fc07f03f81fc0fe07f03f81fc07fe1ffcfffbffefff9ffe0",
+        "0fc07f83ff1ffe7ffdfff78fc07f07f81fe07f81fe03fc07f007de1ffffffff7ff8ffe1ff03f00",
+        "004007803f00fe03f81fe0ff83fe1ff8ffe3ff9ffefffbffefffbffffffffff03f807e01f003c0",
+        "3ff0ffc7ffbffeffe3ff0fe03ff0fff3ffefff9fff00fc01f007de1f7ffdfff7ff9ffc3fe03f00",
+        "07c07f83ff0ffe3ff9ffc7ef3ffcfff3ffefffbffffcffe1ff87ff1ffffdfff7ff8ffc1fe01f00",
+        "fffbfffffffffffffcfff03f80fe03f01f807e03f00fc07f01f807e01f007c01f007c01f007800",
+        "0fc07f83ff1ffeffffffffcfffbf7ff9ffe7ff9ffeffffffff87fe1ffffffff7ff8ffe1ff03f00",
+        "0f807f83ff1ffefffbffef87fe1ff87ff3ffffdfff3ffcfff3ffcf7f3ffdffe7ff8ffc1fe03e00",
+    )
+    shapes = [
+        _glyph(
+            np.unpackbits(np.frombuffer(bytes.fromhex(code), np.uint8))[:308].reshape(
+                22, 14
+            )
+            * 255
+        )
+        for code in masks
+    ]
     for face in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
         for thickness in (1, 2):
             for n in range(10):
