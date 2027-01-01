@@ -41,26 +41,81 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          {
-            cat paper/pressure.py
-            cat <<'PY'
-          import sqlite3, sys, shutil, websockets, level2
-          print("Probe",sys.version_info[:2],websockets.__version__)
-          db=sqlite3.connect(level2.SOURCE,uri=True)
-          print('Probe fresh local book',time.time()-db.execute('select max(t) from quotes').fetchone()[0]<20,
-                'space',shutil.disk_usage('/var/lib').free>1024**3)
-          async def probe():
-              markets={v:Market() for v in URLS}
-              tasks=[asyncio.create_task(stream(v,m)) for v,m in markets.items()]
-              for _ in range(13):
-                  await asyncio.sleep(4)
-                  readings=[m.sample(time.time()) for m in markets.values()]
-                  if all(r and r['count'] for r in readings):
-                      break
-              for v,m in markets.items():
-                  print('Probe',v,'book',bool(m.sample(time.time())),'trades',bool(m.trade_id))
-              for task in tasks:
-                  task.cancel()
-          asyncio.run(probe())
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/flow.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/flow\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper pressure.py flow_eval.py flow_worker.py flow_report.py stats_bot.py arvi-flow.service test_pressure.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          unit=/etc/systemd/system/arvi-flow.service
+          files="pressure.py flow_eval.py flow_worker.py flow_report.py"
+          chmod 755 .
+          chmod 644 *.py
+          echo "175eb3558502b43f6de9e5eb5fbb9126731a78203f902672e4e00661e4ec8b5e  $app/fills.py" |sha256sum -c -
+          echo "5e68c2f0f6fda5ab892e300c7d380e211d0f50f58fd5f7294018595013f302e2  $app/learner.py" |sha256sum -c -
+          cmp -s stats_bot.py "$app/stats_bot.py" || echo "04f9a0e81008cdd0994a31229f074bdb786e2e43c7c651b659019020649fe91d  $app/stats_bot.py" |sha256sum -c -
+          for f in $files; do test ! -f "$app/$f" || cmp "$f" "$app/$f"; done
+          test ! -f "$unit" || cmp arvi-flow.service "$unit"
+          test "$(df -B1 --output=avail /var/lib | tail -1)" -gt 4400000000
+          systemctl is-active --quiet arvi-paper
+          systemctl is-active --quiet arvi-stats
+          systemd-analyze verify "$PWD/arvi-flow.service"
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B -m unittest test_pressure
+          if ! id arvi-flow >/dev/null 2>&1; then
+            useradd --system --no-create-home --gid arvi-report --shell /usr/sbin/nologin arvi-flow
+          fi
+          test "$(id -gn arvi-flow)" = arvi-report
+          test "$(id -u arvi-flow)" -ne 0
+          cp "$app/stats_bot.py" oldstats
+          was_active=$(systemctl is-active arvi-flow || true)
+          changed=0
+          rollback() {
+            trap - ERR
+            if [[ $changed == 1 ]]; then
+              install -m644 oldstats "$app/stats_bot.py"
+              systemctl restart arvi-stats
+            fi
+            if [[ $was_active != active ]]; then systemctl disable --now arvi-flow || true; fi
+            echo 'Probe rollback'
+          }
+          trap rollback ERR
+          install -m644 $files "$app/"
+          install -m644 arvi-flow.service "$unit"
+          systemctl daemon-reload
+          systemctl enable --now arvi-flow
+          for i in {1..30}; do
+            sleep 3
+            if runuser -u arvi-report -- env PYTHONPATH=$app python3 -B - <<'PY'
+          import os,sqlite3,time,flow_report
+          if not os.path.exists('/var/lib/arvi-flow/flow.db'):
+              raise SystemExit(1)
+          db=sqlite3.connect(flow_report.URI,uri=True)
+          n,last=db.execute("select count(*),max(t) from samples").fetchone()
+          raise SystemExit(0 if n>=8 and time.time()-last<5 and db.execute("select 1 from pairs limit 1").fetchone() else 1)
           PY
-          } | remote "cd /opt/arvi-paper && runuser -u arvi-report -- nice -n 10 python3 -B -"
+            then break; fi
+          done
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B - <<'PY'
+          import sqlite3,time,flow_report,stats_bot,flow_eval
+          db=sqlite3.connect(flow_report.URI,uri=True)
+          local=sqlite3.connect(flow_eval.PAPER,uri=True)
+          n,last=db.execute("select count(*),max(t) from samples").fetchone()
+          print("Probe synchronized samples",n,"local book fresh",time.time()-local.execute("select max(t) from quotes").fetchone()[0]<20)
+          assert n>=8 and time.time()-last<5
+          assert db.execute("select 1 from pairs where through is not null and mirror is not null limit 1").fetchone()
+          for cmd in ('/flow','/limits','/flowday','/limitsday'):
+              s=stats_bot.render(stats_bot.detail_for(cmd))
+              assert "Следование за биржами" in s and len(s)<4000
+          print("Probe paired market, mirror and limit results verified; on-demand reports ok")
+          PY
+          if ! cmp -s stats_bot.py "$app/stats_bot.py"; then
+            changed=1
+            install -m644 stats_bot.py "$app/stats_bot.py"
+            systemctl restart arvi-stats
+          fi
+          sleep 9
+          for u in arvi-paper arvi-level2 arvi-flow arvi-stats; do systemctl is-active --quiet "$u"; done
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          echo 'Probe services healthy, timer inactive'
+          UP

@@ -1,4 +1,5 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
+import flow_report
 import afterexit
 import fills
 import expectancy
@@ -33,7 +34,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in (*EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in (*flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -102,6 +103,8 @@ def snapshot():
 
 def detail_for(text):
     text = text.strip()
+    if text in flow_report.COMMANDS:
+        return flow_report.COMMANDS[text]
     if text in EV_COMMANDS:
         return EV_COMMANDS[text]
     if text in FILL_COMMANDS:
@@ -113,6 +116,17 @@ def detail_for(text):
     if text in (PROTECT, "/protect"):
         return 2
     return int(text in (FRAMES, "/frames"))
+
+
+def render(detail):
+    if detail in flow_report.COMMANDS:
+        return flow_report.read(detail)
+    if isinstance(detail, str):
+        return expectancy.read(level2.SOURCE, detail)
+    if detail >= 5:
+        return fills.report(level2.STATE, detail-5)
+    handlers = (None, frames.report, protect.report, regimes.report, afterexit.report)
+    return handlers[detail](level2.STATE) if detail else snapshot()[:4000]
 
 
 def main():
@@ -141,9 +155,9 @@ def main():
         result = api(
             "sendMessage",
             chat_id=owner,
-            text=expectancy.read(level2.SOURCE, detail) if isinstance(detail,str) else fills.report(level2.STATE, detail-5) if detail>=5 else afterexit.report(level2.STATE) if detail==4 else regimes.report(level2.STATE) if detail==3 else protect.report(level2.STATE) if detail==2 else frames.report(level2.STATE) if detail else snapshot()[:4000],
+            text=render(detail),
             reply_markup=dict(
-                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)],[dict(text=AFTER),dict(text=EXEC)],[dict(text=EV),dict(text=NEWS)]], resize_keyboard=True, is_persistent=True
+                keyboard=[[dict(text=BUTTON),dict(text=FRAMES)],[dict(text=PROTECT),dict(text=REGIMES)],[dict(text=AFTER),dict(text=EXEC)],[dict(text=EV),dict(text=NEWS)],[dict(text=flow_report.BUTTON),dict(text=flow_report.LIMIT)]], resize_keyboard=True, is_persistent=True
             ),
         )
         if result["chat"]["id"] != owner:

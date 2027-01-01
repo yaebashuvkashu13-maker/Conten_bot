@@ -1,0 +1,30 @@
+[Unit]
+Description=Public market pressure and paired execution study
+After=network-online.target arvi-paper.service
+
+[Service]
+User=arvi-flow
+Group=arvi-report
+SupplementaryGroups=arvi-paper
+StateDirectory=arvi-flow
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/arvi-flow
+ExecStart=/usr/bin/python3 -B -u /opt/arvi-paper/flow_worker.py
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+InaccessiblePaths=-/etc/arvi-paper -/var/lib/arvi-report -/var/lib/arvi-level2
+ReadOnlyPaths=/var/lib/arvi-paper
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=96M
+CPUQuota=10%
+Nice=15
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
