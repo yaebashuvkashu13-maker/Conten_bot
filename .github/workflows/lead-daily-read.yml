@@ -71,6 +71,44 @@ jobs:
                   pending = abs(price/entry-1) >= .001 or t-start>=30
                   prev = t
 
+
+          # Compare both directions at equal size on exactly the same observations.
+          # Each leg crosses once. Do not add a second spread or an extra fill penalty
+          # to the visible book. These are quotes, not broker fill confirmations.
+          def compare_book(db):
+              import fills
+              out = {}
+              raw = db.execute("""SELECT a.end,a.side, e.bid,e.ask,e.depth, x.bid,x.ask,x.depth
+                  FROM trades a JOIN quotes e ON e.t=a.start JOIN quotes x ON x.t=a.end
+                  WHERE a.name=? AND a.reason!='gap' ORDER BY a.end""",(learner.LEAD,))
+              for end,side,bid,ask,depth,xb,xa,xd in raw:
+                  if side not in (-1,1) or mid(bid,ask) is None or mid(xb,xa) is None:
+                      continue
+                  def at(prices,close):
+                      return tuple(10000*s*(close[0 if s==1 else 1]/prices[1 if s==1 else 0]-1)
+                                   for s in (side,-side))
+                  def add_row(label, prices, close, touches):
+                      pnl = at(prices,close)
+                      stats=out.setdefault(label,dict(rows=[],touches=[0,0]))
+                      stats['rows'].append(pnl)
+                      for i,touch in enumerate(touches):
+                          stats['touches'][i]+=int(touch)
+                  add_row('best',(bid,ask),(xb,xa),(True,True))
+                  add_row('penalty',(bid*.99995,ask*1.00005),(xb*.99995,xa*1.00005),(False,False))
+                  for qty in (1,25,50,75):
+                      try:
+                          def fill(tape,b,a):
+                              bids,asks=json.loads(tape)
+                              return (fills.sweep(bids,b,-1,qty),fills.sweep(asks,a,1,qty))
+                          entry=fill(depth,bid,ask)
+                          exit_=fill(xd,xb,xa)
+                      except (TypeError,ValueError,IndexError):
+                          continue
+                      at_top=(abs(entry[1]-ask)<1e-8 and abs(exit_[0]-xb)<1e-8,
+                              abs(entry[0]-bid)<1e-8 and abs(exit_[1]-xa)<1e-8)
+                      add_row(str(qty),entry,exit_,at_top if side==1 else at_top[::-1])
+              return {k:[summary(g['rows']),g['touches']] for k,g in out.items()}
+
           def audit(db):
               db.execute('PRAGMA query_only=ON')
               db.execute('BEGIN')
@@ -106,6 +144,7 @@ jobs:
                   FROM trades a JOIN quotes e ON e.t=a.start JOIN quotes x ON x.t=a.end
                   WHERE a.name=? AND a.reason!='gap'""",(learner.LEAD,)).fetchone()
               assert check[0]==out['fixed']['total'][0] and abs((check[1] or 0)-out['fixed']['total'][4])<.00001
+              out['book']=compare_book(db)
               return out
 
           if __name__=='__main__':
