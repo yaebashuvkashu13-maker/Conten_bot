@@ -14,7 +14,9 @@ import cv2
 import numpy as np
 import metro_mix as mix
 import mlbb_quality as quality
-from mlbb_counter import inspect
+from mlbb_counter import inspect, confirm
+
+KDA_VERSION = "kda-v3"
 
 CFG = json.loads(
     Path(
@@ -60,6 +62,61 @@ def init(db):
     filter_queue(db)
 
 
+def personal_series(db, uid, source, start, end, tier):
+    """Check the stored frame readings again, without decoding video in Telegram's worker."""
+    rows = db.execute(
+        """SELECT event, details FROM ml_evidence WHERE source=? AND tier=?
+           AND event BETWEEN ? AND ?""",
+        (source, tier, start, end),
+    )
+    for event, raw in rows:
+        try:
+            proof = json.loads(raw)
+            if (
+                proof["state"] != "ready"
+                or proof["uid"] != uid
+                or proof["bounds"] != [start, end]
+                or proof["version"] != KDA_VERSION
+            ):
+                continue
+            hits = proof["banners"]
+            if [event, tier] not in hits:
+                continue
+            samples = list(zip(proof["ts"], proof["kda"], proof["cuts"], strict=True))
+            result = confirm(samples, event, tier, hits)
+            if (
+                result.state == "ready"
+                and result.layout == proof["layout"]
+                and list(result.times) == proof["changes"]
+                and start < result.times[0]
+                and result.times[-1] < end
+            ):
+                return True
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+            AttributeError,
+            OverflowError,
+        ):
+            continue
+    return False
+
+
+def quarantine_unverified(db):
+    # Only unshown clips. Existing owner decisions edit a message already in the chat.
+    rows = db.execute("""SELECT uid,source,start,end,tier,version FROM ml_selection
+        WHERE state='ready' AND uid NOT IN (SELECT uid FROM ml_shown)""").fetchall()
+    for uid, source, a, b, tier, version in rows:
+        if version != KDA_VERSION or not personal_series(db, uid, source, a, b, tier):
+            db.execute(
+                """UPDATE ml_selection SET state='review',reason='Личная серия не подтверждена'
+                WHERE uid=? AND state='ready' AND uid NOT IN (SELECT uid FROM ml_shown)""",
+                (uid,),
+            )
+
+
 def filter_queue(db):
     with db:
         db.execute(
@@ -68,8 +125,7 @@ def filter_queue(db):
             + "))",
             HEROES,
         )
-
-
+        quarantine_unverified(db)
         prune_overlaps(db)
 
 
@@ -251,10 +307,12 @@ def choose(db):
     ]
     rows = db.execute(
         """SELECT uid,source,hero,start,end,tier,score,reason FROM ml_selection
-      WHERE state='ready' AND tier BETWEEN 3 AND 5 AND source NOT IN (SELECT source FROM holds)
+      WHERE state='ready' AND version=? AND uid NOT IN (SELECT uid FROM ml_shown)
+      AND tier BETWEEN 3 AND 5 AND source NOT IN (SELECT source FROM holds)
       AND source NOT IN (SELECT source FROM rejected_recordings)
       AND source IN (SELECT id FROM ml_dates WHERE uploaded>='20260101')
-      ORDER BY created"""
+      ORDER BY created""",
+        (KDA_VERSION,),
     ).fetchall()
     rows = [r for r in rows if r[2] in HEROES and all(p.is_file() for p in files(r[0]))]
     if not rows:
@@ -415,6 +473,12 @@ def prepare(
         started = time.monotonic()
         evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse)
         measured(db, "проверка серии", started)
+        cuts = [m > 50 for m in motion]
+        nearby = [(t, n) for t, n in hits if event - 45 <= t <= event + 2]
+        if evidence.state == "ready":
+            evidence = confirm(
+                list(zip(ts, reads, cuts, strict=True)), event, tier, nearby
+            )
         state = evidence.state
         if evidence.times:
             first, timing = evidence.times[0], "KDA"
@@ -477,11 +541,14 @@ def prepare(
             changes=evidence.times,
             ts=ts,
             kda=reads,
+            cuts=cuts,
+            banners=nearby,
         )
         if state == "review":
             reason += " · начало: " + timing
         if state in ("ready", "review"):
             uid = hashlib.sha256(f"{key}:{event}".encode()).hexdigest()[:24]
+            details.update(uid=uid, bounds=[a, b], version=KDA_VERSION)
             full, preview = files(uid)
             pulse()
             render_start = time.monotonic()
@@ -534,8 +601,8 @@ def prepare(
                 if sequence:
                     db.execute("INSERT INTO ml_sequence VALUES(?,?)",(uid,sequence))
                 db.execute(
-                    """INSERT INTO ml_selection(uid,source,hero,start,end,tier,state,score,reason,fingerprint,created)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    """INSERT INTO ml_selection(uid,source,hero,start,end,tier,state,score,reason,fingerprint,created,version)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         uid,
                         key,
@@ -548,6 +615,7 @@ def prepare(
                         reason + " · " + why,
                         sig,
                         time.time(),
+                        KDA_VERSION,
                     ),
                 )
                 db.execute(
@@ -580,10 +648,11 @@ def remaining(db):
 
 
 def send_review(db, api, owner, *, batch=False):
+    # Uncertain footage is available only through the explicit /review_video command.
+    if batch:
+        return False
     with db:
         db.execute("BEGIN IMMEDIATE")
-        if batch and not remaining(db):
-            return False
         prune_overlaps(db)
         recent = [
             h
@@ -604,14 +673,13 @@ def send_review(db, api, owner, *, batch=False):
             r for r in rows if r[1] in HEROES and all(p.is_file() for p in files(r[0]))
         ]
         if not rows:
-            if not batch:
-                api(
-                    "sendMessage",
-                    json=dict(
-                        chat_id=owner,
-                        text="Новых спорных сцен пока нет. Проверь ранее присланные сообщения.",
-                    ),
-                )
+            api(
+                "sendMessage",
+                json=dict(
+                    chat_id=owner,
+                    text="Новых спорных сцен пока нет. Проверь ранее присланные сообщения.",
+                ),
+            )
             return False
         if recent:
             rows = [r for r in rows if r[1] != recent[0]] or rows
@@ -621,7 +689,6 @@ def send_review(db, api, owner, *, batch=False):
                         - (8 if "начало: запас" in r[3] else 0)
         )
         db.execute("INSERT INTO ml_shown VALUES(?,?,NULL)", (uid, time.time()))
-        number = f"{11-remaining(db)}/10 · " if batch else ""
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_ai'").fetchone():
         note = db.execute(
             "SELECT answer FROM ml_ai WHERE kind='video' AND ref=?", (uid,)
@@ -635,7 +702,7 @@ def send_review(db, api, owner, *, batch=False):
             files={"video": f},
             data={
                 "chat_id": owner,
-                "caption": f"{number}Проверка · по названию: {hero} · серия {tier}? {why}",
+                "caption": f"Ручная проверка · по названию: {hero} · серия {tier}? {why}",
                 "reply_markup": json.dumps(review_markup(uid)),
             },
         )
@@ -719,7 +786,7 @@ def decide(db, data, mid=None):
             "SELECT tier,score,reason,msg,hero FROM ml_selection LEFT JOIN ml_shown USING(uid) WHERE uid=? AND state='review'",
             (uid,),
         ).fetchone()
-        if not row or (mid is not None and mid != row[3]):
+        if not row or not row[3] or mid != row[3]:
             return "Уже обработано или идёт перемонтаж"
         old, points, reason, msg, hero = row
         if hero not in HEROES or not 3 <= old <= 5:
@@ -912,11 +979,26 @@ def deliver(db, bot, owner):
             return False
         row = choose(db)
         if not row:
-            return remaining(db) > 0 and send_review(db, bot.api, owner, batch=True)
+            return False
     uid, source, hero, a, b, tier, score_value, reason = row
     full, preview = files(uid)
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if existing is None:
+            current = db.execute(
+                """SELECT source,hero,start,end,tier FROM ml_selection
+                WHERE uid=? AND state='ready' AND version=?
+                AND uid NOT IN (SELECT uid FROM ml_shown)""",
+                (uid, KDA_VERSION),
+            ).fetchone()
+            if current != (source, hero, a, b, tier):
+                return False
+            if not personal_series(db, uid, source, a, b, tier):
+                db.execute(
+                    "UPDATE ml_selection SET state='review',reason='Личная серия не подтверждена' WHERE uid=?",
+                    (uid,),
+                )
+                return False
         prune_overlaps(db)
         if not db.execute(
             "UPDATE ml_selection SET state='sending' WHERE uid=? AND state='ready'",

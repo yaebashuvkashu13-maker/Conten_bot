@@ -690,8 +690,8 @@ def more_videos(db,owner):
         ready=reserve.unseen(db,"ready")
         review=reserve.unseen(db)
         note=(f"Осталось {reserve.remaining(db)} из 10. Готово {ready}. Новых на проверку {review}. "
-              "Если готовых не хватит, пришлю спорные сцены с пометкой «Проверка». "
-              "Подтверждение серии открывает кнопки оценки, без публикации.")
+              "Присылаю только серии от 3 личных убийств, подтверждённые по K/D/A. "
+              "Если не хватит, дождусь новых. Спорные сцены отдельно по /review_video.")
         api("sendMessage",json=dict(chat_id=owner,text=note))
         return
     api("sendMessage",json=dict(chat_id=owner,text=note))

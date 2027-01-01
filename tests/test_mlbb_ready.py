@@ -1,3 +1,4 @@
+import json
 import os, sys, sqlite3, tempfile, unittest, subprocess
 from pathlib import Path
 from unittest.mock import patch, Mock
@@ -70,6 +71,42 @@ class Counter(unittest.TestCase):
                 e, *_ = c.inspect(path, 13, 3, lambda: None)
                 self.assertEqual((e.state, e.layout), ("ready", layout), str(e))
 
+    def test_icon_triples(self):
+        images = []
+        for n in (5, 10, 11, 15):
+            img = np.zeros((51, 326, 3), np.uint8)
+            for x, anchor, digit in zip((22, 78, 129), c.ANCHORS[0], (n, 2, 4)):
+                img[15:33, x : x + 16] = anchor[:, :, None] * 240
+                cv2.putText(
+                    img,
+                    str(digit),
+                    (x + 18, 31),
+                    0,
+                    0.65,
+                    (255, 255, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+            images.append(img)
+        self.assertEqual(
+            list(c.read_sheet(images)), [(n, 2, 4) for n in (5, 10, 11, 15)]
+        )
+
+    def test_assist_by_banner_and_mismatched_progression(self):
+        for mode in c.REGIONS:
+            seq = self.series(mode)
+            self.assertEqual(c.confirm(seq, 8, 3, [(5.5, 2), (8, 3)]).state, "ready")
+            self.assertEqual(c.confirm(seq, 8, 3, [(3, 2), (8, 3)]).state, "review")
+            seq = [
+                (t, {mode: (d[mode][0], 2, 3 + int(t >= 8))}, cut) for t, d, cut in seq
+            ]
+            self.assertEqual(c.confirm(seq, 8, 3).state, "review")
+            seq = [
+                (t, {mode: (min(6, d[mode][0]), 2, 3 + int(t >= 8))}, cut)
+                for t, d, cut in seq
+            ]
+            self.assertEqual(c.confirm(seq, 8, 3).state, "reject")
+
     def test_timing(self):
         self.assertEqual(c.verify(self.series(), 11, 3).state, "review")
 
@@ -123,6 +160,28 @@ class Queue(unittest.TestCase):
             self.db.execute("insert into ml_dates values(?,'20260101')", (uid,))
             self.db.execute("insert into ml_heroes values(?,?)", (uid, hero))
 
+            if state == "ready":
+                samples = Counter().series()
+                proof = dict(
+                    version=r.KDA_VERSION,
+                    state="ready",
+                    uid=uid,
+                    layout="live",
+                    bounds=[2, 16],
+                    banners=[[8, 3]],
+                    changes=[3, 5.5, 8],
+                    ts=[t for t, _, _ in samples],
+                    cuts=[False] * len(samples),
+                    kda=[v for _, v, _ in samples],
+                )
+                self.db.execute(
+                    "insert into ml_evidence values(?,8,3,?)", (uid, json.dumps(proof))
+                )
+                self.db.execute(
+                    "update ml_selection set version=? where uid=?",
+                    (r.KDA_VERSION, uid),
+                )
+
     def test_reserve(self):
         for i in range(30):
             self.put(str(i))
@@ -170,8 +229,12 @@ class Queue(unittest.TestCase):
         self.put("a", state="review")
         self.assertFalse(r.choose(self.db))
         r.decide(self.db, "kda:yes:a")
-        r.decide(self.db, "kda:no:a")
-        self.assertTrue(r.choose(self.db))
+        self.assertEqual(r.count(self.db, "review"), 1)
+        self.assertTrue(r.send_review(self.db, bot.api, 123))
+        r.decide(self.db, "kda:yes:a", 123)
+        r.decide(self.db, "kda:no:a", 123)
+        self.assertTrue(r.deliver(self.db, bot, 123))
+        self.assertEqual(bot.api.call_args.args[0], "editMessageCaption")
 
     def test_prepare_retry_duplicate_and_legacy_history(self):
         src = "source"
@@ -183,7 +246,10 @@ class Queue(unittest.TestCase):
             list(range(20)),
             [24] * 20,
             [img] * 20,
-            [],
+            [
+                {"live": (4 + int(i >= 11) + int(i >= 13) + int(i >= 16), 2, 3)}
+                for i in range(20)
+            ],
         )
 
         def render(path, full, *a, **kw):
@@ -202,7 +268,11 @@ class Queue(unittest.TestCase):
                     "streams": [dict(codec_type="video", height=1080)],
                 },
             ),
-            patch.object(r, "inspect", return_value=stub),
+            patch.object(
+                r,
+                "inspect",
+                side_effect=[stub, (stub[0], [t + 50 for t in stub[1]], *stub[2:])],
+            ),
             patch.object(r, "frames_present", return_value=True),
             patch.object(r.mix, "render", side_effect=render) as renderer,
             patch.object(r.mix, "make_preview", side_effect=preview),
@@ -313,7 +383,9 @@ class Queue(unittest.TestCase):
         self.assertEqual(r.CFG["review_limit"],40)
         self.assertEqual(mlbb_agent.period(self.db,r.dt.datetime(2026,1,1,12,2,tzinfo=r.MSK)),"video")
         with patch.object(r.shutil, "disk_usage", return_value=Mock(free=2_000_000_000)):
-            self.assertTrue(r.deliver(self.db,bot,123))
+            self.assertFalse(r.deliver(self.db, bot, 123))
+            bot.api.assert_not_called()
+            self.assertTrue(r.send_review(self.db, bot.api, 123))
         self.assertEqual(r.unseen(self.db),0)
         self.assertEqual(r.awaiting(self.db),13)
         self.assertIn("Telegram",r.speed_stats(self.db))
@@ -597,21 +669,67 @@ class Queue(unittest.TestCase):
         self.assertEqual(r.count(self.db, "review"), 1)
         self.assertEqual(r.files("a")[0].read_bytes(), b"mp4")
 
-    def test_fill_ten(self):
+    def test_only_confirmed_fill_ten(self):
         self.put("confirmed")
         for i in range(12):
             self.put(str(i), "Ling" if i % 2 else "Lancelot", "review")
         self.db.execute("insert into video_requests values(1,10)")
         self.db.commit()
         bot.api.side_effect = [{"message_id": i} for i in range(1, 14)]
-        for _ in range(10):
+        self.assertTrue(r.deliver(self.db, bot, 123))
+        self.assertFalse(r.deliver(self.db, bot, 123))
+        self.assertFalse(r.send_review(self.db, bot.api, 123, batch=True))
+        self.assertEqual(r.remaining(self.db), 9)
+        self.assertEqual(bot.api.call_count, 1)
+        self.assertEqual(r.unseen(self.db), 12)
+        for i in range(9):
+            self.put("verified" + str(i))
             self.assertTrue(r.deliver(self.db, bot, 123))
         self.assertFalse(r.deliver(self.db, bot, 123))
         self.assertEqual(r.remaining(self.db), 0)
-        self.assertEqual(r.count(self.db, "review"), 12)
-        uid = self.db.execute("select uid from ml_shown limit 1").fetchone()[0]
-        r.decide(self.db, "kda:yes:" + uid)
-        self.assertTrue(r.deliver(self.db, bot, 123))
-        self.assertEqual(bot.api.call_args.args[0], "editMessageCaption")
         self.assertEqual(r.offered(self.db), 10)
-        self.assertFalse(r.deliver(self.db, bot, 123))
+        self.assertEqual(r.unseen(self.db), 12)
+        self.assertEqual(bot.api.call_count, 10)
+
+    def test_old_queue_and_missing_proof(self):
+        self.put("legacy")
+        self.put("missing")
+        self.put("bad")
+        self.put("good")
+        self.db.execute("update ml_selection set version='kda-v2' where uid='legacy'")
+        self.db.execute("delete from ml_evidence where source='missing'")
+        self.db.execute("update ml_evidence set details='{' where source='bad'")
+        self.db.commit()
+        r.init(self.db)
+        self.assertEqual(r.count(self.db), 1)
+        self.assertEqual(r.count(self.db, "review"), 3)
+        self.assertEqual(r.choose(self.db)[0], "good")
+        self.assertTrue(all(f.exists() for f in r.files("legacy")))
+
+    def test_last_gate_rechecks_personal_increments(self):
+        for uid in ("assists", "wrong_tier", "cut", "missing", "wrong_bounds"):
+            self.put(uid)
+            proof = json.loads(
+                self.db.execute(
+                    "select details from ml_evidence where source=?", (uid,)
+                ).fetchone()[0]
+            )
+            if uid == "assists":
+                for item in proof["kda"]:
+                    item["live"] = [4, 2, item["live"][0]]
+            elif uid == "wrong_tier":
+                self.db.execute("update ml_selection set tier=4 where uid=?", (uid,))
+            elif uid == "cut":
+                proof["cuts"][13] = True
+            elif uid == "wrong_bounds":
+                self.db.execute("update ml_selection set start=6 where uid=?", (uid,))
+            else:
+                del proof["kda"]
+            self.db.execute(
+                "update ml_evidence set details=? where source=?",
+                (json.dumps(proof), uid),
+            )
+            self.db.commit()
+            self.assertFalse(r.deliver(self.db, bot, 123))
+            bot.api.assert_not_called()
+        self.assertEqual(r.count(self.db, "review"), 5)
