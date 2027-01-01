@@ -1,4 +1,4 @@
-name: Check distinct guide windows
+name: Deploy guide sources and verify queue
 on:
   push:
     branches: [metro-visual]
@@ -15,11 +15,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 783fe6bbd6f9d3c80133d9eb3e1450eec626344f
+          ref: b58e291351c7e7ae2203556baf28f3e4eeec3ea9
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          ref: 2aeaba50ff3d1fd6f5e523eb2979fdfc6341c328
+          ref: 783fe6bbd6f9d3c80133d9eb3e1450eec626344f
           path: base
       - name: Prepare SSH client
         run: |
@@ -77,33 +77,24 @@ jobs:
           cp "$app/mlbb_takes.py" "$app/mlbb_guides.py" "$app/mlbb_montage.py" "$app/guide_channels.txt" previous/
           trap 'cp previous/* "$app/";systemctl restart metro' ERR
           install -m644 scripts/* "$app/"
-          (cd "$wd" && runuser -u metro-bot -- env PYTHONPATH=$app "$py" -B - <<'PY'
-          import mlbb_guides as g
-          db=g.connect()
-          if not db.execute("select 1 from clips where status='review' and instr(draft,'Перевод фрагмента')>0").fetchone():
-              g.request_now(db)
-          print("Probe pending",db.execute('select count(*) from guide_now').fetchone())
-          PY
-          )
           systemctl restart metro
           sleep 20
           systemctl is-active --quiet metro
           for f in scripts/*;do cmp "$f" "$app/${f##*/}";done
-          runuser -u metro-bot -- env PYTHONPATH=$app "$py" -B -c 'import mlbb_news,mlbb_guides,mlbb_montage,mlbb_agent,mlbb_takes;assert len(mlbb_guides.CHANNELS)==8'
-          trap - ERR
-          cd "$wd"
-          runuser -u metro-bot -- python3 - <<'PY'
-          import sqlite3,time
-          db=sqlite3.connect('file:guides.sqlite3?mode=ro',uri=True)
-          for i in range(75):
-              count=db.execute("select count(*) from clips where status='review' and instr(draft,'Перевод фрагмента')>0 and msg is not null").fetchone()[0]
-              q=db.execute("select count(*),sum(n) from guide_now").fetchone()
-              print('Probe results',count,q,db.execute("select reason,count(*) from guide_checks group by reason").fetchall(),flush=True)
-              if count:
-                  print("Probe delivered", db.execute("select count(*) from clips where status='review' and instr(draft,'?t=217')>0 and msg is not null and instr(draft,'Превью недоступно')=0").fetchone()[0])
-                  break
-              time.sleep(10)
+          runuser -u metro-bot -- env PYTHONPATH=$app "$py" -B -c 'import mlbb_news,mlbb_guides,mlbb_montage,mlbb_agent,mlbb_takes;assert len(mlbb_guides.CHANNELS)==7'
+          (cd "$wd" && runuser -u metro-bot -- env PYTHONPATH=$app "$py" -B - <<'PY'
+          import mlbb_guides as g
+          with g.closing(g.connect()) as db:
+              feeds = {r[0] for r in db.execute("SELECT name FROM feeds")}
+              assert feeds == set(g.CHANNELS) and len(feeds) == 7
+              assert 'zedelmlbb2284' not in feeds
+              author = "lower(ltrim(author,'@'))='zedelmlbb2284'"
+              assert not db.execute("SELECT 1 FROM clips WHERE "+author+" AND status IN ('new','retry','skip','no_evidence','review')").fetchone()
+              assert not db.execute("SELECT 1 FROM guide_now JOIN clips ON id=k WHERE "+author).fetchone()
+              excluded = db.execute("SELECT count(*) FROM clips WHERE "+author+" AND status='excluded'").fetchone()[0]
+              print("Probe active",len(feeds),"excluded",excluded,"pending 0")
           PY
-          journalctl -u metro --since '12 minutes ago' --no-pager | grep -oE '(Guide window |Guide preview |Stage analysis failed |Manual guide analysis )[a-zA-Z]+' | tail -6 || true
+          )
           systemctl is-active --quiet metro
+          trap - ERR
           UP
