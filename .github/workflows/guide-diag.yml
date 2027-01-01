@@ -48,12 +48,13 @@ jobs:
           import mlbb_montage as m,sqlite3,json
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
           import subprocess,base64,requests,mlbb_guides as g
-          import inspect
           db=g.connect()
-          db.execute("create temp table guide_checks(clip,sec,reason,retry)")
-          src_code=inspect.getsource(g.hud).replace("valid=moving=0","valid=moving=0; signal=[]").replace("valid+=int", "signal.append([int(hero),int(mini),int(buttons)]); valid+=int").replace("return valid,moving","return np.sum(signal,axis=0).tolist(),moving")
-          exec(src_code)
-          for k,a,src in g.cached_candidates(db):
-              for sec,local in g.windows(db,k):
-                  print("Probe features",sec,hud(src,sec),bool(g.ADVICE.search(local)),flush=True)
+          import re
+          for k,state in db.execute("select id,status from clips where status in ('new','retry','no_evidence') and id not in (select id from supplied)"):
+              if not (g.cache.GUIDES/(k+'.media')).exists():continue
+              print('Probe source',state,db.execute("select count(*),sum(length(lines)),sum(prob>0.8) from guide_minutes where clip=?",(k,)).fetchone())
+              parts=[pair for raw, in db.execute("select lines from guide_minutes where clip=? and lang='en' and prob>=0.8 order by start",(k,)) for pair in json.loads(raw)]
+              for sec,t in parts:
+                  if sec>=110 and len(t.split())>=4:
+                      print('Probe segment',sec,len(t.split()),[x for x in 'fight use invade rotation attack can should need take buff blue push damage skill jungle team wait go because after first start before know kill enemy level lane clear'.split() if x in t.lower().split()])
           PY
