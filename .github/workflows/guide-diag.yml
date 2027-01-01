@@ -51,16 +51,9 @@ jobs:
           import inspect
           db=g.connect()
           db.execute("create temp table guide_checks(clip,sec,reason,retry)")
-          real=g.requests.post
-          def measure(*args,**kw):
-              r=real(*args,**kw)
-              obj=json.loads(r.json()['response'])
-              v=obj.get('voice','')
-              print('Probe output',obj.get('useful') is True,len(v.split()),len(v),bool(g.GENERIC.search(v)),bool(g.AD.search(v)),g.repeated(v),flush=True)
-              return r
-          g.requests.post=measure
+          src_code=inspect.getsource(g.hud).replace("valid=moving=0","valid=moving=0; signal=[]").replace("valid+=int", "signal.append([int(hero),int(mini),int(buttons)]); valid+=int").replace("return valid,moving","return np.sum(signal,axis=0).tolist(),moving")
+          exec(src_code)
           for k,a,src in g.cached_candidates(db):
               for sec,local in g.windows(db,k):
-                  if sec==125:
-                      print('Probe input',len(local.split()),bool(g.ADVICE.search(local)),bool(g.translate_play(local)),flush=True)
+                  print("Probe features",sec,hud(src,sec),bool(g.ADVICE.search(local)),flush=True)
           PY
