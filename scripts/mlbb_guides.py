@@ -27,7 +27,21 @@ def connect():
     CREATE TABLE IF NOT EXISTS supplied(id TEXT PRIMARY KEY,fid TEXT);
     CREATE TABLE IF NOT EXISTS throttle(id INTEGER PRIMARY KEY,due REAL);
     """)
-    db.executemany("INSERT OR IGNORE INTO feeds VALUES(?,0,'waiting')",[(x,) for x in CHANNELS])
+    # Retire pending work together with removed feeds, preserving approved edits and history.
+    if not CHANNELS:
+        db.close()
+        raise ValueError("Empty guide channel configuration")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.executemany("INSERT OR IGNORE INTO feeds VALUES(?,0,'waiting')",[(x,) for x in CHANNELS])
+        for (name,) in db.execute("SELECT name FROM feeds").fetchall():
+            if name in CHANNELS:
+                continue
+            author = name.lstrip('@').lower()
+            db.execute("DELETE FROM guide_now WHERE k IN (SELECT id FROM clips WHERE lower(ltrim(author,'@'))=?)",(author,))
+            db.execute("""UPDATE clips SET status='excluded' WHERE lower(ltrim(author,'@'))=?
+                          AND status IN ('new','retry','no_evidence','skip','review')""",(author,))
+            db.execute("DELETE FROM feeds WHERE name=?",(name,))
     return db
 
 def scan(db,name,now):
@@ -630,6 +644,8 @@ def intake(msg,owner):
         if not info:
             if fid:save(fid=fid)
             return 'Ссылки нет среди кандидатов. Выбери ролик из /guides.'
+        if info[1]=='excluded':
+            return 'Канал исключён из источников. Выбери другой ролик из /guides.'
         if info[1] not in ('new','retry','skip','no_evidence'):
             return 'Этот сценарий уже обработан.'
         if not fid:

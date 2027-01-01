@@ -11,6 +11,28 @@ class Guides(unittest.TestCase):
         self.addCleanup(os.chdir,old)
         os.chdir(folder.name)
         self.api=Mock(return_value={'message_id':22})
+
+    def test_removed_channel_drops_cached_and_queued_work_only(self):
+        old = 'zedelmlbb2284'
+        self.assertNotIn(old,g.CHANNELS)
+        pending = ('new','retry','no_evidence','skip','review')
+        kept = ('approved','rendered','rejected')
+        with patch.object(g,'CHANNELS',g.CHANNELS+[old]), closing(g.connect()) as db:
+            db.executemany("INSERT INTO clips(id,author,status) VALUES(?,?,?)",
+                           [(k,'@'+old.upper(),k) for k in pending+kept])
+            db.execute("INSERT INTO clips(id,author) VALUES('other',?)",(g.CHANNELS[0],))
+            db.executemany("INSERT INTO guide_now VALUES(?,1)",[('new',),('other',)])
+        for _ in range(2):
+            with closing(g.connect()) as db:
+                self.assertEqual({r[0] for r in db.execute("SELECT name FROM feeds")},set(g.CHANNELS))
+                self.assertEqual(db.execute("SELECT * FROM guide_now").fetchall(),[('other',1)])
+                states = dict(db.execute("SELECT id,status FROM clips"))
+                self.assertEqual(states['other'],'new')
+                for k in pending:
+                    self.assertEqual(states[k],'excluded')
+                for k in kept:
+                    self.assertEqual(states[k],k)
+
     @patch.object(g,'ask')
     def test_loops(self,ask):
         self.assertIsNone(g.compose('abcdefghijk','test',[(60,'बच्चा बने बच्चा '+'प्रटा '*30)]))
@@ -53,7 +75,7 @@ class Guides(unittest.TestCase):
     @patch.object(g.cache,"budget",return_value=2000000000)
     def test_review(self,*args):
         with closing(g.connect()) as db:
-            self.assertEqual(db.execute('select count(*) from feeds').fetchone()[0],8)
+            self.assertEqual(db.execute('select count(*) from feeds').fetchone()[0],len(g.CHANNELS))
             db.execute("update feeds set due=9999999999")
             db.execute("insert into clips(id,author,due) values('abcdefghijk','test',0)")
             g.cache.GUIDES.mkdir(parents=True)
