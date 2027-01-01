@@ -369,3 +369,62 @@ def mix(batch, script, api, fetch, root):
     out = root / "mixed.wav"
     assemble(takes, spans, out)
     return out, " → ".join(str(i) for i, _, _ in spans)
+
+
+def suppress_breaths(samples):
+    """Lower sustained unvoiced gaps without removing time or cutting words."""
+    import numpy as np
+
+    hop = RATE // 100
+    frames = np.lib.stride_tricks.sliding_window_view(
+        np.pad(samples, (2 * hop, 2 * hop)), 4 * hop
+    )[::hop]
+    # Detect periodic speech in 40 ms windows. Work in small batches on VPS.
+    levels, periodic = [], []
+    for pos in range(0, len(frames), 128):
+        block = frames[pos:pos + 128, ::3].astype(np.float32)
+        levels.extend(np.sqrt(np.mean(block**2, axis=1)))
+        power = np.abs(np.fft.rfft(block, n=1280))**2
+        ac = np.fft.irfft(power, axis=1)
+        periodic.extend(ac[:, 40:245].max(axis=1) / np.maximum(ac[:, 0], 1e-10))
+    levels = np.asarray(levels)
+    ref = max(1e-5, np.percentile(levels, 90))
+    speech = (levels > .48 * ref) | ((np.asarray(periodic) > .32) & (levels > .055 * ref))
+    if speech.sum() < 10:
+        return samples
+    gain = np.ones(len(levels))
+    edges = np.flatnonzero(np.diff(np.r_[False, ~speech, False]))
+    for left, right in edges.reshape(-1, 2):
+        # Keep consonants next to vowels. Never gate short inter-syllable pauses.
+        if right - left < 26:
+            continue
+        a = left + 9 if left else 0
+        b = right - 10 if right < len(levels) else right
+        if b > a:
+            gain[a:b] = .08 if np.median(levels[a:b]) < .06 * ref else .18
+    ramp = np.hanning(11)
+    gain = np.convolve(np.pad(gain, 5, mode="edge"), ramp / ramp.sum(), mode="valid")
+    return samples * np.interp(np.arange(len(samples)), np.arange(len(gain))*hop, gain)
+
+
+def clean_voice(src, out):
+    """One bounded cleanup pass for single, whole and spliced takes."""
+    import numpy as np
+
+    # afftdn has 25 ms latency at 48 kHz. Flush the tail before trimming it.
+    filters = ("aresample=48000,highpass=f=75,apad=pad_len=1200,"
+               "afftdn=nr=9:nf=-48:tn=1:gs=5,atrim=start_sample=1200")
+    raw = subprocess.check_output([
+        "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+        "-i", str(src), "-vn", "-t", "61", "-ac", "1", "-af", filters,
+        "-ar", str(RATE), "-f", "f32le", "-"
+    ], timeout=45)
+    samples = np.frombuffer(raw, dtype="<f4")
+    if len(samples) < RATE or not np.isfinite(samples).all():
+        raise ValueError("invalid narration")
+    signal = suppress_breaths(samples)
+    signal = signal * min(1., .97 / max(.001, float(np.max(np.abs(signal)))))
+    with wave.open(str(out), "wb") as f:
+        f.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+        f.writeframes(np.rint(signal * 32767).astype("<i2").tobytes())
+    return out

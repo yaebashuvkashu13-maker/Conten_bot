@@ -103,3 +103,31 @@ class Batch(unittest.TestCase):
         self.assertEqual(t.whole_take(takes,"у черепахи пора помочь леснику"),2)
         with self.assertRaises(ValueError):
             t.whole_take({1:sample("шум "*10,.9)},line)
+
+class VoiceCleanup(unittest.TestCase):
+    def test_breath_and_consonants(self):
+        import numpy as np
+        rng = np.random.default_rng(42)
+        x = .18 * np.sin(np.arange(t.RATE*3)*2*np.pi*175/t.RATE)
+        x[t.RATE:2*t.RATE] = rng.normal(0,.022,t.RATE)
+        y = t.suppress_breaths(x)
+        self.assertEqual(len(y),len(x))
+        self.assertLess(np.std(y[65000:80000]),.005)
+        np.testing.assert_allclose(x[:50500],y[:50500],atol=1e-6)
+        np.testing.assert_allclose(x[94000:],y[94000:],atol=1e-6)
+
+    def test_timing(self):
+        import numpy as np
+        import wave
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"test.wav"
+            x=np.zeros(t.RATE*2+131,dtype="<i2")
+            x[12000]=26000
+            with wave.open(str(path),"wb") as w:
+                w.setparams((1,2,t.RATE,0,"NONE","not compressed"))
+                w.writeframes(x.tobytes())
+            out=t.clean_voice(path,path.with_name("clean.wav"))
+            with wave.open(str(out)) as w:
+                self.assertEqual(w.getnframes(),len(x))
+                y=np.frombuffer(w.readframes(len(x)),dtype="<i2")
+                self.assertEqual(np.argmax(y),12000)

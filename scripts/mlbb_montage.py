@@ -341,6 +341,8 @@ def plan(db, mode, video, length):
 
 
 def render(src, spans, voice, out):
+    from mlbb_takes import clean_voice
+    voice = clean_voice(voice, out.with_suffix(".clean.wav"))
     args = ["ffmpeg", "-v", "error", "-nostdin", "-filter_complex_threads", "2"]
     chain = ""
     for i, (start, n) in enumerate(spans):
@@ -376,7 +378,7 @@ def render(src, spans, voice, out):
             "-map",
             f"{len(spans)}:a:0",
             "-af",
-            "highpass=f=75,loudnorm=I=-16:TP=-2:LRA=7",
+            "loudnorm=I=-16:TP=-2:LRA=7",
             "-ar",
             "48000",
             "-c:a",
