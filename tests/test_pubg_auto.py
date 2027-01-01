@@ -14,6 +14,25 @@ import pubg_auto as bot
 
 
 class VideoTimes(unittest.TestCase):
+    def test_youtube_off(self):
+        with patch.object(bot.requests,"request") as req:
+            with self.assertRaises(ValueError):
+                bot.publish_reel(1,"test",("youtube",))
+            req.assert_not_called()
+        import mlbb_news
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp:
+            video=Path(tmp)/"test.mp4"
+            video.write_bytes(b"test")
+            config=Mock()
+            config.read_text.return_value='{"zernio":"test"}'
+            with patch.object(mlbb_news,"CONFIG",config), patch.object(bot.mlbb_tag,"final",return_value=video), patch.object(bot.requests,"put",return_value=Mock(status_code=200)), patch.object(bot.requests,"request") as req:
+                req.return_value.json.side_effect=[
+                    dict(accounts=[dict(platform=p,accountId=p,canPost=True) for p in ("youtube","instagram")]),
+                    dict(uploadUrl="dummy",publicUrl="dummy"),dict(post={"_id":"ok","status":"published"})]
+                bot.publish_reel(1,"test",("youtube","instagram"))
+                self.assertEqual(req.call_args.kwargs["json"]["platforms"],[dict(platform="instagram",accountId="instagram")])
+
     def test_download(self):
         import sqlite3
         db=sqlite3.connect(":memory:")
@@ -50,7 +69,7 @@ class VideoTimes(unittest.TestCase):
             slots=[s for s, in db.execute("SELECT slot FROM reels WHERE slot IS NOT NULL ORDER BY id")]
             self.assertEqual(slots,[start+h*3600+offset for offset in (0,30) for h in (1,4,9)])
             self.assertEqual([bot.platforms(s) for s in slots],
-                             [("youtube","instagram")]*3+[("instagram",)]*3)
+                             [("instagram",)]*6)
             self.assertEqual(bot.book(db,start,extra=True),start+25*3600+30)
             self.assertEqual(db.execute("SELECT id FROM tiktok_queue ORDER BY id").fetchall(),[(0,),(1,),(2,)])
             with patch.object(bot,'vk_send',return_value='submitted') as upload:

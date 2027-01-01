@@ -633,7 +633,7 @@ def choices(key, state, slot=None):
     elif state=="skip":
         items = [("Пропущено","info")]
     elif state=="liked":
-        items = [("Опубликовать · ВК · 6 в IG · 3 в YT и TikTok","postall"),("Пропустить","skip")]
+        items = [("Опубликовать · ВК · 6 в IG · 3 в TikTok","postall"),("Пропустить","skip")]
     else:
         items = [("❤️ Весь ролик","like"),("Пропустить ролик","skip")]
     return [dict(text=t,callback_data=f"reel:{a}:{key}") for t,a in items]
@@ -652,7 +652,7 @@ def ig_extra(slot):
 
 
 def platforms(slot):
-    return ("instagram",) if ig_extra(slot) else ("youtube", "instagram")
+    return ("instagram",)
 
 
 def book(db, now, extra=False):
@@ -841,7 +841,7 @@ def reel_action(db,q,owner):
         label=dt.datetime.fromtimestamp(vk[0],MSK).strftime("VK · %d.%m %H:%M МСК")
         rows.append([dict(text=label,callback_data=f"reel:info:{k}")])
         if slot:
-            rows.append([dict(text=dt.datetime.fromtimestamp(slot,MSK).strftime(("Instagram" if ig_extra(slot) else "YT + IG + TikTok" if db.execute("SELECT 1 FROM tiktok_queue WHERE id=?",(k,)).fetchone() else "YouTube + Instagram")+" · %d.%m %H:%M"),callback_data=f"reel:info:{k}")])
+            rows.append([dict(text=dt.datetime.fromtimestamp(slot,MSK).strftime(("Instagram" if ig_extra(slot) else "IG + TikTok" if db.execute("SELECT 1 FROM tiktok_queue WHERE id=?",(k,)).fetchone() else "Instagram")+" · %d.%m %H:%M"),callback_data=f"reel:info:{k}")])
     else:
         rows.append(choices(k,state,slot))
     rows.append(download_row(k))
@@ -855,7 +855,11 @@ def reel_action(db,q,owner):
     return {"liked":"Ролик понравился","skip":"Пропущено","submitted":"Передано в Zernio","check":"Проверь Zernio"}.get(state,"Обрабатывается")
 
 
-def publish_reel(k,title,targets_for_post=("youtube","instagram")):
+def publish_reel(k,title,targets_for_post=("instagram",)):
+    # Enforce the pause even for callers passing an old destination list.
+    if "instagram" not in targets_for_post:
+        raise ValueError("No enabled destination")
+    targets_for_post=("instagram",)
     import mlbb_news
     token=json.loads(mlbb_news.CONFIG.read_text())["zernio"]
     def z(path,body=None):
@@ -869,8 +873,6 @@ def publish_reel(k,title,targets_for_post=("youtube","instagram")):
         account,=[a for a in accounts if a["platform"]==p and a.get("canPost") is True
                   and a.get("tokenValid") is not False and not a.get("needsReconnect")]
         target=dict(platform=p,accountId=account["accountId"])
-        if p=="youtube":
-            target["platformSpecificData"]=dict(title=title[:95],visibility="public")
         targets.append(target)
     path=mlbb_tag.final(OUT/f"{k}.mp4")
     media=z("media/presign",dict(filename=path.name,contentType="video/mp4",size=path.stat().st_size))
@@ -957,7 +959,7 @@ def publisher(owner):
             elif row:
                 try:
                     ref=publish_reel(k,title,platforms(slot))
-                    state,note="submitted","Передано в Zernio · "+("Instagram" if ig_extra(slot) else "YouTube и Instagram")
+                    state,note="submitted","Передано в Zernio · Instagram"
                 except Exception:
                     ref,state,note=None,"check","⚠️ Проверь Zernio. Отправка не подтверждена, автоматического повтора нет."
                 with db:
