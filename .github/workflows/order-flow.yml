@@ -1,0 +1,66 @@
+name: Check virtual market pressure
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/order-flow.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and check paper service
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ && "$LOGIN" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && -n "$SSHPASS" ]]
+          # Reuse the existing verified pin without republishing connection details.
+          policy=.github/workflows/expectancy.yml
+          echo "839fd9c238b07d3f63bb9602ee73007c2243aca2cf76586ccf7b22aa8512f255  $policy" | sha256sum -c -
+          PIN=$(awk '$1=="PIN:" {print $2; exit}' "$policy")
+          [[ "$PIN" == SHA256:* ]]
+          echo "::add-mask::$PIN"
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Host key mismatch"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          {
+            cat paper/pressure.py
+            cat <<'PY'
+          import sqlite3, sys, shutil, websockets, level2
+          print("Probe",sys.version_info[:2],websockets.__version__)
+          db=sqlite3.connect(level2.SOURCE,uri=True)
+          print('Probe fresh local book',time.time()-db.execute('select max(t) from quotes').fetchone()[0]<20,
+                'space',shutil.disk_usage('/var/lib').free>1024**3)
+          async def probe():
+              markets={v:Market() for v in URLS}
+              tasks=[asyncio.create_task(stream(v,m)) for v,m in markets.items()]
+              for _ in range(13):
+                  await asyncio.sleep(4)
+                  readings=[m.sample(time.time()) for m in markets.values()]
+                  if all(r and r['count'] for r in readings):
+                      break
+              for v,m in markets.items():
+                  print('Probe',v,'book',bool(m.sample(time.time())),'trades',bool(m.trade_id))
+              for task in tasks:
+                  task.cancel()
+          asyncio.run(probe())
+          PY
+          } | remote "cd /opt/arvi-paper && runuser -u arvi-report -- nice -n 10 python3 -B -"
