@@ -15,7 +15,7 @@ import numpy as np
 import metro_mix as mix
 import mlbb_quality as quality
 import mlbb_night as night
-from mlbb_counter import inspect, confirm
+from mlbb_counter import inspect, decision
 
 KDA_VERSION = "kda-v3"
 
@@ -48,6 +48,7 @@ def init(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS ml_rechecked(uid TEXT PRIMARY KEY,result TEXT,original TEXT);
     CREATE TABLE IF NOT EXISTS ml_retry_hud(uid TEXT PRIMARY KEY,result TEXT,original TEXT);
+    CREATE TABLE IF NOT EXISTS ml_retry_colour(uid TEXT PRIMARY KEY,result TEXT,original TEXT);
     CREATE TABLE IF NOT EXISTS ml_visual_archive(uid TEXT PRIMARY KEY, result TEXT);
     CREATE TABLE IF NOT EXISTS ml_speed(stage TEXT,seconds REAL,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_bot_flags(uid TEXT PRIMARY KEY,source TEXT,hero TEXT,start REAL,end REAL,tier INTEGER,stamp REAL);
@@ -87,7 +88,7 @@ def personal_series(db, uid, source, start, end, tier):
             if [event, tier] not in hits:
                 continue
             samples = list(zip(proof["ts"], proof["kda"], proof["cuts"], strict=True))
-            result = confirm(samples, event, tier, hits)
+            result = decision(samples, event, tier, hits, proof.get("colours", []))
             if (
                 result.state == "ready"
                 and result.layout == proof["layout"]
@@ -189,7 +190,7 @@ def speed_stats(db):
     summary = "Среднее за сутки, до 50 замеров · " + " · ".join(
         f"{stage} {avg:.1f} с ({n})" for stage,avg,n in values
     ) if values else "Время этапов · ждём замеры"
-    checked,passed=db.execute("SELECT count(*),sum(result='ready') FROM ml_retry_hud").fetchone()
+    checked,passed=db.execute("SELECT count(*),sum(result='ready') FROM ml_retry_colour").fetchone()
     summary += f"\nПовторная проверка MP4 · {checked}, подтверждено {passed or 0}."
     return summary + "\n" + night.report(db, dt.datetime.now(MSK), unseen(db,"ready"), CFG["target"])
 
@@ -478,14 +479,15 @@ def prepare(
         ).fetchone():
             continue
         started = time.monotonic()
+        colours = []
         visual = []
-        evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse, visual)
+        evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse, visual, colours=colours)
         measured(db, "проверка серии", started)
         cuts = [m > 50 for m in motion]
         nearby = [(t, n) for t, n in hits if event - 45 <= t <= event + 2]
-        if evidence.state == "ready":
-            evidence = confirm(
-                list(zip(ts, reads, cuts, strict=True)), event, tier, nearby
+        if colours or evidence.state == "ready":
+            evidence = decision(
+                list(zip(ts, reads, cuts, strict=True)), event, tier, nearby, colours
             )
         state = evidence.state
         if evidence.times:
@@ -554,6 +556,7 @@ def prepare(
             kda=reads,
             cuts=cuts,
             banners=nearby,
+            colours=colours,
         )
         if state == "review":
             reason += " · начало: " + timing
@@ -664,7 +667,7 @@ def reread(db, pulse):
         FROM ml_selection s JOIN ml_evidence e ON e.source=s.source AND e.tier=s.tier
         AND e.event BETWEEN s.start AND s.end
         WHERE s.state='review' AND s.uid NOT IN (SELECT uid FROM ml_shown)
-        AND s.uid NOT IN (SELECT uid FROM ml_retry_hud)
+        AND s.uid NOT IN (SELECT uid FROM ml_retry_colour)
         AND s.source NOT IN (SELECT source FROM holds)
         AND s.source NOT IN (SELECT source FROM rejected_recordings)
         AND s.source NOT IN (SELECT source FROM ml_wrong_hero)
@@ -699,10 +702,11 @@ def check_master(db,pulse,uid,key,a,b,tier,event,raw):
             return record_check(db,uid,'crop')
     finally:
         cap.release()
-    _,times,motion,_,reads=inspect(full,event-a,tier,pulse,crop=height)
+    colours=[]
+    _,times,motion,_,reads=inspect(full,event-a,tier,pulse,crop=height,colours=colours)
     times=[t+a for t in times]
     cuts=[m>50 for m in motion]
-    evidence=confirm(list(zip(times,reads,cuts,strict=True)),event,tier,proof['banners'])
+    evidence=decision(list(zip(times,reads,cuts,strict=True)),event,tier,proof['banners'],colours)
     if evidence.state!='ready':
         return record_check(db,uid,evidence.reason)
     first,last=evidence.times[0],evidence.times[-1]
@@ -722,7 +726,7 @@ def check_master(db,pulse,uid,key,a,b,tier,event,raw):
     value,why=score(tier,evidence.times,motion,720,evidence.confidence)
     if value<CFG["min_score"]:
         return record_check(db,uid,'quality')
-    proof.update(state='ready',version=KDA_VERSION,layout=evidence.layout,changes=evidence.times,
+    proof.update(state='ready',colours=colours,version=KDA_VERSION,layout=evidence.layout,changes=evidence.times,
                  ts=times,kda=reads,cuts=cuts,bounds=[a,b],coverage=evidence.confidence,
                  reason=evidence.reason,checked=time.time())
     with db:
@@ -736,7 +740,7 @@ def check_master(db,pulse,uid,key,a,b,tier,event,raw):
             (KDA_VERSION,value,evidence.reason+" · "+why,uid,a,b,tier)).rowcount
         if not changed:
             return False
-        db.execute("INSERT INTO ml_retry_hud VALUES(?,?,?)",(uid,'ready',raw))
+        db.execute("INSERT INTO ml_retry_colour VALUES(?,?,?)",(uid,'ready',raw))
         db.execute("UPDATE ml_evidence SET details=? WHERE source=? AND event=?",
                    (json.dumps(proof),key,event))
         if not personal_series(db,uid,key,a,b,tier):
@@ -747,7 +751,10 @@ def check_master(db,pulse,uid,key,a,b,tier,event,raw):
 
 def record_check(db,uid,result):
     with db:
-        db.execute("INSERT OR IGNORE INTO ml_retry_hud VALUES(?,?,NULL)",(uid,result))
+        if result == 'красный баннер противника':
+            db.execute("""UPDATE ml_selection SET state='filtered',reason=? WHERE uid=?
+                AND state='review' AND uid NOT IN (SELECT uid FROM ml_shown)""",(result,uid))
+        db.execute("INSERT OR IGNORE INTO ml_retry_colour VALUES(?,?,NULL)",(uid,result))
     return False
 
 

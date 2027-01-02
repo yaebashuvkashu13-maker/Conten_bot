@@ -246,7 +246,37 @@ def read_sheet(crops):
     yield from answers
 
 
-def verify(samples, event, tier, banners=()):
+def banner_side(hsv):
+    """960x540 game, crop x=280 y=32. Inspect the ribbon between portraits."""
+    # The red version can have a black centre with only thin scarlet borders.
+    patch = hsv[58:116, 135:265]
+    h, s, v = cv2.split(patch)
+    red = ((h <= 10) | (h >= 171)) & (s >= 95) & (v >= 65)
+    blue = (h >= 95) & (h <= 135) & (s >= 75) & (v >= 60)
+    # Require colour on both sides of the lettering, not just one portrait.
+    def bands(mask):
+        return np.minimum(mask[:, :46].mean(1), mask[:, -46:].mean(1))
+    r, b = bands(red), bands(blue)
+    if (r > .34).sum() >= 3 and r.sum() > b.sum() * .75:
+        return "red"
+    if (b > .38).sum() >= 9 and b.sum() > 2 * r.sum():
+        return "blue"
+    return "unknown"
+
+
+def decision(samples, event, tier, banners, colours):
+    # First observation is closest to the OCR hit. Mixed colours never relax KDA.
+    if colours and (colours[0] == "red" or colours.count("red") >= 2):
+        return Evidence("reject", "красный баннер противника")
+    strict = confirm(samples, event, tier, banners)
+    if (strict.state != "review" or len(colours) < 2 or colours[0] != "blue"
+            or colours.count("blue") < 2 or "red" in colours
+            or (event, tier) not in map(tuple, banners)):
+        return strict
+    return confirm(samples, event, tier, banners, blue=True)
+
+
+def verify(samples, event, tier, banners=(), *, blue=False):
     """Samples: (timestamp, {layout: triple or None}, discontinuity)."""
 
     def review(reason):
@@ -271,11 +301,11 @@ def verify(samples, event, tier, banners=()):
     ):
         return review("ошибка KDA")
     coverage = len(seen) / len(samples)
-    if coverage < 0.75 or any(b[0] - a[0] > 1.05 for a, b in zip(seen, seen[1:])):
+    if coverage < (0.55 if blue else 0.75) or any(b[0] - a[0] > (2.05 if blue else 1.05) for a, b in zip(seen, seen[1:])):
         return review("пропуски OCR")
     runs = [list(g) for _, g in groupby(seen, key=lambda x: x[1])]
     if (
-        any(len(g) < 2 for g in runs)
+        any(len(g) < 2 for g in runs if not blue or g is runs[0] or g is runs[-1])
         or seen[0][0] > event - 2
         or seen[-1][0] < event + 1
     ):
@@ -309,7 +339,7 @@ def verify(samples, event, tier, banners=()):
     )
 
 
-def confirm(samples, event, tier, banners=()):
+def confirm(samples, event, tier, banners=(), *, blue=False):
     """Ignore unrelated action before the fight. Never splice across a missing kill."""
     for name in REGIONS:
         later = None
@@ -323,10 +353,10 @@ def confirm(samples, event, tier, banners=()):
                 if len(changes) == tier:
                     window = [s for s in samples if s[0] >= changes[-1] - 4.5]
                     if window and window[0][0] <= changes[-1] - 4:
-                        return verify(window, event, tier, banners)
+                        return verify(window, event, tier, banners, blue=blue)
                     break
             later = t, value[0]
-    return verify(samples, event, tier, banners)
+    return verify(samples, event, tier, banners, blue=blue)
 
 
 def retry_icons(images, reads, name, motion):
@@ -367,7 +397,7 @@ def retry_icons(images, reads, name, motion):
             reads[i][name]=v
 
 
-def inspect(path, event, tier, pulse, visual=None, *, crop=None):
+def inspect(path, event, tier, pulse, visual=None, *, crop=None, colours=None):
     start = max(0, event - (45 if tier >= 4 else 9 * (tier - 1) + 7))
     # Decode once at 2 Hz. Keep only the two KDA crops and small motion samples.
     width, height = 1280, 720
@@ -402,6 +432,9 @@ def inspect(path, event, tier, pulse, visual=None, *, crop=None):
             if not data:
                 break
             frame = np.frombuffer(data, np.uint8).reshape(height, width, 3)
+            if colours is not None and 0 <= start + .25 + len(tiny)/2 - event <= 1:
+                roi = cv2.resize(frame[43:197,373:907], (400,116))
+                colours.append(banner_side(cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)))
             if visual is not None and 0 <= start + .25 + len(tiny)/2 - event <= 1:
                 import mlbb_night
                 visual.append(mlbb_night.features(frame))

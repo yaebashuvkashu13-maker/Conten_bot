@@ -15,6 +15,7 @@ from mlbb_kill_banner import classify_banner_text
 from metro_mix import render
 
 import mlbb_ready as ready
+from mlbb_counter import banner_side
 
 POOL = ready.HEROES
 EXCLUDED = set(ready.CFG["exclude"]) | (set(ready.CFG["heroes"]) - set(POOL))
@@ -364,7 +365,8 @@ def _scan_banners(path, offset, span, pulse):
         red = cv2.countNonZero(
             cv2.inRange(hsv, (0, 100, 95), (10, 255, 255))
         ) + cv2.countNonZero(cv2.inRange(hsv, (170, 100, 95), (179, 255, 255)))
-        if blue < 350 or red > blue:
+        side = banner_side(hsv)
+        if side == "red" or (side == "unknown" and (blue < 350 or red > blue)):
             continue
         gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
         mask = cv2.inRange(gray, 158, 255)
