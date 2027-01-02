@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
           path: next
-          ref: 0b8583bee07188c029bdaf63b7cef0479d5d0772
+          ref: 48d4f4f0ffed1e9769d2d5b11fcb372be1179574
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           }
           d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
           [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
-          tar -C next -cf - scripts/pubg_auto.py scripts/mlbb_counter.py scripts/mlbb_ready.py tests/test_mlbb_rescue.py tests/test_mlbb_speed.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "cd $d && tar -xf -"
+          tar -C next -cf - scripts/pubg_auto.py scripts/mlbb_mode.py tests/test_mlbb_colour.py scripts/mlbb_counter.py scripts/mlbb_ready.py tests/test_mlbb_rescue.py tests/test_mlbb_speed.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "cd $d && tar -xf -"
           remote "cd $d && bash -se" <<'UP'
           set -eu
           app=/opt/metro-bot/app/scripts
@@ -59,9 +59,10 @@ jobs:
           mv scripts/mlbb_shadow.py tests/
           chmod -R a+rX scripts tests
           (cd "$app" && sha256sum -c - <<'HASH'
-          cab90790698c8777b655aaecf066dbf8d29d0f5bd2b0a44448b0429b4771c56f  mlbb_counter.py
-          ca950d5dbfe2a3ee2570dd6ba4977cf650c8e1f5801893d17ee581f844061385  mlbb_ready.py
-          c52df559345f3720c45eed3927bd75ff80983c5dbcc8b10c08b9173eb607a8af  pubg_auto.py
+          605af49d86b43eb37021351d2398e8f5c3955bbc8f6bbbc22c140091c8855bfe  mlbb_counter.py
+          8a61de7a28c28ab97781a5af996bca25b56873a0f4d276e8a1e9ab8eabe6dfbc  mlbb_mode.py
+          cb24c5e4769b6d56561fd0f5bba04ca4567afc9a3e790541018e3cf542fde9aa  mlbb_ready.py
+          395fb49b762857a4a15bd842095eb3ad396dfc26f518085882149519df9ea446  pubg_auto.py
           HASH
           )
           runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p 'test_mlbb_*.py' < /dev/null
@@ -92,9 +93,12 @@ jobs:
           assert pubg_auto.pipeline.MLBB and r.ACTIVE and r.KDA_VERSION=='kda-v3'
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
           assert r.night and r.speed_stats(db)
+          assert hasattr(pubg_auto.pipeline.mlbb_mode,'banner_side')
+          if db.execute("SELECT 1 FROM ml_retry_colour LIMIT 1").fetchone():
+              print("Probe master recheck running")
           news=sqlite3.connect("file:news.sqlite3?mode=ro",uri=True)
           assert news.execute("SELECT 1 FROM news_destination WHERE id=1 AND chat<0").fetchone()
-          assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_retry_hud'").fetchone()
+          assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_retry_colour'").fetchone()
           assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_visual_archive'").fetchone()
           PY
           )
