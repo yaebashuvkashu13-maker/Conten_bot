@@ -709,6 +709,12 @@ def analyze(db, bot):
         ready=mlbb_mode.ready
         ready.cleanup(db)
         if not ready.room():return 30,"мало места"
+        if ready.remaining(db) and not ready.count(db):
+            try:
+                if ready.reread(db,lambda: guard.progress("analysis")):
+                    return 1,"личная серия подтверждена повторно"
+            except Exception as exc:
+                logging.warning("Recheck %s",type(exc).__name__)
         hour = ready.dt.datetime.now(ready.MSK).hour
         if hour >= 23 or hour < 9:
             try:

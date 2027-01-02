@@ -920,7 +920,54 @@ def unschedule(db, owner, api, channel, post, slot):
     return "Снято с очереди"
 
 
-def dispatch(db, owner, api, channel, now):
+PUBLIC_CHANNEL = "@MLKotleta"
+
+
+def destination(db, api):
+    # The configured alias remains a key for existing moderation records only.
+    # Pin the real channel once, then verify the bot's permissions by numeric ID.
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS news_destination(id INTEGER PRIMARY KEY CHECK(id=1), chat INTEGER NOT NULL)")
+    row = db.execute("SELECT chat FROM news_destination WHERE id=1").fetchone()
+    chat = api("getChat", json={"chat_id": row[0] if row else PUBLIC_CHANNEL})
+    cid = chat["id"]
+    if chat.get("type") != "channel" or type(cid) is not int or cid >= 0:
+        raise ValueError("Invalid channel")
+    if row and row[0] != cid:
+        raise ValueError("Channel changed")
+    if not row and ("@" + chat.get("username","")).lower() != PUBLIC_CHANNEL.lower():
+        raise ValueError("Unexpected alias")
+    bot = api("getMe", json={})
+    rights = api("getChatMember", json={"chat_id":cid,"user_id":bot["id"]})
+    if rights.get("status") != "administrator" or not rights.get("can_post_messages"):
+        raise PermissionError("Channel posting denied")
+    with db:
+        db.execute("INSERT OR IGNORE INTO news_destination VALUES(1,?)",(cid,))
+    if db.execute("SELECT chat FROM news_destination WHERE id=1").fetchone() != (cid,):
+        raise ValueError("Conflicting channel")
+    return cid
+
+
+def recover(db, owner, api, channel, post):
+    # Explicit owner action only. Restore moderation, never auto-repost.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT code,state FROM news WHERE msg=? AND target=?
+            AND state IN ('sending','review') AND text!=''
+            AND code NOT IN (SELECT code FROM schedule)""",(post,channel)).fetchone()
+        if not row:
+            return "Ответь командой /recover на исходный пост с неподтверждённой отправкой."
+        code,state = row
+        if state == 'sending':
+            db.execute("UPDATE news SET state='review',created=? WHERE code=?",(time.time(),code))
+            db.execute("INSERT INTO edits(post,version) VALUES(?,1) ON CONFLICT(post) DO UPDATE SET version=version+1,prompt=NULL",(post,))
+        edit = db.execute("SELECT version FROM edits WHERE post=?",(post,)).fetchone()
+    api("editMessageReplyMarkup",json=dict(chat_id=owner,message_id=post,
+        reply_markup=buttons(db,code,edit[0] if edit else 0)))
+    return "Пост возвращён на проверку. Убедись, что его нет в канале, перед повторным одобрением."
+
+
+def dispatch(db, owner, api, channel, now, *, destination_id=None):
     with db:
         db.execute("BEGIN IMMEDIATE")
         item = db.execute("""SELECT s.code,s.slot,s.body,s.file_id,n.msg FROM schedule s
@@ -943,6 +990,9 @@ def dispatch(db, owner, api, channel, now):
     if later:
         mark(api, owner, post, slot_label(later), later)
         return
+    json_channel = channel
+    if destination_id is not None:
+        channel = destination_id
     try:
         if file_id and file_id.startswith("["):
             media = [dict(type="photo", media=fid) for fid in json.loads(file_id)]
@@ -956,9 +1006,19 @@ def dispatch(db, owner, api, channel, now):
             api("sendPhoto", json=dict(chat_id=channel, photo=file_id, caption=body, **formatting(body,True)))
         else:
             api("sendMessage", json=dict(chat_id=channel, text=body, **formatting(body)))
-    except Exception:
+    except Exception as exc:
+        # Only an explicit refusal is known not to have posted anything.
+        failure = re.fullmatch(r"Telegram (?:sendMessage|sendPhoto|sendVideo|sendMediaGroup) HTTP (400|403|429)", str(exc))
+        if failure:
+            with db:
+                db.execute("UPDATE news SET sent_day=NULL WHERE code=? AND state='sending'",(code,))
+            recover(db, owner, api, json_channel, post)
+            explanation = {"400":"Проверь медиа и длину подписи","403":"Проверь права бота в канале","429":"Повтори позднее"}[failure[1]]
+            api("sendMessage",json=dict(chat_id=owner,text=f"Telegram отклонил пост (HTTP {failure[1]}). {explanation}. Пост возвращён на проверку.",
+                                        reply_parameters={"message_id":post}))
+            return
         mark(api, owner, post, "⚠️ Проверь канал · отправка не подтверждена")
-        api("sendMessage", json=dict(chat_id=owner, text="Проверь канал. Отправка не подтверждена.",
+        api("sendMessage", json=dict(chat_id=owner, text="Проверь канал. Отправка не подтверждена. Если поста нет, ответь на исходный пост командой /recover.",
             reply_parameters={"message_id": post}))
         return
     with db:
@@ -969,12 +1029,21 @@ def dispatch(db, owner, api, channel, now):
 def publisher(owner, api):
     db = connect()
     channel = json.loads(CONFIG.read_text())["channel"]
+    try:
+        destination(db, api)
+    except Exception as exc:
+        logging.warning("Channel binding unavailable %s",type(exc).__name__)
     logging.info("News scheduler started")
     while True:
         try:
-            dispatch(db, owner, api, channel, time.time())
+            now = time.time()
+            if db.execute("""SELECT 1 FROM schedule JOIN news USING(code)
+                WHERE slot<=? AND state='queued' AND target=?""",(now,channel)).fetchone():
+                cid = destination(db, api)
+                dispatch(db, owner, api, channel, time.time(), destination_id=cid)
         except Exception as exc:
             logging.warning("News scheduler: %s", type(exc).__name__)
+            time.sleep(25)
         time.sleep(5)
 
 
@@ -1164,6 +1233,15 @@ def handle(update, owner, api):
     msg = update.get("message", {})
     cmd=msg.get("text","").strip().split()
     if owner>0 and msg.get("from",{}).get("id")==owner==msg.get("chat",{}).get("id"):
+        if cmd[:1] == ["/recover"]:
+            db=connect()
+            try:
+                reply=msg.get("reply_to_message",{}).get("message_id")
+                text=recover(db,owner,api,json.loads(CONFIG.read_text())["channel"],reply)
+                api("sendMessage",json=dict(chat_id=owner,text=text))
+            finally:
+                db.close()
+            return True
         if cmd[:1]==['/strategies']:
             import mlbb_strategies
             mlbb_strategies.request(owner,api)
@@ -1487,6 +1565,8 @@ def measurements(db,token):
 def report(db):
     import shutil
     lines=['📊 MLBB · '+day(),tg_status(db)]
+    if db.execute("SELECT 1 FROM news WHERE state='sending'").fetchone():
+        lines.append("Есть неподтверждённые отправки. Если поста нет в канале, ответь на исходный пост командой /recover.")
     run=db.execute("SELECT day,status FROM runs ORDER BY day DESC LIMIT 1").fetchone()
     if run and 'empty=' in run[1]:
         info={k:int(x) for k,x in re.findall(r'(\w+)=(\d+)',run[1])}

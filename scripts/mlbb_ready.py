@@ -2,7 +2,7 @@
 
 import datetime as dt
 import hashlib
-import re, tempfile
+import re, tempfile, subprocess
 import json
 import logging
 import os
@@ -46,6 +46,7 @@ if (
 
 def init(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS ml_rechecked(uid TEXT PRIMARY KEY,result TEXT,original TEXT);
     CREATE TABLE IF NOT EXISTS ml_visual_archive(uid TEXT PRIMARY KEY, result TEXT);
     CREATE TABLE IF NOT EXISTS ml_speed(stage TEXT,seconds REAL,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_bot_flags(uid TEXT PRIMARY KEY,source TEXT,hero TEXT,start REAL,end REAL,tier INTEGER,stamp REAL);
@@ -187,6 +188,8 @@ def speed_stats(db):
     summary = "Среднее за сутки, до 50 замеров · " + " · ".join(
         f"{stage} {avg:.1f} с ({n})" for stage,avg,n in values
     ) if values else "Время этапов · ждём замеры"
+    checked,passed=db.execute("SELECT count(*),sum(result='ready') FROM ml_rechecked").fetchone()
+    summary += f"\nПовторная проверка MP4 · {checked}, подтверждено {passed or 0}."
     return summary + "\n" + night.report(db, dt.datetime.now(MSK), unseen(db,"ready"), CFG["target"])
 
 
@@ -652,6 +655,99 @@ def offered(db):
 def remaining(db):
     goal = db.execute("SELECT target FROM video_requests WHERE id=1").fetchone()
     return max(0, goal[0] - offered(db)) if goal else 0
+
+
+def reread(db, pulse):
+    """Recheck a single unshown review master. Preserve the first pass verbatim."""
+    row=db.execute("""SELECT s.uid,s.source,s.start,s.end,s.tier,s.score,e.event,e.details
+        FROM ml_selection s JOIN ml_evidence e ON e.source=s.source AND e.tier=s.tier
+        AND e.event BETWEEN s.start AND s.end
+        WHERE s.state='review' AND s.uid NOT IN (SELECT uid FROM ml_shown)
+        AND s.uid NOT IN (SELECT uid FROM ml_rechecked)
+        AND s.source NOT IN (SELECT source FROM holds)
+        AND s.source NOT IN (SELECT source FROM rejected_recordings)
+        AND s.source NOT IN (SELECT source FROM ml_wrong_hero)
+        AND json_valid(e.details) AND json_extract(e.details,'$.uid')=s.uid
+        ORDER BY s.score DESC,s.created DESC LIMIT 1""").fetchone()
+    if not row:
+        return False
+    uid,key,a,b,tier,points,event,raw=row
+    try:
+        return check_master(db,pulse,uid,key,a,b,tier,event,raw)
+    except (ValueError, KeyError, TypeError, OSError, cv2.error, subprocess.SubprocessError) as exc:
+        logging.warning("Master recheck skipped %s",type(exc).__name__)
+        return record_check(db,uid,"decode")
+
+
+def check_master(db,pulse,uid,key,a,b,tier,event,raw):
+    full,preview=files(uid)
+    proof=json.loads(raw)
+    if not full.is_file() or not preview.is_file() or [event,tier] not in proof.get('banners',[]):
+        return record_check(db,uid,'missing')
+    cap=cv2.VideoCapture(str(full))
+    try:
+        cap.set(cv2.CAP_PROP_POS_MSEC,1000)
+        ok,frame=cap.read()
+        if not ok or frame.shape[:2]!=(1920,1080):
+            return record_check(db,uid,'format')
+        active=np.flatnonzero(frame[550:1370].mean(axis=(1,2))>18)
+        if not len(active):
+            return record_check(db,uid,'empty')
+        height=2*round(int(active[-1]-active[0]+1)/2)
+        if not 380<=height<=810 or abs(int(active[-1]+active[0])-819)>12:
+            return record_check(db,uid,'crop')
+    finally:
+        cap.release()
+    _,times,motion,_,reads=inspect(full,event-a,tier,pulse,crop=height)
+    times=[t+a for t in times]
+    cuts=[m>50 for m in motion]
+    evidence=confirm(list(zip(times,reads,cuts,strict=True)),event,tier,proof['banners'])
+    if evidence.state!='ready':
+        return record_check(db,uid,evidence.reason)
+    first,last=evidence.times[0],evidence.times[-1]
+    if first-a<2 or b-last<1.5 or not times or times[-1]<last+1:
+        return record_check(db,uid,'context')
+    # A new decode may fill missing fields but must not contradict a stable
+    # plateau in the original footage, nor bridge a cut.
+    prev=list(zip(proof['ts'],proof['kda'],proof['cuts'],strict=True))
+    for t,old,cut in prev:
+        if not first-2<=t<=last+1:
+            continue
+        if cut or any(v and k!=evidence.layout for k,v in old.items()):
+            return record_check(db,uid,'conflict')
+        v=old.get(evidence.layout)
+        if v and not any(tuple(v)==r.get(evidence.layout) for j,r in zip(times,reads) if abs(j-t)<=.76):
+            return record_check(db,uid,'conflict')
+    value,why=score(tier,evidence.times,motion,720,evidence.confidence)
+    if value<CFG["min_score"]:
+        return record_check(db,uid,'quality')
+    proof.update(state='ready',version=KDA_VERSION,layout=evidence.layout,changes=evidence.times,
+                 ts=times,kda=reads,cuts=cuts,bounds=[a,b],coverage=evidence.confidence,
+                 reason=evidence.reason,checked=time.time())
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        changed=db.execute("""UPDATE ml_selection SET state='ready',version=?,score=?,reason=?
+            WHERE uid=? AND state='review' AND start=? AND end=? AND tier=?
+            AND uid NOT IN (SELECT uid FROM ml_shown)
+            AND source NOT IN (SELECT source FROM ml_wrong_hero)
+            AND source NOT IN (SELECT source FROM rejected_recordings)
+            AND source NOT IN (SELECT source FROM holds)""",
+            (KDA_VERSION,value,evidence.reason+" · "+why,uid,a,b,tier)).rowcount
+        if not changed:
+            return False
+        db.execute("INSERT INTO ml_rechecked VALUES(?,?,?)",(uid,'ready',raw))
+        db.execute("UPDATE ml_evidence SET details=? WHERE source=? AND event=?",
+                   (json.dumps(proof),key,event))
+        if not personal_series(db,uid,key,a,b,tier):
+            raise ValueError("Recheck did not pass delivery gate")
+        prune_overlaps(db)
+    return True
+
+
+def record_check(db,uid,result):
+    with db:
+        db.execute("INSERT OR IGNORE INTO ml_rechecked VALUES(?,?,NULL)",(uid,result))
+    return False
 
 
 def send_review(db, api, owner, *, batch=False):

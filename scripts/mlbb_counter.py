@@ -312,7 +312,45 @@ def confirm(samples, event, tier, banners=()):
     return verify(samples, event, tier, banners)
 
 
-def inspect(path, event, tier, pulse, visual=None):
+def retry_icons(images, reads, name, motion):
+    """Retry actual pixels at another HUD scale. Never infer missing kills."""
+    if len(images)<4:
+        return
+    def read(image, scale):
+        gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY)
+        if scale!=1:
+            gray=cv2.resize(gray,None,fx=scale,fy=scale,interpolation=cv2.INTER_CUBIC)
+        fields=icon_fields(gray)
+        if fields is not None:
+            v=tuple(map(_number,fields))
+            if None not in v:
+                return v
+
+    # Choose one scale for the entire fight, never cherry-pick individual numbers.
+    if sum(bool(r.get(name)) for r in reads)>=.95*len(reads):
+        return
+    subset = range(0,len(images),max(1,len(images)//7))
+    best=1
+    score=1
+    for scale in (1,1.12,.90,1.25,.80):
+        votes=[read(images[i],scale) for i in subset]
+        if sum(bool(v) for v in votes)>score:
+            score=sum(bool(v) for v in votes)
+            best=scale
+    if best==1:
+        return
+    values=[read(im,best) for im in images]
+    if any(v and row.get(name) and row[name]!=v for v,row in zip(values,reads)):
+        return
+    for i,v in enumerate(values):
+        if not v or reads[i].get(name) is not None:
+            continue
+        if ((i and values[i-1]==v and motion[i]<=50) or
+                (i+1<len(values) and values[i+1]==v and motion[i+1]<=50)):
+            reads[i][name]=v
+
+
+def inspect(path, event, tier, pulse, visual=None, *, crop=None):
     start = max(0, event - (45 if tier >= 4 else 9 * (tier - 1) + 7))
     # Decode once at 2 Hz. Keep only the two KDA crops and small motion samples.
     width, height = 1280, 720
@@ -330,7 +368,7 @@ def inspect(path, event, tier, pulse, visual=None):
         "-t",
         str(event + 3 - start),
         "-vf",
-        "fps=2,scale=1280:720",
+        "fps=2," + (f"crop=iw:{crop}:(iw-ow)/2:(ih-oh)/2," if crop else "") + "scale=1280:720",
         "-an",
         "-pix_fmt",
         "bgr24",
@@ -372,6 +410,7 @@ def inspect(path, event, tier, pulse, visual=None):
             pulse()
             for j, value in enumerate(read_sheet(images[i : i + 10])):
                 reads[i + j][name] = value
+        retry_icons(images,reads,name,motion)
     times = [start + 0.25 + i / 2 for i in range(len(reads))]
     samples = [(t, r, m > 50) for t, r, m in zip(times, reads, motion)]
     return confirm(samples, event, tier), times, motion, tiny, reads
