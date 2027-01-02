@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import metro_mix as mix
 import mlbb_quality as quality
+import mlbb_night as night
 from mlbb_counter import inspect, confirm
 
 KDA_VERSION = "kda-v3"
@@ -45,6 +46,7 @@ if (
 
 def init(db):
     db.executescript("""
+    CREATE TABLE IF NOT EXISTS ml_visual_archive(uid TEXT PRIMARY KEY, result TEXT);
     CREATE TABLE IF NOT EXISTS ml_speed(stage TEXT,seconds REAL,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_bot_flags(uid TEXT PRIMARY KEY,source TEXT,hero TEXT,start REAL,end REAL,tier INTEGER,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_corrections(uid TEXT PRIMARY KEY,source TEXT,start REAL,end REAL,old_tier INTEGER,new_tier INTEGER,old_score INTEGER,new_score INTEGER,reason TEXT,stamp REAL);
@@ -182,9 +184,10 @@ def measured(db, stage, started):
 def speed_stats(db):
     values = db.execute("SELECT stage,avg(seconds),count(*) FROM ml_speed "
                         "WHERE stamp>? GROUP BY stage", (time.time()-86400,)).fetchall()
-    return "Среднее за сутки, до 50 замеров · " + " · ".join(
+    summary = "Среднее за сутки, до 50 замеров · " + " · ".join(
         f"{stage} {avg:.1f} с ({n})" for stage,avg,n in values
     ) if values else "Время этапов · ждём замеры"
+    return summary + "\n" + night.report(db, dt.datetime.now(MSK), unseen(db,"ready"), CFG["target"])
 
 
 def unseen(db, state="review"):
@@ -471,7 +474,8 @@ def prepare(
         ).fetchone():
             continue
         started = time.monotonic()
-        evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse)
+        visual = []
+        evidence, ts, motion, thumbs, reads = inspect(path, event, tier, pulse, visual)
         measured(db, "проверка серии", started)
         cuts = [m > 50 for m in motion]
         nearby = [(t, n) for t, n in hits if event - 45 <= t <= event + 2]
@@ -533,6 +537,9 @@ def prepare(
             elif state == "review" and unseen(db) >= CFG["review_limit"]:
                 state, reason = "deferred", "лимит проверки"
         details = dict(
+            checked=time.time(),
+            readable=night.readability(reads),
+            visual=night.shadow(db,key,hero[0],visual,evidence),
             state=state,
             reason=reason,
             layout=evidence.layout,

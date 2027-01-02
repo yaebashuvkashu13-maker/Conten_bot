@@ -312,7 +312,7 @@ def confirm(samples, event, tier, banners=()):
     return verify(samples, event, tier, banners)
 
 
-def inspect(path, event, tier, pulse):
+def inspect(path, event, tier, pulse, visual=None):
     start = max(0, event - (45 if tier >= 4 else 9 * (tier - 1) + 7))
     # Decode once at 2 Hz. Keep only the two KDA crops and small motion samples.
     width, height = 1280, 720
@@ -347,6 +347,9 @@ def inspect(path, event, tier, pulse):
             if not data:
                 break
             frame = np.frombuffer(data, np.uint8).reshape(height, width, 3)
+            if visual is not None and 0 <= start + .25 + len(tiny)/2 - event <= 1:
+                import mlbb_night
+                visual.append(mlbb_night.features(frame))
             for name, (x, y, r, b) in REGIONS.items():
                 crops[name].append(
                     frame[

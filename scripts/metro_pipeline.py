@@ -663,7 +663,14 @@ def next_recording(db, now):
     title_order=""
     if MLBB and mlbb_mode.ready.ACTIVE:
         names=tuple(mlbb_mode.POOL)
-        title_order="coalesce((SELECT points FROM ml_title_scores t WHERE t.id=j.id),0) DESC,"
+        # Keep manual priority and rotation. Prefer readable personal HUDs
+        # while exploring unknown recordings before revisiting poor OCR.
+        title_order="""coalesce((SELECT CASE
+            WHEN json_extract(details,'$.readable') >= .75 THEN 1
+            WHEN json_extract(details,'$.readable') < .25 THEN -1 ELSE 0 END
+            FROM ml_evidence WHERE source=j.id AND json_valid(details)
+            ORDER BY event DESC LIMIT 1),0) DESC,
+            coalesce((SELECT points FROM ml_title_scores t WHERE t.id=j.id),0) DESC,"""
         dated+=" AND j.id IN (SELECT id FROM ml_heroes WHERE name IN ("+",".join("?" for _ in names)+"))"
     # A cooldown changes order only. A lone stream can continue immediately.
     return db.execute(
@@ -702,6 +709,12 @@ def analyze(db, bot):
         ready=mlbb_mode.ready
         ready.cleanup(db)
         if not ready.room():return 30,"мало места"
+        hour = ready.dt.datetime.now(ready.MSK).hour
+        if hour >= 23 or hour < 9:
+            try:
+                ready.night.backfill(db, ready)
+            except Exception as exc:
+                logging.warning("Visual archive skipped %s",type(exc).__name__)
         if ready.count(db)>=ready.check_target(db):return 10,"резерв готов"
     if MLBB and not active and mlbb_mode.stocked(db):
         return 60, "запас на 40 роликов собран"
