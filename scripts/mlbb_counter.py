@@ -90,6 +90,18 @@ def _templates():
     return np.array(shapes).reshape(-1, 10, 14 * 22)
 
 
+# The in-game digit one has a long diagonal flag and no horizontal foot.
+# Restrict the extra template to narrow components inside anchored KDA fields.
+_HUD_ONE = np.stack([
+    _glyph(np.unpackbits(np.frombuffer(bytes.fromhex(code),np.uint8))[:308].reshape(22,14)*255)
+    for code in (
+        "00600fc07f8ffe7ff9ffefffdfff1ffc0fe03f807e01f80fe03f80fe03f80fe03f80fe03f807c0",
+        "00781fe1ff8fff7fffffefff9ffe3ff80fe01fc07f01fc07f01fc07f01fc07f01fc07f01f801c0",
+        "03c07fc3ff8fff7fffffffffbffe3ffc1ff07fc0ff03fc1ff07fc1ff07fc1ff07fc1fe03f80fc0",
+    )
+])
+
+
 def _number(patch):
     """Read only a complete one- or two-digit field between two HUD icons."""
     ink = 255 - patch
@@ -100,7 +112,12 @@ def _number(patch):
             continue
         if not (22 <= h <= 44 and 6 <= w <= 43 and 15 <= y + h / 2 <= 31):
             return None
-        scores = (_templates() @ _glyph(ink[y : y + h, x : x + w])).max(axis=0)
+        glyph = _glyph(ink[y : y + h, x : x + w])
+        scores = (_templates() @ glyph).max(axis=0)
+        if .36 <= w/h <= .68:
+            one = (_HUD_ONE @ glyph).max()
+            if one >= .74:
+                scores[1] = max(scores[1], one)
         first, second = np.argsort(-scores)[:2]
         if (
             scores[first] < (0.62 if first == 1 else 0.69)

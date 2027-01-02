@@ -692,6 +692,9 @@ def more_videos(db,owner):
         note=(f"Осталось {reserve.remaining(db)} из 10. Готово {ready}. Новых на проверку {review}. "
               "Присылаю только серии от 3 личных убийств, подтверждённые по K/D/A. "
               "Если не хватит, дождусь новых. Спорные сцены отдельно по /review_video.")
+        if not ready and review:
+            total,passed=db.execute("SELECT count(*),sum(result='ready') FROM ml_retry_hud").fetchone()
+            note += f"\nПовторная проверка MP4 с обновления · {total}, подтверждено {passed or 0}. Запрос сохранён."
         api("sendMessage",json=dict(chat_id=owner,text=note))
         return
     api("sendMessage",json=dict(chat_id=owner,text=note))

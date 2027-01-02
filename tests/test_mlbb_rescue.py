@@ -58,3 +58,11 @@ class Rescue(unittest.TestCase):
         reads=[{} for _ in images]
         c.retry_icons(images,reads,'live',[0]*10)
         self.assertEqual(reads[0].get('live'),(5,2,4))
+
+    def test_flag_one(self):
+        field=np.full((46,78),255,np.uint8)
+        for x in (4,35):
+            pts=np.array([(x,13),(x+11,5),(x+17,5),(x+17,37),
+                          (x+10,37),(x+10,17),(x,21)],np.int32)
+            cv2.fillPoly(field,[pts],0)
+        self.assertEqual(c._number(field),11)

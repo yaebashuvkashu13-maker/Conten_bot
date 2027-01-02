@@ -47,6 +47,7 @@ if (
 def init(db):
     db.executescript("""
     CREATE TABLE IF NOT EXISTS ml_rechecked(uid TEXT PRIMARY KEY,result TEXT,original TEXT);
+    CREATE TABLE IF NOT EXISTS ml_retry_hud(uid TEXT PRIMARY KEY,result TEXT,original TEXT);
     CREATE TABLE IF NOT EXISTS ml_visual_archive(uid TEXT PRIMARY KEY, result TEXT);
     CREATE TABLE IF NOT EXISTS ml_speed(stage TEXT,seconds REAL,stamp REAL);
     CREATE TABLE IF NOT EXISTS ml_bot_flags(uid TEXT PRIMARY KEY,source TEXT,hero TEXT,start REAL,end REAL,tier INTEGER,stamp REAL);
@@ -188,7 +189,7 @@ def speed_stats(db):
     summary = "Среднее за сутки, до 50 замеров · " + " · ".join(
         f"{stage} {avg:.1f} с ({n})" for stage,avg,n in values
     ) if values else "Время этапов · ждём замеры"
-    checked,passed=db.execute("SELECT count(*),sum(result='ready') FROM ml_rechecked").fetchone()
+    checked,passed=db.execute("SELECT count(*),sum(result='ready') FROM ml_retry_hud").fetchone()
     summary += f"\nПовторная проверка MP4 · {checked}, подтверждено {passed or 0}."
     return summary + "\n" + night.report(db, dt.datetime.now(MSK), unseen(db,"ready"), CFG["target"])
 
@@ -663,7 +664,7 @@ def reread(db, pulse):
         FROM ml_selection s JOIN ml_evidence e ON e.source=s.source AND e.tier=s.tier
         AND e.event BETWEEN s.start AND s.end
         WHERE s.state='review' AND s.uid NOT IN (SELECT uid FROM ml_shown)
-        AND s.uid NOT IN (SELECT uid FROM ml_rechecked)
+        AND s.uid NOT IN (SELECT uid FROM ml_retry_hud)
         AND s.source NOT IN (SELECT source FROM holds)
         AND s.source NOT IN (SELECT source FROM rejected_recordings)
         AND s.source NOT IN (SELECT source FROM ml_wrong_hero)
@@ -735,7 +736,7 @@ def check_master(db,pulse,uid,key,a,b,tier,event,raw):
             (KDA_VERSION,value,evidence.reason+" · "+why,uid,a,b,tier)).rowcount
         if not changed:
             return False
-        db.execute("INSERT INTO ml_rechecked VALUES(?,?,?)",(uid,'ready',raw))
+        db.execute("INSERT INTO ml_retry_hud VALUES(?,?,?)",(uid,'ready',raw))
         db.execute("UPDATE ml_evidence SET details=? WHERE source=? AND event=?",
                    (json.dumps(proof),key,event))
         if not personal_series(db,uid,key,a,b,tier):
@@ -746,7 +747,7 @@ def check_master(db,pulse,uid,key,a,b,tier,event,raw):
 
 def record_check(db,uid,result):
     with db:
-        db.execute("INSERT OR IGNORE INTO ml_rechecked VALUES(?,?,NULL)",(uid,result))
+        db.execute("INSERT OR IGNORE INTO ml_retry_hud VALUES(?,?,NULL)",(uid,result))
     return False
 
 
