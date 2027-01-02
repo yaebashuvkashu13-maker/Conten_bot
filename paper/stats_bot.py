@@ -1,4 +1,5 @@
 """Private on-demand statistics. Never updates accounting or timer markers."""
+import book_study
 import flow_report
 import experiment_report
 import neo_tape
@@ -32,7 +33,7 @@ BUTTON = "📊 Статистика"
 
 MENU = (
     ("stats", BUTTON), ("tape", TAPE), ("flow", flow_report.BUTTON),
-    ("limits", flow_report.LIMIT), ("tests", experiment_report.BUTTON),
+    ("books", "Перевес стаканов"), ("limits", flow_report.LIMIT), ("tests", experiment_report.BUTTON),
     ("testpast", experiment_report.ARCHIVE), ("frames", FRAMES),
     ("protect", PROTECT), ("regimes", REGIMES), ("after", AFTER),
     ("fills", EXEC), ("ev", EV), ("news", NEWS),
@@ -60,7 +61,7 @@ def requested(update, owner):
         owner > 0
         and chat.get("type") == "private"
         and chat.get("id") == owner == msg.get("from", {}).get("id")
-        and msg.get("text", "").strip() in ("/menu", TAPE, "/tape", *experiment_report.COMMANDS, *flow_report.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
+        and msg.get("text", "").strip() in ("/menu", TAPE, "/tape", *experiment_report.COMMANDS, *flow_report.COMMANDS, *book_study.COMMANDS, *EV_COMMANDS, *FILL_COMMANDS, AFTER, "/after", REGIMES, "/regimes", PROTECT, "/protect", FRAMES, "/frames", BUTTON, "Статистика", "/stats", "/start")
     )
 
 
@@ -135,6 +136,8 @@ def detail_for(text):
         return "/tape"
     if text in experiment_report.COMMANDS:
         return experiment_report.COMMANDS[text]
+    if text in book_study.COMMANDS:
+        return text
     if text in flow_report.COMMANDS:
         return flow_report.COMMANDS[text]
     if text in EV_COMMANDS:
@@ -157,6 +160,8 @@ def render(detail):
         return neo_tape.report()
     if detail in experiment_report.COMMANDS:
         return experiment_report.read(detail)
+    if detail in book_study.COMMANDS:
+        return book_study.read(detail)
     if detail in flow_report.COMMANDS:
         return flow_report.read(detail)
     if isinstance(detail, str):

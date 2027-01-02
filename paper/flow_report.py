@@ -28,7 +28,9 @@ def line(title, rows, n):
 def pressure(db, start, now, cut):
     latest = db.execute("SELECT max(t) FROM samples").fetchone()[0]
     rows = db.execute("""SELECT base, gross, dynamic, dynamic_gross, trigger,
-                         b55,b60,b65,b70,tape,combined FROM pairs JOIN trials USING(id)
+                         b55,b60,b65,b70,tape,combined,
+                         min(json_extract(features,'$.books[0]'),json_extract(features,'$.books[1]'))
+                         FROM pairs JOIN trials USING(id)
                          WHERE signal>=? ORDER BY signal""", (max(start, cut),)).fetchall()
     missing = db.execute("SELECT count(*) FROM missed WHERE signal>=?", (max(start, cut),)).fetchone()[0]
     beginning = dt.datetime.fromtimestamp(max(start, cut), MSK)
@@ -45,6 +47,12 @@ def pressure(db, start, now, cut):
         for i, label in enumerate(("База", "Стакан 55%", "Стакан 60%", "Стакан 65%",
                                    "Стакан 70%", "Агрессоры 60%", "Оба 60% + отставание",
                                    "Ранний выход")):
+            if i==5:
+                for k in (75,80):
+                    extra = [r for r in rows if r[-1] is not None and r[-1]>=k/100]
+                    lines.append(line(f"Стакан {k}%", [r[0] for r in extra], n))
+                    if extra:
+                        lines.append(f"  До затрат {sum(r[1] for r in extra):+.2f} ₽")
             selected = rows if i in (0, 7) else [r for r in rows if r[4+i]]
             pos = 2 if i == 7 else 0
             lines.append(line(label, [r[pos] for r in selected], n))
@@ -55,7 +63,7 @@ def pressure(db, start, now, cut):
               "агрессоры по объёму сделок за 30 с.",
               "На 10 000 ₽ за вход. После затрат — по стакану Т-Банка на 25 контрактов. "
               "До затрат — по середине спреда. Пропущенный вход даёт 0 ₽.",
-              "/flowday сегодня · /flow весь тест · /limits зеркало и лимитки"]
+              "/books1 отдельный тест с запуска · /books все стратегии\n/flowday сегодня · /flow весь тест · /limits зеркало и лимитки"]
     return "\n".join(lines)
 
 

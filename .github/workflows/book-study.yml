@@ -1,0 +1,105 @@
+name: Paired book pressure tests
+on:
+  push:
+    branches: [market-read-check]
+    paths: [.github/workflows/book-study.yml]
+permissions: {contents: read}
+jobs:
+  quotes:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and check paper service
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ && "$LOGIN" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && -n "$SSHPASS" ]]
+          # Reuse the existing verified pin without republishing connection details.
+          policy=.github/workflows/expectancy.yml
+          echo "839fd9c238b07d3f63bb9602ee73007c2243aca2cf76586ccf7b22aa8512f255  $policy" | sha256sum -c -
+          PIN=$(awk '$1=="PIN:" {print $2; exit}' "$policy")
+          [[ "$PIN" == SHA256:* ]]
+          echo "::add-mask::$PIN"
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Host key mismatch"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          (cd paper && python3 -B -m unittest)
+          dir=$(remote 'mktemp -d /opt/arvi-paper/books.XXXXXXXX')
+          [[ "$dir" =~ ^/opt/arvi-paper/books\.[A-Za-z0-9]+$ ]]
+          tar -cf - -C paper experiments.py book_study.py flow_report.py stats_bot.py | remote "tar xf - -C $dir"
+          remote "cd $dir && bash -se" <<'UP'
+          set -eu
+          app=/opt/arvi-paper
+          chmod 755 .
+          chmod 644 *.py
+          cd "$app"
+          sha256sum -c - <<'HASH'
+          08bc1cf926ee3ec6d1929c15dfbf39cedef43a8bd61a6c0a66b26cc5b613e0ea  experiments.py
+          7bd8769cf79bcd4b116b95127c424948db691a577dcb1312c7adfba0fb3394fa  flow_report.py
+          65f50b7f72568aa362339435e8f0c31348d9094a4e22a3a4fc12a4f44bab0ef8  stats_bot.py
+          HASH
+          test ! -e book_study.py
+          cd - >/dev/null
+          for u in arvi-experiments arvi-stats arvi-flow arvi-paper; do systemctl is-active --quiet "$u"; done
+          mkdir previous
+          cp "$app/experiments.py" "$app/flow_report.py" "$app/stats_bot.py" previous/
+          rollback() {
+            cp previous/* "$app/"
+            if test -f "$app/book_study.py"; then mv "$app/book_study.py" ./inactive.py; fi
+            systemctl restart arvi-experiments arvi-stats
+          }
+          trap rollback ERR
+          install -m644 book_study.py "$app/"
+          install -m644 experiments.py flow_report.py "$app/"
+          systemctl restart arvi-experiments
+          runuser -u arvi-report -- env PYTHONPATH=$PWD:$app python3 -B - <<'PY'
+          import sqlite3,time,book_study,stats_bot,flow_report
+          from contextlib import closing
+          for _ in range(35):
+              time.sleep(2)
+              try:
+                  with closing(sqlite3.connect(book_study.URI,uri=True)) as db:
+                      cut,heartbeat=db.execute("select b.cut,p.heartbeat from book_launch b,progress p").fetchone()
+                      if heartbeat > cut and time.time()-heartbeat<45:
+                          break
+              except sqlite3.OperationalError:
+                  pass
+          else:
+              raise RuntimeError("Worker heartbeat unavailable")
+          with closing(sqlite3.connect(flow_report.URI,uri=True)) as flow:
+              assert time.time()-flow.execute("select max(t) from samples").fetchone()[0]<20
+          for cmd in book_study.COMMANDS:
+              text=stats_bot.render(stats_bot.detail_for(cmd))
+              assert "Перевес на обеих" in text and len(text)<4000
+          for cmd in ("/flow","/limits","/tests"):
+              text=stats_bot.render(cmd)
+              assert ("Следование за биржами" in text or "Гипотезы" in text) and len(text)<4000
+          print("Probe offline comparisons and on-demand reports verified")
+          PY
+          install -m644 stats_bot.py "$app/"
+          systemctl restart arvi-stats
+          sleep 10
+          for f in *.py; do cmp -s "$f" "$app/$f"; done
+          for u in arvi-experiments arvi-stats arvi-flow arvi-paper; do systemctl is-active --quiet "$u"; done
+          test "$(systemctl is-active arvi-report.timer || true)" = inactive
+          echo 'Probe services healthy, automatic reports disabled'
+          trap - ERR
+          UP

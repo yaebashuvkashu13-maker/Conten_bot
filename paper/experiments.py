@@ -2,6 +2,7 @@
 import json
 import math
 
+import book_study
 import fills
 import flow_eval
 import learner
@@ -25,6 +26,7 @@ def init(db, now):
             id INTEGER,rule INTEGER,ctrl REAL,trial REAL,raw_ctrl REAL,raw_trial REAL,
             original REAL,details TEXT,PRIMARY KEY(id,rule)) WITHOUT ROWID;
     """)
+    book_study.init(db,now)
     db.execute("INSERT OR IGNORE INTO progress VALUES(1,?,0,'{}',?,1)", (now, now))
     db.commit()
 
@@ -176,6 +178,8 @@ def evaluate(db, paper, flow, cut, state, row):
     except BAD_DEPTH:
         return
     db.execute("UPDATE signals SET valid=1 WHERE id=?", (rid,))
+
+    book_study.record(db,flow,rid,signal,side,base[1],path[:close+1])
 
     def store(rule, control, result, detail=None):
         raw, net = result if result is not None else (None,None)
