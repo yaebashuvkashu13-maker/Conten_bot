@@ -1,0 +1,56 @@
+name: MLBB delivery performance
+on:
+  push:
+    branches: [metro-visual]
+    paths: [.github/workflows/mlbb-throughput.yml]
+permissions: {contents: read}
+concurrency: metro-vps
+jobs:
+  delivery:
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare SSH client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y sshpass
+      - name: Verify server and check delivery
+        shell: bash
+        env:
+          HOST: ${{ secrets.SERVER_HOST }}
+          LOGIN: ${{ secrets.SERVER_USER }}
+          SSHPASS: ${{ secrets.SERVER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]+$ && "$LOGIN" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ && -n "$SSHPASS" ]]
+          # Reuse the existing verified pin without republishing connection details.
+          policy=.github/workflows/guide-flow.yml
+          echo "30576ca40e6af839e5114e89fa7bcfdd4f9a856616b5f45fc7e1efe6e7743e91  $policy" | sha256sum -c -
+          PIN=$(awk '$1=="PIN:" {print $2; exit}' "$policy")
+          [[ "$PIN" == SHA256:* ]]
+          echo "::add-mask::$PIN"
+          keys="$RUNNER_TEMP/known_hosts"
+          ssh-keyscan -T 10 -t ed25519 "$HOST" > "$keys" 2>/dev/null || { echo "SSH unavailable"; exit 1; }
+          actual=$(ssh-keygen -lf "$keys" -E sha256 | awk 'NR==1 {print $2}')
+          [[ -n "$PIN" && "$actual" == "$PIN" ]] || { echo "Host key mismatch"; exit 1; }
+          echo "SSH fingerprint verified"
+          remote() {
+            sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
+          }
+          remote 'bash -se' <<'UP'
+          cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)"
+          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -B - <<'PY'
+          import sqlite3,time
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          for stage,n,avg,mx in db.execute("SELECT stage,count(*),round(avg(seconds),2),round(max(seconds),2) FROM ml_speed WHERE stamp>? GROUP BY stage",(time.time()-86400,)):
+              if stage in ('Telegram','монтаж с превью','скачивание','поиск баннеров','проверка серии'):print('Probe',stage,n,avg,mx)
+          for state in ('ready','review','sent','failed','duplicate','rejected'):
+              print('Probe',state,db.execute('SELECT count(*),sum(created>?) FROM ml_selection WHERE state=?',(time.time()-86400,state)).fetchone())
+          print('Probe evidence',db.execute('SELECT count(*) FROM ml_evidence').fetchone()[0])
+          PY
+          UP
