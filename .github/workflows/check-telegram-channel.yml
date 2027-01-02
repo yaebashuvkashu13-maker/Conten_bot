@@ -40,7 +40,7 @@ jobs:
           if not token or not channel:
               fail("missing configuration")
           bot = read("getMe")
-          chat = read("getChat", chat_id=channel)
+          chat = read("getChat", chat_id="@MLKotleta")
           if chat.get("type") != "channel":
               fail("wrong chat type")
           member = read("getChatMember", chat_id=chat["id"], user_id=bot["id"])
@@ -49,4 +49,7 @@ jobs:
           if not member.get("can_post_messages"):
               fail("missing post permission")
           print("Channel check: posting allowed")
+          if channel.lower() != "@mlkotleta":
+              old = read("getChat", chat_id=channel)
+              if old["id"] != chat["id"]: fail("configured target differs")
           PY
