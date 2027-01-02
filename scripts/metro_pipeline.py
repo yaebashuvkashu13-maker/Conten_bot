@@ -536,7 +536,11 @@ def download(db, bot):
                     match_filter=filter_record,
                     max_filesize=budget,
                     format=(
+                        # Prefer faster decoding at the 1080p output resolution.
+                        f"bv[height=1080][fps>=50][vcodec^=avc1][filesize<?{int(budget*.85)}]+ba/"
+                        f"bv[height=1080][fps>=50][vcodec^=vp9][filesize<?{int(budget*.85)}]+ba/"
                         f"bv[height>=1080][height<=1440][fps>=50][filesize<?{int(budget*.85)}]+ba/"
+                        f"bv[height=1080][vcodec^=avc1][filesize<?{int(budget*.85)}]+ba/"
                         f"bv[height>=1080][height<=1440][filesize<?{int(budget*.85)}]+ba/"
                         "bv[height<=720]+ba/b[height<=1080]"
                         if MLBB else "bv[height=720][vcodec^=avc1]+ba/b[height<=720]/bv[height<=720]+ba"
@@ -866,6 +870,15 @@ def send_next(db, bot):
     return (5, "отправлено") if sent else (10, "пауза для оценки или повторный отбор")
 
 
+def delivery_cycle(db, bot):
+    # Pace successful sends start-to-start. Keep idle, pause and error delays.
+    start = time.monotonic()
+    delay, status = send_next(db, bot)
+    if MLBB and mlbb_mode.ready.ACTIVE and status == "отправлено":
+        delay = max(0, delay - (time.monotonic() - start))
+    return delay, status
+
+
 def worker(role, db, bot):
     if MLBB and mlbb_mode.ready.ACTIVE and role=="analysis":
         os.nice(7)
@@ -893,7 +906,7 @@ def worker(role, db, bot):
         "search": mlbb_mode.discover if MLBB else discover,
         "download": download,
         "analysis": analyze,
-        "delivery": send_next,
+        "delivery": delivery_cycle,
     }
     next_cleanup = 0
     while True:

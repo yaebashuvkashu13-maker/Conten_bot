@@ -1,6 +1,8 @@
 """One hero per long-form YouTube recording. Never enqueue generic streams."""
 
 import re
+from collections import OrderedDict
+from pathlib import Path
 import random
 from datetime import date
 import subprocess
@@ -289,17 +291,41 @@ def ocr(rows):
     return [(t, streak(line)) for (t, _), line in zip(rows, lines) if streak(line)]
 
 
+# Analysis rotates among up to eight downloads. Keep only the last window
+# per file, including negative scans. Never cache pixels or personal KDA.
+_banner_windows = OrderedDict()
+
+
 def banners(path, offset, span, pulse):
-    # Limit work per decode on 1440p AV1. Preserve the half-second sampling grid.
-    if ready.ACTIVE and span > 45:
-        hits = []
-        while span > 0.001:
-            pulse()
-            step = min(span, 45)
-            hits.extend(banners(path, offset, step, pulse))
-            offset += step
-            span -= step
-        return hits
+    if not ready.ACTIVE:
+        return _scan_banners(path, offset, span, pulse)
+    stat = Path(path).stat()
+    key = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    end = offset + span
+    cursor = offset
+    hits = []
+    cached = _banner_windows.get(key)
+    if cached:
+        left, right, previous = cached
+        # A partial last frame or different phase must never shift the 2 Hz grid.
+        if (left <= offset < right and (2.0 * (offset - left)).is_integer()
+                and (2.0 * (right - left)).is_integer() and right <= end):
+            hits.extend((t, level) for t, level in previous if offset <= t < right)
+            cursor = right
+    while end - cursor > 0.001:
+        pulse()
+        step = min(end - cursor, 45)
+        hits.extend(_scan_banners(path, cursor, step, pulse))
+        cursor += step
+    # Commit only after every decoder and OCR call succeeded.
+    _banner_windows[key] = (offset, end, tuple(hits))
+    _banner_windows.move_to_end(key)
+    if len(_banner_windows) > 16:
+        _banner_windows.popitem(last=False)
+    return hits
+
+
+def _scan_banners(path, offset, span, pulse):
     # Top-center, below the permanent team score. Sample twice per second.
     data = subprocess.check_output(
         [
