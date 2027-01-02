@@ -14,6 +14,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: next
+          ref: c7feec56792d4ea1702578e923b1bffc3f37fb17
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -42,15 +47,58 @@ jobs:
           remote() {
             sshpass -e ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$keys" -o ConnectTimeout=15 -o ServerAliveInterval=30 -o NumberOfPasswordPrompts=1 "$LOGIN@$HOST" "$@"
           }
-          remote 'bash -se' <<'UP'
-          cd "$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)"
-          runuser -u metro-bot -- /opt/metro-bot/venv/bin/python -B - <<'PY'
-          import sqlite3,time
-          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          for stage,n,avg,mx in db.execute("SELECT stage,count(*),round(avg(seconds),2),round(max(seconds),2) FROM ml_speed WHERE stamp>? GROUP BY stage",(time.time()-86400,)):
-              if stage in ('Telegram','монтаж с превью','скачивание','поиск баннеров','проверка серии'):print('Probe',stage,n,avg,mx)
-          for state in ('ready','review','sent','failed','duplicate','rejected'):
-              print('Probe',state,db.execute('SELECT count(*),sum(created>?) FROM ml_selection WHERE state=?',(time.time()-86400,state)).fetchone())
-          print('Probe evidence',db.execute('SELECT count(*) FROM ml_evidence').fetchone()[0])
+          d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
+          [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
+          tar -C next -cf - scripts/mlbb_mode.py scripts/metro_pipeline.py tests/test_mlbb_speed.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "cd $d && tar -xf -"
+          remote "cd $d && bash -se" <<'UP'
+          set -eu
+          app=/opt/metro-bot/app/scripts
+          py=/opt/metro-bot/venv/bin/python
+          wd=$(readlink /proc/$(systemctl show -p MainPID --value metro)/cwd)
+          chmod 755 .
+          mv scripts/mlbb_shadow.py tests/
+          chmod -R a+rX scripts tests
+          (cd "$app" && sha256sum -c - <<'HASH'
+          8fff8b07e8bd2ff44efb4c109709ea34498456008e878c12f1e5752582775564  metro_pipeline.py
+          4e3b469b41413c3c85a6d684b3e7b38c04d9d90134d62f843ddceb12f2b81b8f  mlbb_mode.py
+          HASH
+          )
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p 'test_mlbb_*.py' < /dev/null
+          runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B - "$wd" <<'PY'
+          import sys,sqlite3,time,pubg_auto,mlbb_ready
+          assert pubg_auto.pipeline.MLBB
+          db=sqlite3.connect("file:"+sys.argv[1]+"/mlbb-only.sqlite3?mode=ro",uri=True)
+          busy="""SELECT EXISTS(SELECT 1 FROM translations WHERE state='working' AND stamp>strftime('%s','now')-600) OR EXISTS(SELECT 1 FROM ml_shown WHERE msg IS NULL AND stamp>strftime('%s','now')-90) OR EXISTS(SELECT 1 FROM reels WHERE state IN ('sending','editing'))
+                 OR EXISTS(SELECT 1 FROM ml_selection WHERE state IN ('sending','recut'))
+                 OR EXISTS(SELECT 1 FROM vk_queue WHERE state='sending')
+                 OR EXISTS(SELECT 1 FROM tiktok_queue WHERE state='sending')"""
+          edits=sqlite3.connect("file:"+sys.argv[1]+"/guides.sqlite3?mode=ro",uri=True)
+          for _ in range(60):
+              if not db.execute(busy).fetchone()[0] and not edits.execute("SELECT 1 FROM voice_edits WHERE state IN ('working','sending') AND stamp>strftime('%s','now')-1500").fetchone():break
+              time.sleep(3)
+          else: raise RuntimeError("Busy, left unchanged")
           PY
+          mkdir previous
+          for f in scripts/*; do cp "$app/${f##*/}" previous/; done
+          trap 'cp previous/* "$app/";systemctl restart metro' ERR
+          install -m644 scripts/* "$app/"
+          systemctl restart metro
+          sleep 20
+          systemctl is-active --quiet metro
+          for f in scripts/*;do cmp "$f" "$app/${f##*/}";done
+          (cd "$wd" && runuser -u metro-bot -- env PYTHONPATH=$app HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json "$py" -B - <<'PY'
+          import sqlite3,mlbb_ready as r, pubg_auto
+          assert pubg_auto.pipeline.MLBB and r.ACTIVE and r.KDA_VERSION=='kda-v3'
+          db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
+          rows=db.execute("select uid,source,start,end,tier,version from ml_selection where state='ready' and uid not in (select uid from ml_shown)").fetchall()
+          assert all(v==r.KDA_VERSION and r.personal_series(db,*args) for *args,v in rows)
+          print("Probe verified",len(rows),"unverified automatic 0","manual only",r.unseen(db))
+          PY
+          )
+          main=$(systemctl show -p MainPID --value metro)
+          for role in delivery analysis download search; do
+            pgrep -P "$main" -f -- "--stage $role$" >/dev/null
+          done
+          trap - ERR
+          echo "Probe delivery and analysis services active"
           UP
