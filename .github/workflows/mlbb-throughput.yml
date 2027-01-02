@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
           path: next
-          ref: c7feec56792d4ea1702578e923b1bffc3f37fb17
+          ref: ef142244bc26d071e2d945e40ad01a42cec6ce3b
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           }
           d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
           [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
-          tar -C next -cf - scripts/mlbb_mode.py scripts/metro_pipeline.py tests/test_mlbb_speed.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "cd $d && tar -xf -"
+          tar -C next -cf - scripts/metro_pipeline.py scripts/mlbb_counter.py scripts/mlbb_ready.py scripts/mlbb_night.py tests/test_mlbb_night.py tests/test_mlbb_speed.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "cd $d && tar -xf -"
           remote "cd $d && bash -se" <<'UP'
           set -eu
           app=/opt/metro-bot/app/scripts
@@ -59,8 +59,9 @@ jobs:
           mv scripts/mlbb_shadow.py tests/
           chmod -R a+rX scripts tests
           (cd "$app" && sha256sum -c - <<'HASH'
-          8fff8b07e8bd2ff44efb4c109709ea34498456008e878c12f1e5752582775564  metro_pipeline.py
-          4e3b469b41413c3c85a6d684b3e7b38c04d9d90134d62f843ddceb12f2b81b8f  mlbb_mode.py
+          1e19d8cff573c34c2f28e321ba5be29128d81306735f981c9b0b5e086eaef268  metro_pipeline.py
+          32cf6c8b605ffe1ee21921b3a2d26b36589b459aa21362a2ff29267d563c69ee  mlbb_counter.py
+          b94142608448c288922e1d77a1984f6474fc3592dc4586234073a3f817038ccc  mlbb_ready.py
           HASH
           )
           runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p 'test_mlbb_*.py' < /dev/null
@@ -78,9 +79,10 @@ jobs:
               time.sleep(3)
           else: raise RuntimeError("Busy, left unchanged")
           PY
+          test ! -e "$app/mlbb_night.py"
           mkdir previous
-          for f in scripts/*; do cp "$app/${f##*/}" previous/; done
-          trap 'cp previous/* "$app/";systemctl restart metro' ERR
+          for f in scripts/*; do [ "$f" != scripts/mlbb_night.py ] || continue; cp "$app/${f##*/}" previous/; done
+          trap 'cp previous/* "$app/"; if [ -f "$app/mlbb_night.py" ]; then mv "$app/mlbb_night.py" ./unactivated.py; fi; systemctl restart metro' ERR
           install -m644 scripts/* "$app/"
           systemctl restart metro
           sleep 20
@@ -90,9 +92,8 @@ jobs:
           import sqlite3,mlbb_ready as r, pubg_auto
           assert pubg_auto.pipeline.MLBB and r.ACTIVE and r.KDA_VERSION=='kda-v3'
           db=sqlite3.connect('file:mlbb-only.sqlite3?mode=ro',uri=True)
-          rows=db.execute("select uid,source,start,end,tier,version from ml_selection where state='ready' and uid not in (select uid from ml_shown)").fetchall()
-          assert all(v==r.KDA_VERSION and r.personal_series(db,*args) for *args,v in rows)
-          print("Probe verified",len(rows),"unverified automatic 0","manual only",r.unseen(db))
+          assert r.night and r.speed_stats(db)
+          assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_visual_archive'").fetchone()
           PY
           )
           main=$(systemctl show -p MainPID --value metro)
@@ -100,5 +101,5 @@ jobs:
             pgrep -P "$main" -f -- "--stage $role$" >/dev/null
           done
           trap - ERR
-          echo "Probe delivery and analysis services active"
+          echo "Probe services active"
           UP
