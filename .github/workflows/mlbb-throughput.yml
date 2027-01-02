@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
           path: next
-          ref: 1df01222e116068063cd1d8c913826f22f73664b
+          ref: 0b8583bee07188c029bdaf63b7cef0479d5d0772
       - name: Prepare SSH client
         run: |
           sudo apt-get update -qq
@@ -49,7 +49,7 @@ jobs:
           }
           d=$(remote 'mktemp -d /opt/metro-bot/ru.XXXXXXXX')
           [[ "$d" =~ ^/opt/metro-bot/ru\.[A-Za-z0-9]+$ ]]
-          tar -C next -cf - scripts/metro_pipeline.py scripts/mlbb_counter.py scripts/mlbb_ready.py scripts/mlbb_news.py tests/test_mlbb_channel.py tests/test_mlbb_news.py tests/test_mlbb_rescue.py tests/test_mlbb_speed.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "cd $d && tar -xf -"
+          tar -C next -cf - scripts/pubg_auto.py scripts/mlbb_counter.py scripts/mlbb_ready.py tests/test_mlbb_rescue.py tests/test_mlbb_speed.py tests/test_mlbb_ready.py scripts/mlbb_shadow.py | remote "cd $d && tar -xf -"
           remote "cd $d && bash -se" <<'UP'
           set -eu
           app=/opt/metro-bot/app/scripts
@@ -59,10 +59,9 @@ jobs:
           mv scripts/mlbb_shadow.py tests/
           chmod -R a+rX scripts tests
           (cd "$app" && sha256sum -c - <<'HASH'
-          491affa222d617dd9849ad074421e77dd9ecab41435f27c1273ecedb77c032be  metro_pipeline.py
-          ff6ed009817ec6ad0fd163f508a532ea04656b5ad6c1049dc1afcd2af92c0bac  mlbb_counter.py
-          9f04f5dae3dfdc1ee46d1dfe980ec0241ff18be3ca42dab000ca0740d16f4452  mlbb_ready.py
-          1a5c54c7e420230c0dcaf8535f6aac8d3b318f33970a1dc645f818e2b782077b  mlbb_news.py
+          cab90790698c8777b655aaecf066dbf8d29d0f5bd2b0a44448b0429b4771c56f  mlbb_counter.py
+          ca950d5dbfe2a3ee2570dd6ba4977cf650c8e1f5801893d17ee581f844061385  mlbb_ready.py
+          c52df559345f3720c45eed3927bd75ff80983c5dbcc8b10c08b9173eb607a8af  pubg_auto.py
           HASH
           )
           runuser -u metro-bot -- env HIGHLIGHT_GAME=mlbb MLBB_POOL_FILE=$app/mlbb_pool.json PYTHONPATH=$PWD/scripts:$app OMP_THREAD_LIMIT=1 OPENBLAS_NUM_THREADS=1 "$py" -B -m unittest discover -s tests -p 'test_mlbb_*.py' < /dev/null
@@ -95,7 +94,7 @@ jobs:
           assert r.night and r.speed_stats(db)
           news=sqlite3.connect("file:news.sqlite3?mode=ro",uri=True)
           assert news.execute("SELECT 1 FROM news_destination WHERE id=1 AND chat<0").fetchone()
-          assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_rechecked'").fetchone()
+          assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_retry_hud'").fetchone()
           assert db.execute("SELECT 1 FROM sqlite_master WHERE name='ml_visual_archive'").fetchone()
           PY
           )
